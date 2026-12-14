@@ -1,0 +1,27 @@
+import { ref } from '@common/utils/vueTools'
+import { getAndSetAlbumDetail } from '@renderer/store/album/action'
+import { albumDetailInfo } from '@renderer/store/album/state'
+import { playAlbumDetail } from './action'
+
+export default () => {
+  const listRef = ref<any>(null)
+
+  const getListData = async(source: LX.OnlineSource, id: string, page: number, refresh: boolean) => {
+    await getAndSetAlbumDetail(id, source, page, refresh).then(() => {
+      setTimeout(() => {
+        if (listRef.value) listRef.value.scrollToTop()
+      })
+    }).catch(_ => _)
+  }
+
+  const handlePlayList = (index: number) => {
+    void playAlbumDetail(albumDetailInfo.id, albumDetailInfo.source, albumDetailInfo.list, index)
+  }
+
+  return {
+    listRef,
+    albumDetailInfo,
+    getListData,
+    handlePlayList,
+  }
+}

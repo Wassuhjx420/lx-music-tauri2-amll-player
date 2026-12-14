@@ -1,0 +1,8 @@
+# Keep Rust hot-reload isolated to Rust backend/config changes so dev-data writes & frontend HMR never restart Tauri.
+target/
+*.log
+*.tmp
+../dev-data/
+../dist-renderer/
+../node_modules/
+../src/

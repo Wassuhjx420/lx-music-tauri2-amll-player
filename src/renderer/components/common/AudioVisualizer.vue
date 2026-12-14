@@ -1,0 +1,231 @@
+<template>
+  <div :class="$style.content">
+    <canvas ref="dom_canvas" :class="$style.canvas" />
+  </div>
+</template>
+
+<script>
+import { ref, onBeforeUnmount, onMounted } from '@common/utils/vueTools'
+import { onAudioSpectrum, setAudioSpectrumSubscription } from '@renderer/plugins/player'
+import { isPlay } from '@renderer/store/player/state'
+import { isWindowVisible, onWindowSleep, onWindowWake } from '@renderer/core/windowLifecycle'
+// import { appSetting } from '@renderer/store/setting'
+
+// const themes = {
+//   green: 'rgba(77,175,124,.16)',
+//   blue: 'rgba(52,152,219,.16)',
+//   yellow: 'rgba(233,212,96,.22)',
+//   orange: 'rgba(245,171,53,.16)',
+//   red: 'rgba(214,69,65,.12)',
+//   pink: 'rgba(241,130,141,.16)',
+//   purple: 'rgba(155,89,182,.14)',
+//   grey: 'rgba(108,122,137,.16)',
+//   ming: 'rgba(51,110,123,.14)',
+//   blue2: 'rgba(79,98,208,.14)',
+//   black: 'rgba(39,39,39,.4)',
+//   mid_autumn: 'rgba(74,55,82,.1)',
+//   naruto: 'rgba(87,144,167,.15)',
+//   happy_new_year: 'rgba(192,57,43,.1)',
+// }
+
+const getBarWidth = canvasWidth => {
+  let barWidth = (canvasWidth / 128) * 2.5
+  const width = canvasWidth / 86
+  const diffWidth = barWidth - width
+  // console.log(barWidth - width)
+  // if (barWidth - width > 20) newBarWidth = 20
+  // barWidth = newBarWidth
+  return diffWidth > 32
+    ? canvasWidth / 128 // 4k屏、超宽屏直接显示所有频谱条
+    : diffWidth > 12 ? width : barWidth
+}
+export default {
+  setup() {
+    const dom_canvas = ref(null)
+    const bufferLength = 128
+    let dataArray = new Uint8Array(bufferLength)
+    const removeSpectrumListener = onAudioSpectrum((bins) => {
+      if (!dataArray) return
+      const n = Math.min(bins.length, dataArray.length)
+      for (let i = 0; i < n; i++) dataArray[i] = bins[i]
+    })
+
+    let ctx
+    let WIDTH
+    let HEIGHT
+    let MAX_HEIGHT
+    let barWidth
+    let barHeight
+    let x = 0
+    let isPlaying = false
+    let animationFrameId
+
+    let num
+    let mult
+    const maxNum = 255
+    let frequencyAvg = 0
+
+    // const theme = useRefGetter('theme')
+    // const setting = useRefGetter('setting')
+    let themeColor = getComputedStyle(document.documentElement).getPropertyValue('--color-primary-light-200-alpha-800')
+    // watch(theme, theme => {
+    //   themeColor = themes[theme || 'green']
+    // })
+
+    // https://developer.mozilla.org/zh-CN/docs/Web/API/AnalyserNode/smoothingTimeConstant
+    const renderFrame = () => {
+      if (!isPlaying || !isWindowVisible.value) {
+        animationFrameId = null
+        return
+      }
+      x = 0
+
+      ctx.clearRect(0, 0, WIDTH, HEIGHT)
+      // ctx.fillRect(0, 0, WIDTH, HEIGHT)
+      ctx.fillStyle = themeColor
+      frequencyAvg = 0
+
+      for (let i = 0; i < bufferLength; i++) {
+        mult = Math.floor(i / maxNum)
+        num = mult % 2 === 0 ? (i - maxNum * mult) : (maxNum - (i - maxNum * mult))
+        let spectrum = num > 90 ? 0 : dataArray[num + 20]
+        frequencyAvg += spectrum * 1.2
+      }
+      frequencyAvg /= bufferLength
+      frequencyAvg *= 1.4
+
+      frequencyAvg = frequencyAvg / maxNum
+      // ctx.scale(1, 1 + frequencyAvg)
+
+      for (let i = 0; i < bufferLength; i++) {
+        if (x > WIDTH) break
+
+        barHeight = dataArray[i]
+
+        // let r = barHeight + (25 * (i / bufferLength))
+        // let g = 250 * (i / bufferLength)
+        // let b = 50
+
+        // ctx.fillStyle = 'rgb(' + r + ',' + g + ',' + b + ')'
+        barHeight = (barHeight * frequencyAvg + barHeight * 0.42) * MAX_HEIGHT
+        ctx.fillRect(x, HEIGHT - barHeight, barWidth, barHeight)
+
+        x += barWidth
+      }
+
+      animationFrameId = null
+      if (isPlaying && isWindowVisible.value) animationFrameId = window.requestAnimationFrame(renderFrame)
+    }
+
+    const handlePlay = () => {
+      isPlaying = true
+      barWidth = getBarWidth(WIDTH)
+      if (!dataArray || dataArray.length !== bufferLength) {
+        dataArray = new Uint8Array(bufferLength)
+      }
+      setAudioSpectrumSubscription('audio_visualizer', { fullBins: isWindowVisible.value })
+      if (animationFrameId) {
+        window.cancelAnimationFrame(animationFrameId)
+        animationFrameId = null
+      }
+      if (isWindowVisible.value && ctx) renderFrame()
+    }
+    const handlePause = () => {
+      setAudioSpectrumSubscription('audio_visualizer', { fullBins: false })
+      if (animationFrameId) {
+        window.cancelAnimationFrame(animationFrameId)
+        animationFrameId = null
+      }
+      isPlaying = false
+    }
+
+    const handleResize = () => {
+      const canvas = dom_canvas.value
+      if (!canvas) return
+      canvas.width = canvas.clientWidth
+      canvas.height = canvas.clientHeight
+      WIDTH = canvas.width
+      HEIGHT = canvas.height
+      MAX_HEIGHT = Math.round(HEIGHT * 0.4 / 255 * 10000) / 10000
+      // console.log(MAX_HEIGHT)
+      barWidth = getBarWidth(WIDTH)
+    }
+
+    const rOnWindowSleep = onWindowSleep(() => {
+      setAudioSpectrumSubscription('audio_visualizer', { fullBins: false })
+      if (animationFrameId) {
+        window.cancelAnimationFrame(animationFrameId)
+        animationFrameId = null
+      }
+      if (ctx) ctx.clearRect(0, 0, WIDTH, HEIGHT)
+      const canvas = dom_canvas.value
+      if (canvas) {
+        canvas.width = 0
+        canvas.height = 0
+      }
+    })
+    const rOnWindowWake = onWindowWake(() => {
+      handleResize()
+      if (isPlaying) {
+        setAudioSpectrumSubscription('audio_visualizer', { fullBins: true })
+        if (ctx && !animationFrameId) renderFrame()
+      }
+    })
+
+    window.app_event.on('play', handlePlay)
+    window.app_event.on('pause', handlePause)
+    window.app_event.on('error', handlePause)
+    window.addEventListener('resize', handleResize)
+    onBeforeUnmount(() => {
+      handlePause()
+      removeSpectrumListener()
+      rOnWindowSleep()
+      rOnWindowWake()
+      window.app_event.off('play', handlePlay)
+      window.app_event.off('pause', handlePause)
+      window.app_event.off('error', handlePause)
+      window.removeEventListener('resize', handleResize)
+      const canvas = dom_canvas.value
+      if (canvas) {
+        canvas.width = 0
+        canvas.height = 0
+      }
+      ctx = null
+      dataArray = null
+    })
+
+    onMounted(() => {
+      const canvas = dom_canvas.value
+      ctx = canvas.getContext('2d')
+      canvas.width = canvas.clientWidth
+      canvas.height = canvas.clientHeight
+      WIDTH = canvas.width
+      HEIGHT = canvas.height
+      MAX_HEIGHT = Math.round(HEIGHT * 0.4 / 255 * 10000) / 10000
+      // console.log(MAX_HEIGHT)
+      if (isPlay.value) handlePlay()
+    })
+
+    return {
+      dom_canvas,
+    }
+  },
+}
+</script>
+
+<style lang="less" module>
+.content {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 100;
+}
+.canvas {
+  width: 100%;
+  height: 100%;
+  // opacity: 0.1;
+}
+</style>

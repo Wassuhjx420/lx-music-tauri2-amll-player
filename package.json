@@ -1,0 +1,122 @@
+{
+  "name": "lx-music-tauri2-amll-player",
+  "version": "1.2.2",
+  "description": "LX Music Tauri 2 + Rust 后端优化版",
+  "private": true,
+  "scripts": {
+    "dev:renderer": "cross-env NODE_OPTIONS=--max-http-header-size=200000 NODE_ENV=development webpack serve --config build-config/renderer/webpack.config.dev.js",
+    "build:renderer": "cross-env NODE_ENV=production webpack --config build-config/renderer/webpack.config.prod.js --progress",
+    "build:theme": "node src/common/theme/createThemes.js",
+    "tauri": "tauri",
+    "dev": "node build-config/runner-dev.js",
+    "build": "tauri build",
+    "lint": "eslint --ext .ts,.js,.vue src",
+    "lint:fix": "eslint --ext .ts,.js,.vue --fix src"
+  },
+  "browserslist": [
+    "Edge >= 100",
+    "Chrome >= 100"
+  ],
+  "engines": {
+    "node": ">= 22",
+    "npm": ">=8.5.2"
+  },
+  "keywords": [
+    "music-player",
+    "tauri",
+    "vuejs3"
+  ],
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0",
+    "@tsconfig/recommended": "^1.0.13",
+    "@types/crypto-js": "^4.2.2",
+    "@types/node": "^20.19.39",
+    "@vue/language-plugin-pug": "^3.2.7",
+    "browserslist": "^4.28.2",
+    "chalk": "^4.1.2",
+    "copy-webpack-plugin": "^14.0.0",
+    "core-js": "^3.49.0",
+    "cross-env": "^10.1.0",
+    "css-loader": "^7.1.4",
+    "css-minimizer-webpack-plugin": "^8.0.0",
+    "eslint": "^8.57.1",
+    "eslint-config-standard": "^17.1.0",
+    "eslint-config-standard-with-typescript": "^43.0.1",
+    "eslint-plugin-html": "^8.1.4",
+    "eslint-plugin-vue": "^9.33.0",
+    "eslint-plugin-vue-pug": "^0.6.2",
+    "html-webpack-plugin": "^5.6.7",
+    "less": "^4.6.4",
+    "less-loader": "^12.3.2",
+    "mini-css-extract-plugin": "^2.10.2",
+    "postcss": "^8.5.12",
+    "postcss-loader": "^8.2.1",
+    "postcss-pxtorem": "^6.1.0",
+    "pug": "^3.0.4",
+    "pug-plain-loader": "^1.1.0",
+    "rimraf": "^6.1.3",
+    "svg-sprite-loader": "^6.0.11",
+    "svg-transform-loader": "^2.0.13",
+    "svgo-loader": "^5.0.0",
+    "terser": "^5.46.2",
+    "terser-webpack-plugin": "^5.5.0",
+    "ts-loader": "^9.5.7",
+    "typescript": "5.9.3",
+    "vue-eslint-parser": "^9.4.3",
+    "vue-loader": "^17.4.2",
+    "webpack": "^5.106.2",
+    "webpack-cli": "^7.0.2",
+    "webpack-dev-server": "5.2.3",
+    "webpack-merge": "^6.0.1"
+  },
+  "dependencies": {
+    "@applemusic-like-lyrics/core": "0.5.2",
+    "@applemusic-like-lyrics/lyric": "1.0.2",
+    "@pixi/app": "7.4.3",
+    "@pixi/core": "7.4.3",
+    "@pixi/display": "7.4.3",
+    "@pixi/filter-blur": "7.4.3",
+    "@pixi/filter-bulge-pinch": "5.1.1",
+    "@pixi/filter-color-matrix": "7.4.3",
+    "@pixi/sprite": "7.4.3",
+    "@simonwep/pickr": "^1.9.1",
+    "@tauri-apps/api": "^2.5.0",
+    "@tauri-apps/plugin-clipboard-manager": "^2.2.2",
+    "@tauri-apps/plugin-dialog": "^2.2.1",
+    "@tauri-apps/plugin-global-shortcut": "^2.2.0",
+    "@tauri-apps/plugin-opener": "^2.2.6",
+    "buffer": "^6.0.3",
+    "comlink": "~4.3.1",
+    "crypto-js": "^4.2.0",
+    "hls.js": "1.6.15",
+    "iconv-lite": "^0.7.2",
+    "image-size": "^1.1.0",
+    "jschardet": "^3.1.4",
+    "long": "^5.3.2",
+    "message2call": "^0.1.3",
+    "sortablejs": "^1.15.7",
+    "vue": "~3.3.13",
+    "vue-router": "~4.5.1"
+  },
+  "overrides": {
+    "got": "^11",
+    "json5": "latest",
+    "node-abi": "latest",
+    "minimatch": "latest",
+    "semver": "latest",
+    "posthtml": "latest",
+    "svg-transform-loader": {
+      "postcss": "^8"
+    },
+    "svg-sprite-loader": {
+      "postcss": "^8"
+    },
+    "svg-baker": {
+      "postcss": "^8"
+    },
+    "braces": "latest",
+    "micromatch": "latest",
+    "http-cache-semantics": "latest"
+  }
+}

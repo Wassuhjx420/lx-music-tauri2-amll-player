@@ -1,0 +1,828 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+
+const hasTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+export const freqs = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const
+type Freqs = (typeof freqs)[number]
+
+export const freqsPreset = [
+  { name: 'pop', hz31: 6, hz62: 5, hz125: -3, hz250: -2, hz500: 5, hz1000: 4, hz2000: -4, hz4000: -3, hz8000: 6, hz16000: 4 },
+  { name: 'dance', hz31: 4, hz62: 3, hz125: -4, hz250: -6, hz500: 0, hz1000: 0, hz2000: 3, hz4000: 4, hz8000: 4, hz16000: 5 },
+  { name: 'rock', hz31: 7, hz62: 6, hz125: 2, hz250: 1, hz500: -3, hz1000: -4, hz2000: 2, hz4000: 1, hz8000: 4, hz16000: 5 },
+  { name: 'classical', hz31: 6, hz62: 7, hz125: 1, hz250: 2, hz500: -1, hz1000: 1, hz2000: -4, hz4000: -6, hz8000: -7, hz16000: -8 },
+  { name: 'vocal', hz31: -5, hz62: -6, hz125: -4, hz250: -3, hz500: 3, hz1000: 4, hz2000: 5, hz4000: 4, hz8000: -3, hz16000: -3 },
+  { name: 'slow', hz31: 5, hz62: 4, hz125: 2, hz250: 0, hz500: -2, hz1000: 0, hz2000: 3, hz4000: 6, hz8000: 7, hz16000: 8 },
+  { name: 'electronic', hz31: 6, hz62: 5, hz125: 0, hz250: -5, hz500: -4, hz1000: 0, hz2000: 6, hz4000: 8, hz8000: 8, hz16000: 7 },
+  { name: 'subwoofer', hz31: 8, hz62: 7, hz125: 5, hz250: 4, hz500: 0, hz1000: 0, hz2000: 0, hz4000: 0, hz8000: 0, hz16000: 0 },
+  { name: 'soft', hz31: -5, hz62: -5, hz125: -4, hz250: -4, hz500: 3, hz1000: 2, hz2000: 4, hz4000: 4, hz8000: 0, hz16000: 0 },
+] as const
+
+export const convolutions = [
+  { name: 'telephone', mainGain: 0.0, sendGain: 3.0, source: 'filter-telephone.wav' },
+  { name: 's2_r4_bd', mainGain: 1.8, sendGain: 0.9, source: 's2_r4_bd.wav' },
+  { name: 'bright_hall', mainGain: 0.8, sendGain: 2.4, source: 'bright-hall.wav' },
+  { name: 'cinema_diningroom', mainGain: 0.6, sendGain: 2.3, source: 'cinema-diningroom.wav' },
+  { name: 'dining_living_true_stereo', mainGain: 0.6, sendGain: 1.8, source: 'dining-living-true-stereo.wav' },
+  { name: 'living_bedroom_leveled', mainGain: 0.6, sendGain: 2.1, source: 'living-bedroom-leveled.wav' },
+  { name: 'spreader50_65ms', mainGain: 1, sendGain: 2.5, source: 'spreader50-65ms.wav' },
+  { name: 's3_r1_bd', mainGain: 1.8, sendGain: 0.8, source: 's3_r1_bd.wav' },
+  { name: 'matrix_1', mainGain: 1.5, sendGain: 0.9, source: 'matrix-reverb1.wav' },
+  { name: 'matrix_2', mainGain: 1.3, sendGain: 1, source: 'matrix-reverb2.wav' },
+  { name: 'cardiod_35_10_spread', mainGain: 1.8, sendGain: 0.6, source: 'cardiod-35-10-spread.wav' },
+  { name: 'tim_omni_35_10_magnetic', mainGain: 1, sendGain: 0.2, source: 'tim-omni-35-10-magnetic.wav' },
+  { name: 'feedback_spring', mainGain: 1.8, sendGain: 0.8, source: 'feedback-spring.wav' },
+] as const
+
+export const soundR = 0.5
+
+export interface RustAudioDeviceInfo {
+  deviceId: string
+  label: string
+  isDefault: boolean
+}
+
+export interface RustAudioSnapshot {
+  status: 'idle' | 'loading' | 'playing' | 'paused' | 'ended' | 'error'
+  positionMs: number
+  durationMs: number
+  playbackRate: number
+  volume: number
+  muted: boolean
+  hasSource: boolean
+  errorCode?: number | null
+}
+
+type Noop = () => void
+type LowFreqListener = (value: number) => void
+type SpectrumListener = (bins: Uint8Array) => void
+
+let created = false
+let tauriUnlistens: UnlistenFn[] = []
+
+let currentSrc = ''
+let activeEpoch = 0
+let playing = false
+let paused = true
+let hasLoaded = false
+let seekGuardUntilPerfMs = 0
+let muted = false
+let volume = 1
+let playbackRate = 1
+let preservesPitch = true
+let loopPlay = false
+let durationSec = 0
+let lastErrorCode: number | undefined
+
+// 120Hz smooth clock interpolation driven by Rust `audio_progress` + `performance.now()`
+let syncedPosSec = 0
+let syncedAtPerfMs = 0
+let clockAdvancing = false
+
+// Sound effects local mirror
+const eqGains = new Array<number>(freqs.length).fill(0)
+let eqFlushScheduled = false
+let biquadMap: Map<`hz${Freqs}`, BiquadFilterNode> | null = null
+
+let convolverMainGain = 1
+let convolverSendGain = 0
+let convolverActive = false
+
+let pannerEnabled = false
+let pannerSoundR = 0.5
+let pannerSpeed = 5
+
+const eqListeners: Record<string, Set<Noop>> = {
+  playing: new Set(),
+  pause: new Set(),
+  ended: new Set(),
+  error: new Set(),
+  loadeddata: new Set(),
+  loadstart: new Set(),
+  canplay: new Set(),
+  emptied: new Set(),
+  timeupdate: new Set(),
+  waiting: new Set(),
+}
+
+const lowFreqListeners = new Set<LowFreqListener>()
+const spectrumListeners = new Set<SpectrumListener>()
+const deviceChangeListeners = new Set<Noop>()
+
+const lowFreqSubKeys = new Set<string>()
+const fullBinsSubKeys = new Set<string>()
+let subscribedLowFreq = false
+let subscribedFullBins = false
+let spectrumShimReleaseTimer: ReturnType<typeof setTimeout> | null = null
+let latestLowFreq = 0
+const latestSpectrumBins = new Uint8Array(128)
+let analyserShim: AnalyserNode | null = null
+
+const emitCallbacks = (name: keyof typeof eqListeners) => {
+  for (const cb of [...eqListeners[name]]) {
+    try {
+      cb()
+    } catch (err) {
+      console.error(`[player:${name}] listener error:`, err)
+    }
+  }
+}
+
+const freezeClock = (posSec?: number) => {
+  const cur = posSec ?? getCurrentTime()
+  syncedPosSec = Math.max(0, Number.isFinite(cur) ? cur : 0)
+  syncedAtPerfMs = performance.now()
+  clockAdvancing = false
+}
+
+const resumeClock = (posSec?: number) => {
+  if (posSec != null && Number.isFinite(posSec)) {
+    syncedPosSec = Math.max(0, posSec)
+  }
+  syncedAtPerfMs = performance.now()
+  clockAdvancing = true
+}
+
+const syncSpectrumSubscription = () => {
+  const wantLow = lowFreqSubKeys.size > 0
+  const wantFull = fullBinsSubKeys.size > 0
+  if (wantLow === subscribedLowFreq && wantFull === subscribedFullBins) return
+  subscribedLowFreq = wantLow
+  subscribedFullBins = wantFull
+  if (!wantLow) latestLowFreq = 0
+  if (!wantFull) latestSpectrumBins.fill(0)
+  if (!hasTauri()) return
+  void invoke('audio_set_spectrum_mode', {
+    lowFreq: wantLow,
+    fullBins: wantFull,
+  }).catch(() => {})
+}
+
+export const setAudioSpectrumSubscription = (
+  key: string,
+  options: { lowFreq?: boolean, fullBins?: boolean },
+) => {
+  if (options.lowFreq != null) {
+    if (options.lowFreq) lowFreqSubKeys.add(key)
+    else lowFreqSubKeys.delete(key)
+  }
+  if (options.fullBins != null) {
+    if (options.fullBins) fullBinsSubKeys.add(key)
+    else fullBinsSubKeys.delete(key)
+  }
+  syncSpectrumSubscription()
+}
+
+export const getLatestAudioLowFreq = () => latestLowFreq
+
+export const onAudioLowFreq = (listener: LowFreqListener): Noop => {
+  lowFreqListeners.add(listener)
+  return () => {
+    lowFreqListeners.delete(listener)
+  }
+}
+
+export const onAudioSpectrum = (listener: SpectrumListener): Noop => {
+  spectrumListeners.add(listener)
+  return () => {
+    spectrumListeners.delete(listener)
+  }
+}
+
+export const onAudioDeviceChanged = (listener: Noop): Noop => {
+  deviceChangeListeners.add(listener)
+  return () => {
+    deviceChangeListeners.delete(listener)
+  }
+}
+
+const flushEqGains = () => {
+  eqFlushScheduled = false
+  if (!hasTauri()) return
+  void invoke('audio_set_eq', { gains: [...eqGains] }).catch((err) => {
+    console.error('[player] audio_set_eq failed:', err)
+  })
+}
+
+const scheduleEqFlush = () => {
+  if (eqFlushScheduled) return
+  eqFlushScheduled = true
+  queueMicrotask(flushEqGains)
+}
+
+export const setBiquadBands = (gains: number[]) => {
+  let changed = false
+  for (let i = 0; i < freqs.length; i++) {
+    const next = Number.isFinite(gains[i]) ? gains[i] : 0
+    if (eqGains[i] !== next) {
+      eqGains[i] = next
+      changed = true
+    }
+  }
+  if (changed && hasTauri()) {
+    eqFlushScheduled = false
+    void invoke('audio_set_eq', { gains: [...eqGains] }).catch((err) => {
+      console.error('[player] audio_set_eq failed:', err)
+    })
+  }
+}
+
+const initBiquadMap = () => {
+  if (biquadMap) return
+  biquadMap = new Map()
+  freqs.forEach((freq, idx) => {
+    const gainParam = {
+      get value() {
+        return eqGains[idx]
+      },
+      set value(v: number) {
+        const next = Number.isFinite(v) ? v : 0
+        if (eqGains[idx] !== next) {
+          eqGains[idx] = next
+          scheduleEqFlush()
+        }
+      },
+    }
+    const stub = {
+      type: 'peaking',
+      frequency: { value: freq },
+      Q: { value: 1.4 },
+      gain: gainParam,
+      connect() {
+        return stub
+      },
+      disconnect() {},
+    } as unknown as BiquadFilterNode
+    biquadMap!.set(`hz${freq}`, stub)
+  })
+}
+
+const handleAudioEventPayload = (payload: Record<string, any> | null | undefined) => {
+  if (!payload || typeof payload !== 'object') return
+
+  if ('loadStart' in payload) {
+    const d = payload.loadStart as { epoch?: number }
+    if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
+    if (typeof d?.epoch === 'number') activeEpoch = d.epoch
+    hasLoaded = false
+    seekGuardUntilPerfMs = 0
+    lastErrorCode = undefined
+    emitCallbacks('loadstart')
+    return
+  }
+
+  if ('loadedData' in payload) {
+    const d = payload.loadedData as { epoch?: number, durationMs?: number, duration_ms?: number }
+    if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
+    if (typeof d?.epoch === 'number') activeEpoch = d.epoch
+    hasLoaded = true
+    durationSec = Math.max(0, ((d?.durationMs ?? d?.duration_ms) ?? 0) / 1000)
+    emitCallbacks('loadeddata')
+    return
+  }
+
+  if ('canPlay' in payload) {
+    const d = payload.canPlay as { epoch?: number, durationMs?: number, duration_ms?: number }
+    if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
+    if (typeof d?.epoch === 'number') activeEpoch = d.epoch
+    hasLoaded = true
+    const durMs = (d?.durationMs ?? d?.duration_ms) ?? 0
+    if (durMs > 0) {
+      durationSec = durMs / 1000
+    }
+    emitCallbacks('canplay')
+    return
+  }
+
+  if ('playing' in payload) {
+    const d = payload.playing as { epoch?: number }
+    if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
+    if (typeof d?.epoch === 'number') activeEpoch = d.epoch
+    hasLoaded = true
+    playing = true
+    paused = false
+    lastErrorCode = undefined
+    resumeClock()
+    emitCallbacks('playing')
+    return
+  }
+
+  if ('paused' in payload) {
+    const d = payload.paused as { epoch?: number }
+    if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
+    playing = false
+    paused = true
+    freezeClock()
+    emitCallbacks('pause')
+    return
+  }
+
+  if ('waiting' in payload) {
+    const d = payload.waiting as { epoch?: number }
+    if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
+    playing = false
+    freezeClock()
+    emitCallbacks('waiting')
+    return
+  }
+
+  if ('ended' in payload) {
+    const d = payload.ended as { epoch?: number }
+    if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
+    playing = false
+    paused = true
+    seekGuardUntilPerfMs = 0
+    freezeClock(durationSec > 0 ? durationSec : undefined)
+    if (loopPlay && currentSrc) {
+      setCurrentTime(0)
+      setPlay()
+      return
+    }
+    emitCallbacks('ended')
+    return
+  }
+
+  if ('emptied' in payload) {
+    const d = payload.emptied as { epoch?: number }
+    if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
+    playing = false
+    paused = true
+    hasLoaded = false
+    seekGuardUntilPerfMs = 0
+    currentSrc = ''
+    durationSec = 0
+    freezeClock(0)
+    emitCallbacks('emptied')
+    return
+  }
+
+  if ('error' in payload) {
+    const d = payload.error as { epoch?: number, code?: number, message?: string }
+    if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
+    playing = false
+    paused = true
+    lastErrorCode = typeof d?.code === 'number' ? d.code : 4
+    freezeClock()
+    if (d?.message) {
+      console.error('[rust-audio] playback error:', d.message)
+    }
+    emitCallbacks('error')
+  }
+}
+
+const handleAudioProgressPayload = (payload: Record<string, any> | null | undefined) => {
+  const prog = payload?.progress as
+    | {
+      epoch?: number
+      positionMs?: number
+      position_ms?: number
+      durationMs?: number
+      duration_ms?: number
+      playbackRate?: number
+      playback_rate?: number
+    }
+    | undefined
+  if (!prog) return
+  if (typeof prog.epoch === 'number' && prog.epoch < activeEpoch) return
+
+  const durMs = prog.durationMs ?? prog.duration_ms
+  if (typeof durMs === 'number' && durMs > 0) {
+    durationSec = durMs / 1000
+  }
+  const rate = prog.playbackRate ?? prog.playback_rate
+  if (typeof rate === 'number' && rate > 0) {
+    playbackRate = rate
+  }
+  const posMs = prog.positionMs ?? prog.position_ms ?? 0
+  const posSec = Math.max(0, posMs / 1000)
+  const clampedPos = durationSec > 0 ? Math.min(posSec, durationSec) : posSec
+  const now = performance.now()
+  if (now < seekGuardUntilPerfMs && Math.abs(clampedPos - syncedPosSec) > 0.75) {
+    emitCallbacks('timeupdate')
+    return
+  }
+  seekGuardUntilPerfMs = 0
+  syncedPosSec = clampedPos
+  syncedAtPerfMs = now
+  emitCallbacks('timeupdate')
+}
+
+export const createAudio = () => {
+  if (created) return
+  created = true
+  initBiquadMap()
+
+  if (!hasTauri()) return
+  void listen<Record<string, any>>('audio_event', (evt) => {
+    handleAudioEventPayload(evt.payload)
+  }).then((unlisten) => {
+    tauriUnlistens.push(unlisten)
+  })
+  void listen<Record<string, any>>('audio_progress', (evt) => {
+    handleAudioProgressPayload(evt.payload)
+  }).then((unlisten) => {
+    tauriUnlistens.push(unlisten)
+  })
+  void listen<number>('audio_low_freq', (evt) => {
+    const val = typeof evt.payload === 'number' && Number.isFinite(evt.payload) ? evt.payload : 0
+    latestLowFreq = val
+    for (const cb of [...lowFreqListeners]) {
+      try {
+        cb(val)
+      } catch {}
+    }
+  }).then((unlisten) => {
+    tauriUnlistens.push(unlisten)
+  })
+  void listen<number[]>('audio_spectrum', (evt) => {
+    const bins = evt.payload
+    if (!Array.isArray(bins)) return
+    const n = Math.min(bins.length, latestSpectrumBins.length)
+    for (let i = 0; i < n; i++) {
+      latestSpectrumBins[i] = bins[i] ?? 0
+    }
+    if (n < latestSpectrumBins.length) {
+      latestSpectrumBins.fill(0, n)
+    }
+    for (const cb of [...spectrumListeners]) {
+      try {
+        cb(latestSpectrumBins)
+      } catch {}
+    }
+  }).then((unlisten) => {
+    tauriUnlistens.push(unlisten)
+  })
+  void listen('audio_device_changed', () => {
+    window.app_event?.playerDeviceChanged()
+    for (const cb of [...deviceChangeListeners]) {
+      try {
+        cb()
+      } catch {}
+    }
+  }).then((unlisten) => {
+    tauriUnlistens.push(unlisten)
+  })
+}
+
+export const hydrateAudioSnapshot = (snapshot: RustAudioSnapshot | null | undefined) => {
+  if (!snapshot) return
+  currentSrc = snapshot.hasSource ? '__rust_active__' : ''
+  durationSec = Math.max(0, snapshot.durationMs / 1000)
+  playbackRate = snapshot.playbackRate > 0 ? snapshot.playbackRate : 1
+  volume = snapshot.volume
+  muted = snapshot.muted
+  lastErrorCode = snapshot.errorCode ?? undefined
+
+  const posSec = Math.max(0, snapshot.positionMs / 1000)
+  if (snapshot.status === 'playing') {
+    playing = true
+    paused = false
+    resumeClock(posSec)
+  } else {
+    playing = false
+    paused = true
+    freezeClock(posSec)
+  }
+}
+
+export const getAudioContext = (): AudioContext => {
+  return null as unknown as AudioContext
+}
+
+export const setMaxOutputChannelCount = (enable: boolean) => {
+  if (!hasTauri()) return
+  void invoke('audio_set_max_channels', { enable: Boolean(enable) }).catch((err) => {
+    console.error('[player] audio_set_max_channels failed:', err)
+  })
+}
+
+export const getAnalyser = (): AnalyserNode | null => {
+  if (analyserShim) return analyserShim
+  analyserShim = {
+    fftSize: 256,
+    frequencyBinCount: 128,
+    getByteFrequencyData(array: Uint8Array) {
+      setAudioSpectrumSubscription('__analyser_shim__', { fullBins: true })
+      if (spectrumShimReleaseTimer) clearTimeout(spectrumShimReleaseTimer)
+      spectrumShimReleaseTimer = setTimeout(() => {
+        spectrumShimReleaseTimer = null
+        setAudioSpectrumSubscription('__analyser_shim__', { fullBins: false })
+      }, 2000)
+      const n = Math.min(array.length, latestSpectrumBins.length)
+      for (let i = 0; i < n; i++) array[i] = latestSpectrumBins[i]
+    },
+  } as unknown as AnalyserNode
+  return analyserShim
+}
+
+export const getBiquadFilter = () => {
+  initBiquadMap()
+  return biquadMap!
+}
+
+export const setConvolver = (
+  buffer: AudioBuffer | ArrayBuffer | Uint8Array | null,
+  mainGain: number,
+  sendGain: number,
+) => {
+  convolverMainGain = Number.isFinite(mainGain) ? mainGain : 1
+  convolverSendGain = Number.isFinite(sendGain) ? sendGain : 0
+
+  if (buffer == null) {
+    convolverActive = false
+    convolverMainGain = 1
+    convolverSendGain = 0
+    if (hasTauri()) {
+      void invoke('audio_set_convolution', {
+        wavBytes: null,
+        mainGain: 1,
+        sendGain: 0,
+        clear: true,
+      }).catch((err) => {
+        console.error('[player] audio_set_convolution clear failed:', err)
+      })
+    }
+    return
+  }
+
+  let bytes: number[] | null = null
+  if (buffer instanceof ArrayBuffer) {
+    bytes = Array.from(new Uint8Array(buffer))
+  } else if (buffer instanceof Uint8Array) {
+    bytes = Array.from(buffer)
+  }
+
+  convolverActive = true
+  if (hasTauri()) {
+    void invoke('audio_set_convolution', {
+      wavBytes: bytes,
+      mainGain: convolverMainGain,
+      sendGain: convolverSendGain,
+      clear: false,
+    }).catch((err) => {
+      console.error('[player] audio_set_convolution failed:', err)
+    })
+  }
+}
+
+export const setConvolverMainGain = (gain: number) => {
+  if (!convolverActive || convolverMainGain === gain) return
+  convolverMainGain = gain
+  if (!hasTauri()) return
+  void invoke('audio_set_convolution', {
+    wavBytes: null,
+    mainGain: convolverMainGain,
+    sendGain: convolverSendGain,
+    clear: false,
+  }).catch(() => {})
+}
+
+export const setConvolverSendGain = (gain: number) => {
+  if (!convolverActive || convolverSendGain === gain) return
+  convolverSendGain = gain
+  if (!hasTauri()) return
+  void invoke('audio_set_convolution', {
+    wavBytes: null,
+    mainGain: convolverMainGain,
+    sendGain: convolverSendGain,
+    clear: false,
+  }).catch(() => {})
+}
+
+export const setPannerSoundR = (r: number) => {
+  pannerSoundR = r
+  if (pannerEnabled && hasTauri()) {
+    void invoke('audio_set_panner', {
+      enabled: true,
+      soundR: pannerSoundR,
+      speed: pannerSpeed,
+    }).catch(() => {})
+  }
+}
+
+export const setPannerSpeed = (speed: number) => {
+  pannerSpeed = speed
+  if (pannerEnabled && hasTauri()) {
+    void invoke('audio_set_panner', {
+      enabled: true,
+      soundR: pannerSoundR,
+      speed: pannerSpeed,
+    }).catch(() => {})
+  }
+}
+
+export const stopPanner = () => {
+  pannerEnabled = false
+  if (hasTauri()) {
+    void invoke('audio_set_panner', {
+      enabled: false,
+      soundR: pannerSoundR,
+      speed: pannerSpeed,
+    }).catch(() => {})
+  }
+}
+
+export const startPanner = () => {
+  pannerEnabled = true
+  if (hasTauri()) {
+    void invoke('audio_set_panner', {
+      enabled: true,
+      soundR: pannerSoundR,
+      speed: pannerSpeed,
+    }).catch(() => {})
+  }
+}
+
+export const setPitchShifter = (val: number) => {
+  if (!hasTauri()) return
+  void invoke('audio_set_pitch_shifter', { val }).catch((err) => {
+    console.error('[player] audio_set_pitch_shifter failed:', err)
+  })
+}
+
+// Rust WASAPI output supports changing output devices dynamically without blocking DSP/visualizer
+export const hasInitedAdvancedAudioFeatures = (): boolean => false
+
+export const setResource = (src: string) => {
+  currentSrc = src
+  durationSec = 0
+  hasLoaded = false
+  seekGuardUntilPerfMs = 0
+  lastErrorCode = undefined
+  freezeClock(0)
+  if (!hasTauri()) return
+
+  if (!src) {
+    void invoke('audio_stop').catch(() => {})
+    return
+  }
+
+  activeEpoch += 1
+  const localReqEpoch = activeEpoch
+  void invoke<number>('audio_load', {
+    src,
+    proxy: null,
+    headers: null,
+    autoPlay: true,
+  })
+    .then((serverEpoch) => {
+      if (typeof serverEpoch === 'number' && serverEpoch > activeEpoch) {
+        activeEpoch = serverEpoch
+      } else if (typeof serverEpoch === 'number' && localReqEpoch === activeEpoch) {
+        activeEpoch = serverEpoch
+      }
+    })
+    .catch((err) => {
+      console.error('[player] audio_load failed:', err)
+      lastErrorCode = 4
+      emitCallbacks('error')
+    })
+}
+
+export const setPlay = () => {
+  if (!currentSrc) return
+  if (!hasTauri()) return
+  void invoke('audio_play').catch((err) => {
+    console.error('[player] audio_play failed:', err)
+  })
+}
+
+export const setPause = () => {
+  if (!hasTauri()) return
+  void invoke('audio_pause').catch((err) => {
+    console.error('[player] audio_pause failed:', err)
+  })
+}
+
+export const setStop = () => {
+  currentSrc = ''
+  playing = false
+  paused = true
+  hasLoaded = false
+  seekGuardUntilPerfMs = 0
+  durationSec = 0
+  lastErrorCode = undefined
+  freezeClock(0)
+  if (!hasTauri()) return
+  activeEpoch += 1
+  void invoke('audio_stop').catch((err) => {
+    console.error('[player] audio_stop failed:', err)
+  })
+}
+
+export const isEmpty = (): boolean => !currentSrc
+
+export const isLoaded = (): boolean => Boolean(currentSrc && hasLoaded)
+
+export const setLoopPlay = (isLoop: boolean) => {
+  loopPlay = isLoop
+}
+
+export const getPlaybackRate = (): number => {
+  return playbackRate
+}
+
+export const setPlaybackRate = (rate: number) => {
+  const safe = Number.isFinite(rate) && rate > 0 ? rate : 1
+  if (clockAdvancing) {
+    syncedPosSec = getCurrentTime()
+    syncedAtPerfMs = performance.now()
+  }
+  playbackRate = safe
+  if (!hasTauri()) return
+  void invoke('audio_set_playback_rate', { rate: safe }).catch(() => {})
+}
+
+export const setPreservesPitch = (val: boolean) => {
+  preservesPitch = Boolean(val)
+  if (!hasTauri()) return
+  void invoke('audio_set_preserves_pitch', { preservesPitch }).catch(() => {})
+}
+
+export const getMute = (): boolean => {
+  return muted
+}
+
+export const setMute = (isMute: boolean) => {
+  muted = Boolean(isMute)
+  if (!hasTauri()) return
+  void invoke('audio_set_mute', { isMute: muted }).catch(() => {})
+}
+
+export const getCurrentTime = () => {
+  if (!currentSrc) return syncedPosSec || 0
+  if (!clockAdvancing) return syncedPosSec || 0
+  const elapsedSec = Math.max(0, (performance.now() - syncedAtPerfMs) / 1000) * playbackRate
+  const est = syncedPosSec + elapsedSec
+  return durationSec > 0 ? Math.min(est, durationSec) : est
+}
+
+export const setCurrentTime = (time: number) => {
+  const t = Math.max(0, Number.isFinite(time) ? time : 0)
+  const clamped = durationSec > 0 ? Math.min(t, durationSec) : t
+  syncedPosSec = clamped
+  syncedAtPerfMs = performance.now()
+  if (!currentSrc || !hasTauri()) return
+  seekGuardUntilPerfMs = performance.now() + 450
+  void invoke('audio_seek', { timeSec: clamped }).catch((err) => {
+    seekGuardUntilPerfMs = 0
+    console.error('[player] audio_seek failed:', err)
+  })
+}
+
+export const listAudioDevices = async(): Promise<RustAudioDeviceInfo[]> => {
+  if (!hasTauri()) return []
+  try {
+    return await invoke<RustAudioDeviceInfo[]>('audio_list_devices')
+  } catch (err) {
+    console.error('[player] audio_list_devices failed:', err)
+    return []
+  }
+}
+
+export const setMediaDeviceId = async(mediaDeviceId: string): Promise<void> => {
+  if (!hasTauri()) return
+  await invoke('audio_set_device', { deviceId: mediaDeviceId || 'default' })
+}
+
+export const setVolume = (vol: number) => {
+  volume = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 1))
+  if (!hasTauri()) return
+  void invoke('audio_set_volume', { volume }).catch(() => {})
+}
+
+export const getDuration = () => {
+  return durationSec || 0
+}
+
+const addListener = (bucket: keyof typeof eqListeners, callback: Noop): Noop => {
+  if (!created) createAudio()
+  eqListeners[bucket].add(callback)
+  return () => {
+    eqListeners[bucket].delete(callback)
+  }
+}
+
+export const onPlaying = (callback: Noop) => addListener('playing', callback)
+export const onPause = (callback: Noop) => addListener('pause', callback)
+export const onEnded = (callback: Noop) => addListener('ended', callback)
+export const onError = (callback: Noop) => addListener('error', callback)
+export const onLoadeddata = (callback: Noop) => addListener('loadeddata', callback)
+export const onLoadstart = (callback: Noop) => addListener('loadstart', callback)
+export const onCanplay = (callback: Noop) => addListener('canplay', callback)
+export const onEmptied = (callback: Noop) => addListener('emptied', callback)
+export const onTimeupdate = (callback: Noop) => addListener('timeupdate', callback)
+export const onWaiting = (callback: Noop) => addListener('waiting', callback)
+
+export const onVisibilityChange = (callback: Noop) => {
+  document.addEventListener('visibilitychange', callback)
+  return () => {
+    document.removeEventListener('visibilitychange', callback)
+  }
+}
+
+export const getErrorCode = () => {
+  return lastErrorCode
+}
+
+export const isPlayingNow = () => playing && !paused

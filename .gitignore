@@ -1,0 +1,29 @@
+# Dependencies & build outputs
+/node_modules
+/dist-renderer
+/dist
+/src-tauri/target
+
+# Personal / local runtime data & secrets (MUST NEVER BE COMMITTED)
+/dev-data
+dev-data/
+audio_cache/
+user_api_scripts/
+theme_images/
+.webview2/
+lx.data.db*
+config_v2.json
+user_api.json
+hot_key.json
+data.json
+.env
+.env.*
+*.local
+
+# Debug / OS / temp files
+*.pdb
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

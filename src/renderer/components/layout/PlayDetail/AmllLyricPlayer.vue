@@ -1,0 +1,773 @@
+<template>
+  <div
+    ref="root"
+    :class="$style.root"
+    :style="rootStyle"
+    @contextmenu.stop.prevent="handleContextMenu"
+  />
+</template>
+
+<script setup lang="ts">
+import '@applemusic-like-lyrics/core/style.css'
+import { LyricPlayer } from '@applemusic-like-lyrics/core'
+import type { LyricLineMouseEvent } from '@applemusic-like-lyrics/core'
+import { onBeforeUnmount, onMounted, ref, watch } from '@common/utils/vueTools'
+import { getCurrentTime } from '@renderer/plugins/player'
+import { getHeavyRenderResumeAt, isWindowVisible, onHeavyRenderPause, onWindowSleep, onWindowWake } from '@renderer/core/windowLifecycle'
+import {
+  parseAmllLyric,
+  type AmllLyricOptions,
+  type AmllLyricSource,
+} from './amllLyricAdapter'
+import {
+  bumpAmllLayoutEpoch,
+  cancelLyricPrewarm,
+  installAmllPerfPatch,
+  prepareAmllLyricGroups,
+  startLyricPrewarm,
+  syncLyricSlidingWindow,
+} from './amllPerfPatch'
+
+interface Props {
+  musicId?: string
+  source: AmllLyricSource
+  nowPlayTime: number
+  isPlaying: boolean
+  playbackRate: number
+  lyricOffset: number
+  tempOffset: number
+  align: 'left' | 'center' | 'right'
+  fontSize: number
+  showTranslation: boolean
+  showRomanization: boolean
+  swapExtendedLyrics: boolean
+  useWordLyrics: boolean
+}
+
+const props = defineProps<Props>()
+const emit = defineEmits<{
+  ready: []
+  error: [error: unknown]
+  seek: [seconds: number]
+  contextmenu: [eventInfo: MouseEvent]
+}>()
+
+const root = ref<HTMLElement | null>(null)
+const rootStyle = ref<Record<string, string>>({})
+
+let player: LyricPlayer | null = null
+let animationFrame = 0
+let lastFrameTime = 0
+let estimatedPlayTime = 0
+let hasFailed = false
+let lyricLoadId = 0
+let pausedUpdateUntil = 0
+let bgGroups: LyricPlayer['currentLyricGroups'] = []
+let delayedBackgroundLines = new WeakSet<object>()
+let frozenBackgroundLines = new WeakSet<object>()
+let normalizedAnimations = new WeakSet<Animation>()
+let normalizedBgLines = new WeakSet<object>()
+let resizeObserver: ResizeObserver | null = null
+let resizeTimer: ReturnType<typeof setTimeout> | null = null
+let resizeRaf = 0
+let heavyResumeTimer: ReturnType<typeof setTimeout> | null = null
+let emptyClearTimer: ReturnType<typeof setTimeout> | null = null
+let pendingVisualRelayout = false
+let lastRootWidth = 0
+let lastRootHeight = 0
+
+const scheduleResizeCalc = () => {
+  if (resizeRaf) cancelAnimationFrame(resizeRaf)
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = 0
+    if (!player || hasFailed) return
+    const currentWidth = root.value?.clientWidth ?? 0
+    const currentHeight = root.value?.clientHeight ?? 0
+    const widthChanged = currentWidth > 0 && Math.abs(currentWidth - lastRootWidth) > 1
+    const heightChanged = currentHeight > 0 && Math.abs(currentHeight - lastRootHeight) > 1
+    const needVisual = pendingVisualRelayout
+    pendingVisualRelayout = false
+    if (!widthChanged && !heightChanged && !needVisual) return
+
+    if (widthChanged || needVisual) {
+      applyRootStyle()
+      lastRootWidth = currentWidth
+      bumpAmllLayoutEpoch(player)
+      cancelLyricPrewarm(player)
+    }
+    if (heightChanged) {
+      lastRootHeight = currentHeight
+    }
+    void player.calcLayout(true, true).then(() => {
+      if (!player || hasFailed) return
+      player.update(0)
+      if ((widthChanged || needVisual) && player.currentLyricGroups.length) {
+        startLyricPrewarm(player, 280)
+      }
+    })
+  })
+}
+
+const handleResize = () => {
+  if (resizeTimer) clearTimeout(resizeTimer)
+  resizeTimer = setTimeout(() => {
+    resizeTimer = null
+    scheduleResizeCalc()
+  }, 64)
+}
+
+const lrcOptimizeOptions = {
+  normalizeSpaces: true,
+  resetLineTimestamps: true,
+  convertExcessiveBackgroundLines: true,
+  syncMainAndBackgroundLines: true,
+  cleanUnintentionalOverlaps: true,
+  tryAdvanceStartTime: false,
+}
+
+const ttmlOptimizeOptions = {
+  normalizeSpaces: false,
+  // TTML retains the parser's group timestamp: a main line starts when its earlier x-bg does.
+  // The individual words still carry their own native timestamps for progressive highlighting.
+  resetLineTimestamps: false,
+  convertExcessiveBackgroundLines: false,
+  syncMainAndBackgroundLines: false,
+  cleanUnintentionalOverlaps: false,
+  tryAdvanceStartTime: false,
+}
+
+const getEffectiveTime = (time: number) => Math.round(
+  time * 1000 + props.lyricOffset + props.tempOffset,
+)
+
+const stopAnimation = () => {
+  if (!animationFrame) return
+  cancelAnimationFrame(animationFrame)
+  animationFrame = 0
+  lastFrameTime = 0
+}
+
+const fail = (error: unknown) => {
+  if (hasFailed) return
+  hasFailed = true
+  stopAnimation()
+  player?.dispose()
+  player = null
+  emit('error', error)
+}
+
+const getTextAlign = () => {
+  if (props.align === 'center') return 'center'
+  return props.align === 'right' ? 'right' : 'left'
+}
+
+const getWrapperAlignItems = () => {
+  if (props.align === 'center') return 'center'
+  return props.align === 'right' ? 'flex-end' : 'flex-start'
+}
+
+const applyRootStyle = () => {
+  rootStyle.value = {
+    '--amll-lp-color': 'var(--play-detail-text, #f4f7f8)',
+    '--amll-lp-font-size': `${props.fontSize}rem`,
+    '--amll-lp-width': '100%',
+    '--lyric-line-padding-x': '1em',
+    '--amll-lp-line-padding-x': '1em',
+    '--amll-lp-hover-bg-color': 'rgba(255, 255, 255, .09)',
+    '--amll-text-align': getTextAlign(),
+    '--amll-wrapper-align': getWrapperAlignItems(),
+  }
+}
+
+const updateVisualConfig = () => {
+  applyRootStyle()
+  if (!player) return
+  bumpAmllLayoutEpoch(player)
+  cancelLyricPrewarm(player)
+  player.setAlignAnchor('center')
+  player.setAlignPosition(0.34)
+  pendingVisualRelayout = true
+  handleResize()
+}
+
+const syncCurrentTime = (isSeek = false) => {
+  if (!player) return
+  const currentTime = getEffectiveTime(estimatedPlayTime)
+  player.setCurrentTime(currentTime, isSeek)
+  syncBackgroundLinePlayback(currentTime)
+  player.update(0)
+  syncBackgroundLinePlayback(currentTime)
+  if (isSeek) syncLyricSlidingWindow(player)
+}
+
+interface AmllAnimationWord {
+  elementAnimations?: Animation[]
+  maskAnimations?: Animation[]
+}
+
+interface AmllLineInternals {
+  built?: boolean
+  splittedWords?: AmllAnimationWord[]
+}
+
+const getLineInternals = (line: object) => line as AmllLineInternals
+
+const normalizeBackgroundAnimationDelays = (bgLine: object) => {
+  if (normalizedBgLines.has(bgLine)) return false
+  const lineInternals = getLineInternals(bgLine)
+  const words = lineInternals.splittedWords
+  if (!words?.length) return false
+
+  let changed = false
+  for (const word of words) {
+    for (const animation of word.elementAnimations ?? []) {
+      if (normalizedAnimations.has(animation)) continue
+      normalizedAnimations.add(animation)
+      const delay = animation.effect?.getComputedTiming().delay
+      if (typeof delay == 'number' && delay < 0) animation.effect?.updateTiming({ delay: 0 })
+      changed = true
+    }
+  }
+  if (lineInternals.built) normalizedBgLines.add(bgLine)
+
+  return changed
+}
+
+const isAnyBackgroundAnimationRunning = (bgLine: object) => {
+  const words = getLineInternals(bgLine).splittedWords
+  if (!words?.length) return false
+  for (const word of words) {
+    for (const animation of word.maskAnimations ?? []) {
+      if (animation.playState === 'running') return true
+    }
+    for (const animation of word.elementAnimations ?? []) {
+      if (animation.playState === 'running') return true
+    }
+  }
+  return false
+}
+
+const setBackgroundAnimationsBeforeStart = (bgLine: object) => {
+  const line = bgLine as {
+    getElement: () => HTMLElement
+    pause: () => void
+  }
+  line.pause()
+
+  const element = line.getElement()
+  element.classList.remove('FmKaba_active')
+  element.firstElementChild?.classList.remove('FmKaba_active')
+
+  for (const word of getLineInternals(bgLine).splittedWords ?? []) {
+    for (const animation of word.elementAnimations ?? []) {
+      animation.pause()
+      const delay = animation.effect?.getComputedTiming().delay
+      animation.currentTime = typeof delay == 'number' && delay < 0 ? delay : 0
+    }
+    for (const animation of word.maskAnimations ?? []) {
+      animation.pause()
+      animation.currentTime = 0
+    }
+  }
+}
+
+const setBackgroundWrapperBeforeStart = (group: typeof player extends null ? never : NonNullable<typeof player>['currentLyricGroups'][number], bgLine: object) => {
+  // The background line is visible with the main line, but it must not slide
+  // in before its own first word timestamp.
+  group.bgSlideY.setPosition(0)
+  group.bgSlideY.setTargetPosition(0)
+
+  const element = (bgLine as { getElement: () => HTMLElement }).getElement()
+  const wrapper = element.parentElement
+  if (!wrapper?.classList.contains('FmKaba_bgWrapper')) return
+  wrapper.classList.remove('FmKaba_bgWrapperHidden')
+  wrapper.classList.add('FmKaba_bgWrapperActive')
+}
+
+const releaseBackgroundWrapper = (group: typeof player extends null ? never : NonNullable<typeof player>['currentLyricGroups'][number], bgLine: object, currentTime: number) => {
+  group.bgSlideY.setPosition(0)
+  group.bgSlideY.setTargetPosition(0)
+
+  const line = bgLine as {
+    getElement: () => HTMLElement
+    enable: (time?: number, shouldPlay?: boolean) => void
+  }
+  const wrapper = line.getElement().parentElement
+  if (wrapper?.classList.contains('FmKaba_bgWrapper')) {
+    wrapper.classList.remove('FmKaba_bgWrapperHidden')
+    wrapper.classList.add('FmKaba_bgWrapperActive')
+  }
+  line.enable(currentTime, props.isPlaying)
+}
+
+// AMLL groups background vocals with their main line. Core therefore enables
+// both animations when the main line becomes active, while a TTML background
+// line can have its own later word timestamps. Keep the background text visible
+// but frozen until its first word is due, then resume from the real time.
+const syncBackgroundLinePlayback = (currentTime: number) => {
+  if (!player || hasFailed || !bgGroups.length) return
+
+  for (const group of bgGroups) {
+    const bgLine = group.bgLine
+    if (!bgLine) continue
+
+    const line = bgLine.getLine()
+    const backgroundStartTime = line.words[0]?.startTime ?? line.startTime
+    const normalizedNow = normalizeBackgroundAnimationDelays(bgLine)
+
+    if (!group.isActive) continue
+
+    if (currentTime < backgroundStartTime) {
+      const lineInternals = getLineInternals(bgLine)
+      const isBuilt = Boolean(lineInternals.built)
+      if (!isBuilt || !frozenBackgroundLines.has(bgLine) || isAnyBackgroundAnimationRunning(bgLine)) {
+        if (isBuilt) frozenBackgroundLines.add(bgLine)
+        delayedBackgroundLines.add(bgLine)
+        setBackgroundAnimationsBeforeStart(bgLine)
+        setBackgroundWrapperBeforeStart(group, bgLine)
+      }
+      continue
+    }
+
+    frozenBackgroundLines.delete(bgLine)
+    if (delayedBackgroundLines.has(bgLine)) {
+      delayedBackgroundLines.delete(bgLine)
+      releaseBackgroundWrapper(group, bgLine, currentTime)
+    } else if (normalizedNow) {
+      // The line may have been built after the group was first enabled. Reapply
+      // the current time once so its newly-created animations use native TTML
+      // timestamps instead of the group's activation time.
+      void bgLine.enable(currentTime, props.isPlaying)
+    }
+  }
+}
+
+const animationTick = (time: number) => {
+  if (!player || hasFailed || !isWindowVisible.value || (!props.isPlaying && time >= pausedUpdateUntil)) {
+    animationFrame = 0
+    lastFrameTime = 0
+    return
+  }
+  if (time < getHeavyRenderResumeAt()) {
+    animationFrame = 0
+    lastFrameTime = 0
+    return
+  }
+
+  try {
+    const delta = lastFrameTime ? Math.min(100, Math.max(0, time - lastFrameTime)) : 0
+    lastFrameTime = time
+    if (props.isPlaying) {
+      estimatedPlayTime += delta / 1000 * Math.max(props.playbackRate, 0)
+      const currentTime = getEffectiveTime(estimatedPlayTime)
+      player.setCurrentTime(currentTime)
+      player.update(delta * Math.max(props.playbackRate, 0))
+      syncBackgroundLinePlayback(currentTime)
+      syncLyricSlidingWindow(player)
+    } else {
+      // AMLL's scroll gestures update spring targets synchronously, but the
+      // targets still need update() frames while the playback is paused.
+      player.update(delta)
+      syncLyricSlidingWindow(player)
+    }
+    animationFrame = requestAnimationFrame(animationTick)
+  } catch (error) {
+    fail(error)
+  }
+}
+
+const startAnimation = () => {
+  if (animationFrame || !player || hasFailed || !isWindowVisible.value) return
+  lastFrameTime = 0
+  animationFrame = requestAnimationFrame(animationTick)
+}
+
+const wakePausedScrollAnimation = () => {
+  if (props.isPlaying || !player || hasFailed || !isWindowVisible.value) return
+  pausedUpdateUntil = performance.now() + 900
+  startAnimation()
+}
+
+const syncPlayingState = () => {
+  if (!player || hasFailed) return
+  try {
+    if (props.isPlaying && isWindowVisible.value) {
+      player.resume()
+      const currentTime = getEffectiveTime(estimatedPlayTime)
+      syncBackgroundLinePlayback(currentTime)
+      player.update(0)
+      syncBackgroundLinePlayback(currentTime)
+      startAnimation()
+    } else {
+      player.pause()
+      pausedUpdateUntil = 0
+      const currentTime = getEffectiveTime(estimatedPlayTime)
+      syncBackgroundLinePlayback(currentTime)
+      player.update(0)
+      syncBackgroundLinePlayback(currentTime)
+      stopAnimation()
+    }
+  } catch (error) {
+    fail(error)
+  }
+}
+
+const clearLyricDisplay = (currentPlayer: LyricPlayer) => {
+  cancelLyricPrewarm(currentPlayer)
+  stopAnimation()
+  bgGroups = []
+  delayedBackgroundLines = new WeakSet<object>()
+  frozenBackgroundLines = new WeakSet<object>()
+  normalizedAnimations = new WeakSet<Animation>()
+  currentPlayer.pause()
+  currentPlayer.setLyricLines([], 0)
+  currentPlayer.update(0)
+}
+
+const loadLyric = async() => {
+  const currentPlayer = player
+  if (!currentPlayer || hasFailed) return
+  const currentLoadId = ++lyricLoadId
+  if (emptyClearTimer) {
+    clearTimeout(emptyClearTimer)
+    emptyClearTimer = null
+  }
+
+  if (!props.source.ttml?.trim() && !props.source.lrc && !props.source.lxlrc) {
+    // Wait briefly for cached lyrics from SQLite on track switch so cached
+    // switches transition directly without a blank-clear + double-layout cycle.
+    emptyClearTimer = setTimeout(() => {
+      emptyClearTimer = null
+      if (player !== currentPlayer || currentLoadId !== lyricLoadId || hasFailed) return
+      clearLyricDisplay(currentPlayer)
+    }, 45)
+    return
+  }
+
+  try {
+    const options: AmllLyricOptions = {
+      useWordLyrics: props.useWordLyrics,
+      showTranslation: props.showTranslation,
+      showRomanization: props.showRomanization,
+      swapExtendedLyrics: props.swapExtendedLyrics,
+    }
+    const parsed = parseAmllLyric(props.source, options)
+
+    if (!parsed.lines.length) {
+      fail(new Error('No valid lyric lines'))
+      return
+    }
+
+    estimatedPlayTime = props.nowPlayTime
+    delayedBackgroundLines = new WeakSet<object>()
+    frozenBackgroundLines = new WeakSet<object>()
+    normalizedAnimations = new WeakSet<Animation>()
+    normalizedBgLines = new WeakSet<object>()
+    currentPlayer.setOptimizeOptions(parsed.format == 'ttml' ? ttmlOptimizeOptions : lrcOptimizeOptions)
+    currentPlayer.setLyricLines(parsed.lines, getEffectiveTime(estimatedPlayTime))
+    prepareAmllLyricGroups(currentPlayer)
+    bgGroups = currentPlayer.currentLyricGroups.filter(group => Boolean(group.bgLine))
+    lastRootWidth = root.value?.clientWidth ?? 0
+    lastRootHeight = root.value?.clientHeight ?? 0
+    await currentPlayer.calcLayout(true, true)
+    if (player !== currentPlayer || currentLoadId !== lyricLoadId || hasFailed) return
+    // 仅当首帧布局时容器尺寸尚未就绪（如 PlayDetail 刚展开）才延迟二次重排
+    if (!root.value || root.value.clientWidth === 0 || root.value.clientHeight === 0) {
+      await new Promise<void>(resolve => setTimeout(resolve, 0))
+      if (player !== currentPlayer || currentLoadId !== lyricLoadId || hasFailed) return
+      lastRootWidth = root.value?.clientWidth ?? 0
+      lastRootHeight = root.value?.clientHeight ?? 0
+      await currentPlayer.calcLayout(true, true)
+    }
+    currentPlayer.update(0)
+    syncPlayingState()
+    emit('ready')
+    if (isWindowVisible.value) startLyricPrewarm(currentPlayer, 320)
+  } catch (error) {
+    fail(error)
+  }
+}
+
+const handleLineClick = (event: Event) => {
+  if (!(event instanceof MouseEvent)) return
+  const lyricEvent = event as LyricLineMouseEvent
+  if (lyricEvent.lineIndex < 0 || !lyricEvent.line) return
+
+  const line = lyricEvent.line.getLine()
+  const offset = props.lyricOffset + props.tempOffset
+  const startTime = line.words[0]?.startTime ?? line.startTime
+  if (!Number.isFinite(startTime)) return
+  const seconds = Math.max(0, (startTime - offset) / 1000)
+
+  player?.resetScroll()
+  estimatedPlayTime = seconds
+  syncCurrentTime(true)
+  if (!props.isPlaying && isWindowVisible.value) {
+    pausedUpdateUntil = performance.now() + 900
+    startAnimation()
+  }
+  emit('seek', seconds)
+}
+
+const handleContextMenu = (event: Event) => {
+  if (!(event instanceof MouseEvent)) return
+  if (event.target instanceof Element && event.target.closest('.FmKaba_lyricLineWrapper')) return
+  emit('contextmenu', event)
+}
+
+const handleLineContextMenu = (event: Event) => {
+  if (!(event instanceof MouseEvent)) return
+  emit('contextmenu', event)
+}
+
+let removeWindowSleepListener: (() => void) | null = null
+let removeWindowWakeListener: (() => void) | null = null
+let removeHeavyPauseListener: (() => void) | null = null
+
+onMounted(() => {
+  try {
+    if (!root.value) throw new Error('AMLL lyric root is unavailable')
+    player = new LyricPlayer()
+    installAmllPerfPatch(player)
+    root.value.appendChild(player.getElement())
+    player.addEventListener('line-click', handleLineClick)
+    player.addEventListener('line-contextmenu', handleLineContextMenu)
+    player.getElement().addEventListener('wheel', wakePausedScrollAnimation, { passive: true })
+    player.getElement().addEventListener('touchstart', wakePausedScrollAnimation, { passive: true })
+    player.getElement().addEventListener('touchmove', wakePausedScrollAnimation, { passive: true })
+    if (typeof ResizeObserver !== 'undefined' && root.value) {
+      resizeObserver = new ResizeObserver(() => {
+        handleResize()
+      })
+      resizeObserver.observe(root.value)
+    } else {
+      window.addEventListener('resize', handleResize)
+    }
+    removeWindowSleepListener = onWindowSleep(() => {
+      if (player) cancelLyricPrewarm(player)
+      stopAnimation()
+      player?.pause()
+    })
+    removeWindowWakeListener = onWindowWake(() => {
+      estimatedPlayTime = getCurrentTime()
+      syncCurrentTime(true)
+      syncPlayingState()
+      if (player && !hasFailed && player.currentLyricGroups.length) {
+        startLyricPrewarm(player)
+      }
+    })
+    removeHeavyPauseListener = onHeavyRenderPause(durationMs => {
+      stopAnimation()
+      if (heavyResumeTimer) clearTimeout(heavyResumeTimer)
+      heavyResumeTimer = setTimeout(() => {
+        heavyResumeTimer = null
+        if (!player || hasFailed || !isWindowVisible.value) return
+        estimatedPlayTime = getCurrentTime()
+        syncCurrentTime(false)
+        if (props.isPlaying) startAnimation()
+      }, durationMs)
+    })
+    updateVisualConfig()
+    void loadLyric()
+  } catch (error) {
+    fail(error)
+  }
+})
+
+watch(
+  () => [
+    props.musicId,
+    props.source.lrc,
+    props.source.tlrc,
+    props.source.rlrc,
+    props.source.lxlrc,
+    props.source.ttml,
+    props.showTranslation,
+    props.showRomanization,
+    props.swapExtendedLyrics,
+    props.useWordLyrics,
+  ],
+  loadLyric,
+)
+
+watch(
+  () => [props.nowPlayTime, props.lyricOffset, props.tempOffset],
+  ([time, lyricOffset, tempOffset], previous) => {
+    if (!player || hasFailed) return
+    const previousTime = previous?.[0] ?? time
+    const offsetChanged = lyricOffset !== previous?.[1] || tempOffset !== previous?.[2]
+    const isSeek = offsetChanged || Math.abs(time - previousTime) > 0.75
+    const drift = Math.abs(time - estimatedPlayTime)
+
+    if (!isWindowVisible.value) {
+      estimatedPlayTime = time
+      return
+    }
+
+    if (isSeek || !props.isPlaying || !animationFrame || drift > 0.45) {
+      estimatedPlayTime = time
+      syncCurrentTime(isSeek)
+    } else {
+      estimatedPlayTime += (time - estimatedPlayTime) * 0.35
+    }
+  },
+)
+
+watch(() => props.isPlaying, syncPlayingState)
+watch(() => [props.align, props.fontSize], updateVisualConfig)
+
+onBeforeUnmount(() => {
+  if (removeWindowSleepListener) {
+    removeWindowSleepListener()
+    removeWindowSleepListener = null
+  }
+  if (removeWindowWakeListener) {
+    removeWindowWakeListener()
+    removeWindowWakeListener = null
+  }
+  if (removeHeavyPauseListener) {
+    removeHeavyPauseListener()
+    removeHeavyPauseListener = null
+  }
+  if (resizeObserver) {
+    resizeObserver.disconnect()
+    resizeObserver = null
+  } else {
+    window.removeEventListener('resize', handleResize)
+  }
+  if (resizeTimer) {
+    clearTimeout(resizeTimer)
+    resizeTimer = null
+  }
+  if (resizeRaf) {
+    cancelAnimationFrame(resizeRaf)
+    resizeRaf = 0
+  }
+  if (heavyResumeTimer) {
+    clearTimeout(heavyResumeTimer)
+    heavyResumeTimer = null
+  }
+  if (emptyClearTimer) {
+    clearTimeout(emptyClearTimer)
+    emptyClearTimer = null
+  }
+  stopAnimation()
+  bgGroups = []
+  delayedBackgroundLines = new WeakSet<object>()
+  frozenBackgroundLines = new WeakSet<object>()
+  normalizedAnimations = new WeakSet<Animation>()
+  normalizedBgLines = new WeakSet<object>()
+  rootStyle.value = {}
+  if (!player) return
+  cancelLyricPrewarm(player)
+  player.removeEventListener('line-click', handleLineClick)
+  player.removeEventListener('line-contextmenu', handleLineContextMenu)
+  player.getElement().removeEventListener('wheel', wakePausedScrollAnimation)
+  player.getElement().removeEventListener('touchstart', wakePausedScrollAnimation)
+  player.getElement().removeEventListener('touchmove', wakePausedScrollAnimation)
+  player.dispose()
+  player = null
+})
+</script>
+
+<style lang="less" module>
+.root {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  contain: strict;
+  isolation: isolate;
+  text-align: var(--amll-text-align, left);
+  -webkit-mask-image: linear-gradient(transparent 0%, #fff 8%, #fff 92%, transparent 100%);
+
+  :global(.amll-lyric-player) {
+    position: absolute;
+    inset: 0;
+    padding: 1vh 0 2vh;
+    text-align: var(--amll-text-align, left);
+    mix-blend-mode: normal;
+    color: var(--play-detail-text, #f4f7f8);
+  }
+
+  :global(.amll-lyric-player .FmKaba_lyricLineWrapper) {
+    align-items: var(--amll-wrapper-align, flex-start);
+    gap: .3em;
+    padding: .4em var(--lyric-line-padding-x, 1em);
+    text-align: var(--amll-text-align, left);
+    cursor: pointer;
+    pointer-events: auto;
+    contain: layout style;
+    will-change: transform, opacity;
+  }
+
+  :global(.amll-lyric-player .FmKaba_lyricLine) {
+    // 内层只做缩放动画，blur 已统一由外层 wrapper 负责
+    will-change: transform;
+  }
+
+  // 统一由 WAAPI 在逐字唱到时按需错峰提升合成层，严禁在切行瞬间批量切换 will-change 制造 GPU 图层创建尖峰
+  :global(.amll-lyric-player .FmKaba_lyricMainLine > span),
+  :global(.amll-lyric-player .FmKaba_lyricMainLine span.FmKaba_emphasizeWrapper),
+  :global(.amll-lyric-player .FmKaba_lyricMainLine .FmKaba_emphasize > span) {
+    will-change: auto;
+  }
+
+  // 非强调词默认内层 span 无 padding，mask-image 会按 border-box 裁掉 y/g/p/q/j 等下行部；对称扩充绘制区且不改变排版尺寸
+  :global(.amll-lyric-player .FmKaba_lyricMainLine span.FmKaba_emphasizeWrapper > span:not(.FmKaba_emphasize)) {
+    margin: -.4em;
+    padding: .4em;
+  }
+
+  :global(.amll-lyric-player .FmKaba_lyricMainLine),
+  :global(.amll-lyric-player .FmKaba_lyricSubLine),
+  :global(.amll-lyric-player .FmKaba_lyricBgLine) {
+    // Let the line's native alignment flow into its main and extended text.
+    // AMLL uses the parent line's right alignment for duet lyrics.
+    text-align: inherit !important;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, .72);
+  }
+
+  :global(.amll-lyric-player .FmKaba_lyricBgLine) {
+    opacity: .68;
+    color: var(--play-detail-text-muted, rgba(235, 242, 247, .84));
+  }
+
+  :global(.amll-lyric-player .FmKaba_lyricSubLine) {
+    opacity: .74;
+    color: var(--play-detail-text-muted, rgba(235, 242, 247, .88));
+    // AMLL's default min-size keeps translations at 10px, which prevents the detail-page size control from scaling them.
+    font-size: .5em;
+    margin-top: .15em;
+  }
+
+  // Keep the native duet alignment on the line itself; child text inherits it.
+  :global(.amll-lyric-player .FmKaba_lyricDuetLine) {
+    text-align: right !important;
+  }
+
+  // Restore AMLL's duet geometry after the detail-page reading-column overrides.
+  :global(.amll-lyric-player.FmKaba_hasDuetLine .FmKaba_lyricLine:not(.FmKaba_lyricDuetLine)) {
+    padding-right: 15%;
+  }
+
+  :global(.amll-lyric-player.FmKaba_hasDuetLine .FmKaba_lyricDuetLine) {
+    padding-left: 15%;
+  }
+
+  :global(.amll-lyric-player.FmKaba_hasDuetLine .FmKaba_lyricLineWrapper.amll-duet-wrapper) {
+    align-items: flex-end;
+  }
+
+  :global(.amll-lyric-player.FmKaba_hasDuetLine .FmKaba_lyricLineWrapper.amll-duet-wrapper .FmKaba_bgWrapper) {
+    transform-origin: 100% 0;
+  }
+
+  :global(.amll-lyric-player.FmKaba_hasDuetLine .FmKaba_lyricLineWrapper.amll-duet-wrapper .FmKaba_bgWrapperTop) {
+    transform-origin: 100% 100%;
+  }
+}
+</style>

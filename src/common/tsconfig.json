@@ -1,0 +1,24 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "typeRoots": [
+      "./types",
+      "../renderer/types",
+      "../../node_modules/@types"
+    ],
+    "paths": {                                           /* Specify a set of entries that re-map imports to additional lookup locations. */
+      "@common/*": ["./*"],
+    },
+  },
+  "include": [
+    "./**/*.ts",
+    "./**/*.d.ts",
+    "../renderer/types/shims_electron.d.ts"
+  ],
+  "exclude": [
+    "./mainIpc.ts",
+    "./utils/download/**/*",
+    "./utils/request.ts",
+    "./utils/request_node16.ts"
+  ],
+}

@@ -1,0 +1,232 @@
+<template>
+  <div class="content" :class="[$style.select, show ? $style.active : '']">
+    <div ref="dom_btn" class="label-content" :class="$style.label" @click="handleShow">
+      <span class="label">{{ label }}</span>
+      <div class="icon" :class="$style.icon">
+        <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 451.847 451.847" space="preserve">
+          <use xlink:href="#icon-down" />
+        </svg>
+      </div>
+    </div>
+    <ul v-if="show" ref="dom_list" class="selection-list scroll" :class="$style.list" :style="listStyles">
+      <li
+        v-for="(item, index) in list" :key="index" :class="[$style.listItem, (itemKey ? item[itemKey] : item) == modelValue ? $style.active : null]"
+        :aria-label="itemName ? item[itemName] : item" @click="handleClick(item)"
+      >
+        {{ itemName ? item[itemName] : item }}
+      </li>
+    </ul>
+  </div>
+</template>
+
+<script>
+export default {
+  props: {
+    list: {
+      type: Array,
+      default() {
+        return []
+      },
+    },
+    modelValue: {
+      type: [String, Number],
+      required: true,
+    },
+    itemName: {
+      type: String,
+      default: '',
+    },
+    itemKey: {
+      type: String,
+      default: '',
+    },
+  },
+  emits: ['update:modelValue', 'change'],
+  data() {
+    return {
+      show: false,
+      listStyles: {
+        transform: 'scale(0.95) translateY(-4px)',
+        opacity: 0,
+      },
+    }
+  },
+  computed: {
+    activeIndex() {
+      if (this.modelValue == null) return -1
+      if (!this.itemName) return this.list.indexOf(this.modelValue)
+      return this.list.findIndex(l => l[this.itemKey] == this.modelValue)
+    },
+    label() {
+      if (this.modelValue == null) return ''
+      if (this.itemName == null) return this.modelValue
+      const item = this.list[this.activeIndex]
+      if (!item) return ''
+      return item[this.itemName]
+    },
+  },
+  mounted() {
+    document.addEventListener('click', this.handleHide, true)
+  },
+  beforeUnmount() {
+    document.removeEventListener('click', this.handleHide, true)
+  },
+  methods: {
+    handleHide(e) {
+      if (!this.show) return
+      if (e && (e.target == this.$refs.dom_btn || this.$refs.dom_btn.contains(e.target))) return
+      this.listStyles.transform = 'scale(0.95) translateY(-4px)'
+      this.listStyles.opacity = 0
+      setTimeout(() => {
+        this.show = false
+      }, 120)
+    },
+    handleClick(item) {
+      if (item === this.modelValue) return
+      this.$emit('update:modelValue', this.itemKey ? item[this.itemKey] : item)
+      this.$emit('change', item)
+      this.handleHide()
+    },
+    handleShow() {
+      if (this.show) {
+        this.handleHide()
+        return
+      }
+      this.show = true
+      this.$nextTick(() => {
+        const offset = this.handleGetOffset()
+        this.listStyles.transform = `scale(1) translateY(${offset}px)`
+        this.listStyles.opacity = 1
+
+        const activeItem = this.$refs.dom_list?.children[this.activeIndex]
+        if (activeItem) this.$refs.dom_list.scrollTop = activeItem.offsetTop - this.$refs.dom_list.clientHeight * 0.38
+      })
+    },
+    handleGetOffset() {
+      const listHeight = this.$refs.dom_list.clientHeight
+      const dom_select = this.$refs.dom_list.offsetParent
+      const dom_container = dom_select.offsetParent
+      if (!dom_container) return 0
+      const containerHeight = dom_container.clientHeight
+      if (containerHeight < listHeight) return 0
+      const offsetHeight = (dom_container.scrollTop + containerHeight) - (dom_select.offsetTop + listHeight)
+      if (offsetHeight > 0) return 0
+      return offsetHeight - 5
+    },
+  },
+}
+</script>
+
+<style lang="less" module>
+@import '@renderer/assets/styles/layout.less';
+
+@selection-height: 30px;
+
+.select {
+  display: inline-block;
+  font-size: 13px;
+  position: relative;
+  width: var(--selection-width, 300px);
+
+  &.active {
+    .label {
+      background-color: var(--color-button-background-hover);
+    }
+    .icon {
+      svg {
+        transform: rotate(180deg);
+      }
+    }
+  }
+}
+
+.label {
+  background-color: var(--color-button-background);
+  padding: 0 12px;
+  transition: background-color @transition-fast, transform @spring-press;
+  height: @selection-height;
+  line-height: 1.5;
+  box-sizing: border-box;
+  color: var(--color-button-font);
+  border-radius: @radius-sm;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  box-shadow: inset 0 0.5px 0 0 rgba(255, 255, 255, 0.2), 0 1px 2px rgba(0, 0, 0, 0.04);
+  user-select: none;
+
+  span {
+    flex: auto;
+    .mixin-ellipsis-1();
+    font-weight: 500;
+  }
+
+  .icon {
+    flex: none;
+    margin-left: 8px;
+    line-height: 0;
+    svg {
+      width: 0.9em;
+      transition: transform @spring-snappy;
+      transform: rotate(0);
+    }
+  }
+
+  &:hover {
+    background-color: var(--color-button-background-hover);
+  }
+
+  &:active {
+    transform: scale(0.98);
+  }
+}
+
+.list {
+  position: absolute;
+  top: @selection-height + 4px;
+  left: 0;
+  width: 100%;
+  background-color: var(--color-content-background);
+  .mixin-glass-thick();
+  .mixin-specular-border();
+  box-shadow: @shadow-popover;
+  opacity: 0;
+  transform: scale(0.95) translateY(-4px);
+  transform-origin: top center;
+  transition: transform @spring-snappy, opacity @transition-fast;
+  z-index: 100;
+  border-radius: @radius-md;
+  overflow: auto;
+  max-height: 220px;
+  padding: 4px;
+  box-sizing: border-box;
+}
+
+.listItem {
+  cursor: pointer;
+  padding: 6px 10px;
+  line-height: 1.4;
+  outline: none;
+  transition: background-color @transition-fast, color @transition-fast;
+  background-color: transparent;
+  border-radius: @radius-xs;
+  margin: 1px 0;
+  box-sizing: border-box;
+  color: var(--color-font);
+  .mixin-ellipsis-1();
+
+  &:hover {
+    background-color: var(--color-button-background-hover);
+  }
+
+  &:active {
+    background-color: var(--color-button-background-active);
+  }
+
+  &.active {
+    background-color: var(--color-primary-alpha-800);
+    color: var(--color-primary);
+    font-weight: 600;
+  }
+}
+</style>
