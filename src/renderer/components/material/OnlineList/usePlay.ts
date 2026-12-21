@@ -1,6 +1,5 @@
 // import { useCommit } from '@common/utils/vueTools'
-import { defaultList } from '@renderer/store/list/state'
-import { getListMusics, addListMusics } from '@renderer/store/list/action'
+import { setTempList } from '@renderer/store/list/action'
 import { addTempPlayList } from '@renderer/store/player/action'
 import { type Ref } from '@common/utils/vueTools'
 import { playList } from '@renderer/core/player'
@@ -18,17 +17,18 @@ export default ({ selectedList, props, removeAllSelect, emit }: {
   let clickIndex = -1
 
   const handlePlayMusic = async(index: number, single: boolean) => {
-    let targetSong = props.list[index]
+    const targetSong = props.list[index]
     if (selectedList.value.length && !single) {
-      await addListMusics(defaultList.id, [...selectedList.value])
+      const tracks = [...selectedList.value]
+      await setTempList('online__selection', tracks)
+      let targetIndex = tracks.findIndex(s => s.id === targetSong?.id)
+      if (targetIndex < 0) targetIndex = 0
+      playList(LIST_IDS.TEMP, targetIndex)
       removeAllSelect()
     } else {
-      await addListMusics(defaultList.id, [targetSong])
-    }
-    const defaultListMusics = await getListMusics(defaultList.id)
-    let targetIndex = defaultListMusics.findIndex(s => s.id === targetSong.id)
-    if (targetIndex > -1) {
-      playList(defaultList.id, targetIndex)
+      if (!targetSong) return
+      await setTempList('online__list', [...props.list])
+      playList(LIST_IDS.TEMP, index)
     }
   }
 

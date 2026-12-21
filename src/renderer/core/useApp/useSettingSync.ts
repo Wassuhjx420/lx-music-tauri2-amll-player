@@ -4,6 +4,7 @@ import { appSetting } from '@renderer/store/setting'
 import { getFontSizeWithScreen } from '@renderer/utils'
 import { sendSyncAction } from '@renderer/utils/ipc'
 import { setLanguage } from '@root/lang'
+import { loadSystemFontFamilies } from '@renderer/utils/lyricFont'
 import { setUserApi } from '../apiSource'
 // import { applyTheme, getThemes } from '@renderer/store/utils'
 
@@ -24,19 +25,11 @@ export default () => {
     void setUserApi(apiSource)
   })
 
-  watch(() => appSetting['common.font'], (val) => {
-    document.documentElement.style.fontFamily = val
-  }, {
-    immediate: true,
-  })
-
-  watch(() => appSetting['common.fontWeight'], (val) => {
-    const weight = val ? String(val) : '400'
-    document.documentElement.style.fontWeight = weight
-    document.documentElement.style.setProperty('--font-weight', weight)
-  }, {
-    immediate: true,
-  })
+  // 字体与字体粗细仅作用于歌词播放页，清除任何残留的根节点全局覆盖
+  document.documentElement.style.removeProperty('font-family')
+  document.documentElement.style.removeProperty('font-weight')
+  document.documentElement.style.removeProperty('--font-weight')
+  void loadSystemFontFamilies()
 
   watch(() => appSetting['sync.mode'], (mode) => {
     sync.mode = mode

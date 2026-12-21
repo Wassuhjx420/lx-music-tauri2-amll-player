@@ -2,38 +2,86 @@
 
 
 // Width
-@width-app-left: 6.6%;
+@width-app-left: 72px;
+@width-app-left-collapsed: 72px;
 
 // Height
-@height-toolbar: 54px;
-@height-player: 66px;
+@height-toolbar: 52px;
+@height-player: 64px;
 
 
 // Shadow
 @shadow-app: 8px;
 @shadow-ambient-sm: 0 2px 8px -2px rgba(0, 0, 0, 0.08), 0 1px 2px 0 rgba(0, 0, 0, 0.04);
-@shadow-ambient-md: 0 4px 14px -3px rgba(0, 0, 0, 0.12), 0 2px 4px 0 rgba(0, 0, 0, 0.06);
-@shadow-ambient-lg: 0 14px 28px -6px rgba(0, 0, 0, 0.16), 0 4px 10px -2px rgba(0, 0, 0, 0.08);
-@shadow-popover: 0 20px 50px -10px rgba(0, 0, 0, 0.28), 0 6px 16px -4px rgba(0, 0, 0, 0.12);
+@shadow-ambient-md: 0 6px 18px -4px rgba(0, 0, 0, 0.14), 0 2px 6px 0 rgba(0, 0, 0, 0.06);
+@shadow-ambient-lg: 0 16px 32px -8px rgba(0, 0, 0, 0.22), 0 4px 12px -2px rgba(0, 0, 0, 0.08);
+@shadow-popover: 0 20px 50px -10px rgba(0, 0, 0, 0.36), 0 6px 16px -4px rgba(0, 0, 0, 0.16);
 
-// Apple Concentric Radii
-@radius-xs: 6px;
-@radius-sm: 8px;
-@radius-md: 10px;
-@radius-lg: 14px;
+// YesPlayMusic Superellipse-Inspired Concentric Radii
+@radius-xs: 8px;
+@radius-sm: 12px;
+@radius-md: 16px;
+@radius-lg: 20px;
+@radius-dock: 22px;
 @radius-pill: 9999px;
 
-@radius-progress-border: 5px;
-@radius-border: 8px;
-@form-radius: 8px;
+@radius-progress-border: 6px;
+@radius-border: 12px;
+@form-radius: 10px;
 
-// Apple Spring Physics & Timing Tokens
+// Apple Spring Physics & Timing Tokens (Legacy aliases preserved for compatibility)
 @spring-press: 80ms cubic-bezier(0.2, 0, 0, 1);
 @spring-snappy: 260ms cubic-bezier(0.22, 1, 0.36, 1);
 @spring-smooth: 360ms cubic-bezier(0.16, 1, 0.3, 1);
-@spring-bouncy: 420ms cubic-bezier(0.34, 1.56, 0.64, 1);
+@spring-bouncy: 420ms cubic-bezier(0.34, 1.36, 0.64, 1);
 @spring-sheet: 380ms cubic-bezier(0.32, 0.72, 0, 1);
 
 @transition-slow: .6s ease;
 @transition-normal: .4s ease;
 @transition-fast: .3s ease;
+
+// Unified Motion Token System (Zero-Blur / 120Hz DirectFlip Safe)
+// Follows open/close asymmetry: entrances settle smoothly; exits clear promptly without overshoot.
+
+// 1. Durations
+@motion-dur-instant: 60ms;      // Hover-out tooltip & press compression
+@motion-dur-micro: 90ms;        // Intent delay & micro state feedback
+@motion-dur-quick: 150ms;       // Modal/menu close, inline label/icon swap
+@motion-dur-fast: 240ms;        // Modal/menu open, sliding capsule tabs
+@motion-dur-glide: 300ms;       // Smooth liquid glide for shared pills & underlines
+@motion-dur-normal: 320ms;      // View transitions, reorder settle, skeleton reveal
+@motion-dur-slow: 420ms;        // Drawers, sheets, odometer digit roll
+@motion-stagger-step: 36ms;     // Per-item stagger step (keep total <= ~280ms)
+
+// 2. Curves (GPU transform/opacity focused; restrained overshoot only on micro indicators)
+@motion-ease-out: cubic-bezier(0.16, 1, 0.3, 1);          // Whisper-soft deceleration
+@motion-ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);      // Crisp desktop surface glide
+@motion-ease-glide: cubic-bezier(0.22, 1.12, 0.36, 1);    // Legible capsule glide & subtle settle
+@motion-ease-exit: cubic-bezier(0.4, 0, 1, 1);           // Fast dismissal without bounce
+@motion-ease-in-out: cubic-bezier(0.45, 0.05, 0.25, 1);  // Reversible 1:1 in-place flips
+@motion-ease-press: cubic-bezier(0.2, 0, 0, 1);          // Immediate tactile compression
+@motion-ease-tactile: cubic-bezier(0.2, 0.9, 0.34, 1.16); // Gentle micro-indicator settle
+
+// 3. Restrained Pre-Scales (Avoid < 0.95 zoom jumps and neighbor clipping)
+@motion-scale-modal: 0.965;
+@motion-scale-popover: 0.97;
+@motion-scale-tooltip: 0.975;
+@motion-scale-close: 0.985;
+@motion-scale-press: 0.97;
+
+// 4. Crisp Pixel Distances (Keep transforms subpixel-clean without blur)
+@motion-dist-xs: 4px;
+@motion-dist-sm: 8px;
+@motion-dist-md: 14px;
+@motion-dist-lg: 24px;
+
+// 5. Asymmetric Surface Motion Shorthands
+@motion-modal-in: @motion-dur-fast @motion-ease-snappy;
+@motion-modal-out: @motion-dur-quick @motion-ease-exit;
+@motion-popover-in: @motion-dur-fast @motion-ease-snappy;
+@motion-popover-out: @motion-dur-quick @motion-ease-exit;
+@motion-tooltip-in: @motion-dur-quick @motion-ease-out;
+@motion-tooltip-out: @motion-dur-instant @motion-ease-exit;
+@motion-tab-glide: @motion-dur-fast @motion-ease-out;
+@motion-color-hover: 160ms @motion-ease-press;
+

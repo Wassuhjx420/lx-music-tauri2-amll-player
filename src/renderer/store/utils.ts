@@ -10,7 +10,8 @@ import { encodePath, isUrl } from '@common/utils/common'
 import { joinPath } from '@common/utils/nodejs'
 import { markRaw, shallowReactive } from '@common/utils/vueTools'
 import { getThemes as getTheme } from '@renderer/utils/ipc'
-import { qualityList, themeInfo, themeShouldUseDarkColors } from './index'
+import { qualityList, themeInfo } from './index'
+import { applyYmTheme } from '@renderer/utils/ymTheme'
 
 export const assertApiSupport = (source: LX.Source): boolean => {
   return source == 'local' || qualityList.value[source] != null
@@ -38,13 +39,19 @@ export const getThemes = (callback: (themeInfo: LX.ThemeInfo) => void) => {
   })
 }
 export const buildThemeColors = (theme: LX.Theme, dataPath: string) => {
-  if (theme.isCustom && theme.config.extInfo['--background-image'] != 'none') {
+  const rawBg = theme.config.extInfo['--background-image']
+  const isSolidBlackTheme = theme.id === 'black'
+  const hasBg = !isSolidBlackTheme && Boolean(rawBg && rawBg != 'none')
+  if (theme.isCustom && hasBg) {
     theme = copyTheme(theme)
     theme.config.extInfo['--background-image'] = buildBgUrl(theme.config.extInfo['--background-image'], dataPath)
   }
   const colors: Record<string, string> = {
     ...theme.config.themeColors,
     ...theme.config.extInfo,
+    ...(isSolidBlackTheme ? { '--background-image': 'none' } : null),
+    '--ui-is-dark': theme.isDark ? '1' : '0',
+    '--ui-has-bg': hasBg ? '1' : '0',
   }
 
   return colors
@@ -68,19 +75,6 @@ export const findTheme = (themeInfo: LX.ThemeInfo, id: string): LX.Theme | undef
   return theme
 }
 
-export const applyTheme = (id: string, lightId: string, darkId: string, dataPath: string) => {
-  getThemes((themeInfo) => {
-    let themeId = id == 'auto'
-      ? themeShouldUseDarkColors.value
-        ? darkId
-        : lightId
-      : id
-
-    let theme = findTheme(themeInfo, themeId)
-    if (!theme) {
-      themeId = id == 'auto' && themeShouldUseDarkColors.value ? 'black' : 'green'
-      theme = themeInfo.themes.find(theme => theme.id == themeId)!
-    }
-    window.setTheme(buildThemeColors(theme, dataPath))
-  })
+export const applyTheme = (_id?: string, _lightId?: string, _darkId?: string, _dataPath?: string) => {
+  applyYmTheme()
 }

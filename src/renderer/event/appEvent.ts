@@ -171,10 +171,6 @@ export class AppEvent extends Event {
   keyDown(event: LX.KeyDownEevent) {
     this.emit('keyDown', event)
   }
-
-  topmostChange(isTopmost: boolean) {
-    this.emit('topmostChange', isTopmost)
-  }
 }
 
 

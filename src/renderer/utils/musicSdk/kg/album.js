@@ -42,19 +42,22 @@ export default {
    * @param {*} page
    */
   async getAlbumDetail(id, page = 1, limit = 200) {
+    // getAlbumInfo 依赖硬编码的 key/clienttime，是这条链路上最脆的一环；
+    // 与曲目列表并行请求，拿不到元信息时降级成只渲染曲目列表，不要让整个专辑页失败或串行等待。
+    const infoPromise = this.getAlbumInfo(id).catch(err => {
+      console.log(err)
+      return null
+    })
     const albumList = await createHttpFetch(`http://mobiles.kugou.com/api/v3/album/song?version=9108&albumid=${id}&plat=0&pagesize=${limit}&area_code=0&page=${page}&with_res_tag=0`)
     if (!albumList.info) return Promise.reject(new Error('Get album list failed.'))
 
     // 曲目归一化走的是共用的 musicInfo filter，那里不能剥 explicit 文字
     // （搜索/歌单也用它，剥了就只丢信息不给小标），所以在专辑这一层补一刀
-    let result = (await getMusicInfosByList(albumList.info) ?? []).map(item => ({ ...item, ...parseExplicitName(item.name) }))
-
-    // getAlbumInfo 依赖硬编码的 key/clienttime，是这条链路上最脆的一环。
-    // 拿不到元信息时降级成只渲染曲目列表，不要让整个专辑页失败。
-    const info = await this.getAlbumInfo(id).catch(err => {
-      console.log(err)
-      return null
-    })
+    const [rawResult, info] = await Promise.all([
+      getMusicInfosByList(albumList.info),
+      infoPromise,
+    ])
+    let result = (rawResult ?? []).map(item => ({ ...item, ...parseExplicitName(item.name) }))
 
     return {
       list: result || [],

@@ -6,7 +6,7 @@ const router = createRouter({
     {
       path: '/search',
       name: 'Search',
-      component: async() => import(/* webpackPrefetch: true, webpackChunkName: 'view-search' */ './views/Search/index.vue'),
+      component: async() => import(/* webpackChunkName: 'view-search' */ './views/Search/index.vue'),
       meta: {
         name: 'Search',
       },
@@ -14,7 +14,7 @@ const router = createRouter({
     {
       path: '/songList/list',
       name: 'SongList',
-      component: async() => import(/* webpackPrefetch: true, webpackChunkName: 'view-songlist' */ './views/songList/List/index.vue'),
+      component: async() => import(/* webpackChunkName: 'view-songlist' */ './views/songList/List/index.vue'),
       meta: {
         name: 'SongList',
       },
@@ -43,7 +43,7 @@ const router = createRouter({
     {
       path: '/leaderboard',
       name: 'Leaderboard',
-      component: async() => import(/* webpackPrefetch: true, webpackChunkName: 'view-leaderboard' */ './views/Leaderboard/index.vue'),
+      component: async() => import(/* webpackChunkName: 'view-leaderboard' */ './views/Leaderboard/index.vue'),
       meta: {
         name: 'Leaderboard',
       },
@@ -51,7 +51,15 @@ const router = createRouter({
     {
       path: '/list',
       name: 'List',
-      component: async() => import(/* webpackPrefetch: true, webpackChunkName: 'view-list' */ './views/List/index.vue'),
+      component: async() => import(/* webpackChunkName: 'view-list' */ './views/List/index.vue'),
+      meta: {
+        name: 'List',
+      },
+    },
+    {
+      path: '/playlist/detail',
+      name: 'PlaylistDetail',
+      component: async() => import(/* webpackChunkName: 'view-playlist-detail' */ './views/playlist/Detail/index.vue'),
       meta: {
         name: 'List',
       },
@@ -67,7 +75,7 @@ const router = createRouter({
     {
       path: '/setting',
       name: 'Setting',
-      component: async() => import(/* webpackPrefetch: true, webpackChunkName: 'view-setting' */ './views/Setting/index.vue'),
+      component: async() => import(/* webpackChunkName: 'view-setting' */ './views/Setting/index.vue'),
       meta: {
         name: 'Setting',
       },

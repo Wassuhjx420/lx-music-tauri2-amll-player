@@ -4,6 +4,7 @@ import { sortInsert, similar } from '@common/utils/common'
 
 import type { ListInfoItem } from './state'
 import { sources, maxPages, listInfos } from './state'
+import { runAggregatedTasks } from '../shared'
 import { onForegroundMemoryTrim, onWindowDeepSleep } from '@renderer/core/windowLifecycle'
 import router from '@renderer/router'
 
@@ -101,28 +102,32 @@ export const search = async(text: string, page: number, sourceId: LX.OnlineSourc
   if (sourceId == 'all') {
     listInfo.noItemLabel = window.i18n.t('list__loading')
     listInfo.key = key
-    let task = []
+    const tasks: Array<{ source: LX.OnlineSource, promise: Promise<SearchResult> }> = []
     for (const source of sources) {
       if (source == 'all' || (page > 1 && page > (maxPages[source]!))) continue
       // singer.js 是 async 函数直接返回对象字面量，TS 能推出具体形状，
-      // 于是 source 被推成 string 而不是 OnlineSource（album 那边因为走
-      // httpFetch().then() 推成了 any 才没这问题），这里显式收敛一下
+      // 于是 source 被推成 string 而不是 OnlineSource，这里显式收敛一下
       const req = music[source]?.singer.search(text, page, listInfos.all.limit) as Promise<SearchResult> | undefined
-      // 单个源失败吞成空结果，不能拖垮整个聚合搜索
-      task.push((req ?? Promise.reject(new Error('source not found: ' + source))).catch((error: any): SearchResult => {
-        console.log(error)
-        return {
-          list: [],
-          total: 0,
-          limit: listInfos.all.limit,
-          source,
-        }
-      }))
+      tasks.push({
+        source,
+        promise: req ?? Promise.reject(new Error('source not found: ' + source)),
+      })
     }
-    return Promise.all(task).then((results: SearchResult[]) => {
-      if (key != listInfo.key) return []
-      return setLists(results, page, text)
+    let latestList: ListInfoItem[] = []
+    await runAggregatedTasks<SearchResult>({
+      tasks,
+      fallback: source => ({
+        list: [],
+        total: 0,
+        limit: listInfos.all.limit,
+        source,
+      }),
+      isStale: () => key != listInfo.key,
+      onFlush: results => {
+        latestList = setLists(results, page, text)
+      },
     })
+    return key == listInfo.key ? latestList : []
   } else {
     if (listInfo?.key == key && listInfo?.list.length) return listInfo?.list
     listInfo.noItemLabel = window.i18n.t('list__loading')

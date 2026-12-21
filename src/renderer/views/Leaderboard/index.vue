@@ -115,63 +115,36 @@ export default {
 
 .lists {
   flex: none;
-  width: 14.8%;
+  width: 190px;
+  min-width: 164px;
   display: flex;
   flex-flow: column nowrap;
+  margin: 4px 0 8px 18px;
+  border-radius: 20px;
+  border: 1px solid var(--ym-line);
+  background-color: var(--ym-surface);
+  overflow: hidden;
 }
 .listsHeader {
   position: relative;
 }
 
 .listsSelect {
-  font-size: 12px;
-
-  &:hover {
-    :global(.icon) {
-      opacity: 1;
-    }
-  }
+  padding: 12px 10px 8px;
+  border-bottom: 1px solid var(--ym-line);
+  flex: none;
 
   >:global(.content) {
     display: block;
     width: 100%;
   }
   :global(.label-content) {
-    background-color: transparent !important;
-    line-height: 38px;
-    height: 38px;
-    border-radius: 0;
-    &:hover {
-      background: none !important;
-    }
+    background-color: var(--ym-raised);
+    border-color: var(--ym-line);
+    border-radius: @radius-pill;
+    height: 32px;
+    color: var(--ym-ink);
   }
-  :global(.label) {
-    color: var(--color-font) !important;
-  }
-  :global(.icon) {
-    opacity: .6;
-    transition: opacity .3s ease;
-  }
-
-  :global(.selection-list) {
-    max-height: 500px;
-    box-shadow: 0 1px 8px 0 rgba(0,0,0,.2);
-    li {
-      // background-color: var(--color-main-background);
-      line-height: 38px;
-      font-size: 13px;
-      &:hover {
-        background-color: var(--color-button-background-hover);
-      }
-      &:active {
-        background-color: var(--color-button-background-active);
-      }
-    }
-  }
-  // line-height: 38px;
-  // padding: 0 10px;
-  border-bottom: var(--color-list-header-border-bottom);
-  flex: none;
 }
 
 .list {

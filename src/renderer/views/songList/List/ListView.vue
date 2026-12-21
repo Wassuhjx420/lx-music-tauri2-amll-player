@@ -1,5 +1,12 @@
 <template>
-  <SongList ref="list_ref" :list-info="listInfo" @toggle-page="togglePage" />
+  <SongList ref="list_ref" :list-info="listInfo" @toggle-page="togglePage">
+    <template #header>
+      <slot name="header" />
+    </template>
+    <template #grid-header>
+      <slot name="grid-header" />
+    </template>
+  </SongList>
 </template>
 
 <script setup lang="ts">

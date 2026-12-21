@@ -53,30 +53,6 @@
         </svg>
       </button>
 
-      <!-- Topmost / Pin -->
-      <button
-        type="button"
-        :class="[$style.btn, $style.pin, { [$style.active]: isTopmost }]"
-        :aria-label="isTopmost ? $t('topmost_cancel') : $t('topmost')"
-        @click="toggleTop"
-      >
-        <svg :class="$style.controBtnIcon" width="11" height="11" viewBox="0 0 24 24" :fill="isTopmost ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
-          <rect x="5" y="3" width="14" height="4.5" rx="2" />
-          <line x1="12" y1="7.5" x2="12" y2="21" stroke-width="2.8" />
-        </svg>
-      </button>
-
-      <!-- Hide Detail -->
-      <button
-        type="button"
-        :class="[$style.btn, $style.hide]"
-        :aria-label="$t('player__hide_detail_tip')"
-        @click="hide"
-      >
-        <svg :class="$style.controBtnIcon" version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="80%" viewBox="0 0 30.727 30.727" space="preserve">
-          <use xlink:href="#icon-window-hide" />
-        </svg>
-      </button>
     </div>
   </div>
 </template>
@@ -85,11 +61,9 @@
 import { ref, onMounted, onBeforeUnmount, useCssModule } from '@common/utils/vueTools'
 import { isFullscreen } from '@renderer/store'
 import { pauseHeavyRenderTemporarily } from '@renderer/core/windowLifecycle'
-import { setShowPlayerDetail } from '@renderer/store/player/action'
-import { closeWindow, maxWindow, minWindow, setFullScreen, toggleTopmost, getTopmostState, isWindowMaximized, onWindowMaximizedChange } from '@renderer/utils/ipc'
+import { closeWindow, maxWindow, minWindow, setFullScreen, isWindowMaximized, onWindowMaximizedChange } from '@renderer/utils/ipc'
 
 const dom_btns = ref()
-const isTopmost = ref(false)
 const isMax = ref(false)
 const cssModule = useCssModule()
 let removeWindowMaximizedListener = null
@@ -100,19 +74,6 @@ const checkMaximizeState = async() => {
 
 const handleControlPress = () => {
   pauseHeavyRenderTemporarily(220)
-}
-
-const toggleTop = () => {
-  pauseHeavyRenderTemporarily(180)
-  const optimistic = !isTopmost.value
-  isTopmost.value = optimistic
-  window.app_event.topmostChange?.(optimistic)
-  void toggleTopmost().then(actual => {
-    if (actual !== isTopmost.value) {
-      isTopmost.value = actual
-      window.app_event.topmostChange?.(actual)
-    }
-  })
 }
 
 const toggleFull = () => {
@@ -151,26 +112,12 @@ const handle_mouseleave = () => {
   dom_btns.value.classList.remove(cssModule.hover)
 }
 
-const hide = () => {
-  pauseHeavyRenderTemporarily(180)
-  dom_btns.value?.classList.remove(cssModule.hover)
-  setShowPlayerDetail(false)
-}
-
-const onTopmostChange = (val) => {
-  isTopmost.value = val
-}
-
 onMounted(() => {
-  void getTopmostState().then(isTop => {
-    isTopmost.value = isTop
-  })
   void checkMaximizeState()
   removeWindowMaximizedListener = onWindowMaximizedChange(({ params: isMaximized }) => {
     isMax.value = !isFullscreen.value && isMaximized
   })
   window.app_event.on('focus', handle_focus)
-  window.app_event.on('topmostChange', onTopmostChange)
   dom_btns.value?.addEventListener('mouseenter', handle_mouseenter)
   dom_btns.value?.addEventListener('mouseleave', handle_mouseleave)
 })
@@ -181,7 +128,6 @@ onBeforeUnmount(() => {
     removeWindowMaximizedListener = null
   }
   window.app_event.off('focus', handle_focus)
-  window.app_event.off('topmostChange', onTopmostChange)
   dom_btns.value?.removeEventListener('mouseenter', handle_mouseenter)
   dom_btns.value?.removeEventListener('mouseleave', handle_mouseleave)
 })
@@ -230,14 +176,10 @@ onBeforeUnmount(() => {
       height: @control-btn-width;
       border-radius: 50%;
       color: var(--color-font);
-      transition: transform @spring-press, opacity 70ms ease-out;
+      transition: opacity 70ms ease-out;
 
       svg {
         pointer-events: none;
-      }
-
-      &:active:not(.disabled) {
-        transform: scale(0.9);
       }
 
       + button {
@@ -250,11 +192,8 @@ onBeforeUnmount(() => {
       &.max {
         background-color: #e7aa36;
       }
-      &.min, &.fullscreen, &.pin {
+      &.min, &.fullscreen {
         background-color: var(--color-btn-min);
-      }
-      &.hide {
-        background-color: var(--color-btn-hide);
       }
 
       &.disabled {

@@ -8,6 +8,12 @@ declare namespace LX {
       sourceListId?: string
       // position?: number
       locationUpdateTime: number | null
+      kind?: 'created' | 'collected'
+      coverUrl?: string | null
+      description?: string | null
+      creator?: string | null
+      createdAt?: number | null
+      updatedAt?: number | null
     }
 
     interface MyDefaultListInfo {

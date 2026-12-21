@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -23,6 +24,88 @@ pub struct UserListInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_list_id: Option<String>,
     pub location_update_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryAlbumInfo {
+    pub id: String,
+    pub source: String,
+    pub album_id: String,
+    pub name: String,
+    pub artist: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pic_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_count: Option<i64>,
+    pub added_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryArtistInfo {
+    pub id: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub singer_id: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    pub added_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistAvatarCacheEntry {
+    pub cache_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub singer_id: Option<String>,
+    pub avatar_url: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryMigrationReport {
+    pub migrated: bool,
+    pub albums_migrated: usize,
+    pub artists_migrated: usize,
+    pub default_list_migrated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyLxDetectResult {
+    pub found: bool,
+    pub db_path: Option<String>,
+    pub love_count: usize,
+    pub user_list_count: usize,
+    pub total_tracks: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyLxImportReport {
+    pub imported_love_tracks: usize,
+    pub imported_user_lists: usize,
+    pub imported_list_tracks: usize,
+    pub skipped_duplicates: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +175,14 @@ pub struct DislikeInfoDto {
 
 pub struct SqliteDb {
     conn: Mutex<Connection>,
+    db_path: Option<PathBuf>,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 impl SqliteDb {
@@ -115,27 +206,52 @@ impl SqliteDb {
         .map_err(|e| format!("failed to set sqlite pragmas: {e}"))?;
 
         init_schema(&conn)?;
-        Ok(Self {
+        let db = Self {
             conn: Mutex::new(conn),
-        })
+            db_path: Some(db_path.to_path_buf()),
+        };
+        db.migrate_legacy_library(false)?;
+        db.cleanup_migrated_default_list()?;
+        Ok(db)
     }
 
     pub fn get_all_user_lists(&self) -> Result<Vec<UserListInfo>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, source, sourceListId, locationUpdateTime FROM my_list ORDER BY position ASC",
+                "SELECT id, name, source, sourceListId, locationUpdateTime, kind, cover_url, description, creator, created_at, updated_at FROM my_list ORDER BY position ASC",
             )
             .map_err(|e| e.to_string())?;
 
         let rows = stmt
             .query_map([], |row| {
+                let source_list_id: Option<String> = row.get(3)?;
+                let raw_kind: Option<String> = row.get(5)?;
+                let kind = match raw_kind {
+                    Some(k) if !k.is_empty() => Some(k),
+                    _ => Some(
+                        if source_list_id
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            "collected".to_string()
+                        } else {
+                            "created".to_string()
+                        },
+                    ),
+                };
                 Ok(UserListInfo {
                     id: row.get(0)?,
                     name: row.get(1)?,
                     source: row.get(2)?,
-                    source_list_id: row.get(3)?,
+                    source_list_id,
                     location_update_time: row.get(4)?,
+                    kind,
+                    cover_url: row.get(6)?,
+                    description: row.get(7)?,
+                    creator: row.get(8)?,
+                    created_at: row.get(9)?,
+                    updated_at: row.get(10)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -153,20 +269,32 @@ impl SqliteDb {
 
         let mut existing_ids = collect_ordered_ids(&tx, "SELECT id FROM my_list ORDER BY position ASC")?;
 
+        let now = now_ms();
         let mut inserted_ids = Vec::with_capacity(list_infos.len());
         {
             let mut stmt = tx
                 .prepare(
-                    "INSERT OR REPLACE INTO my_list (id, name, source, sourceListId, position, locationUpdateTime) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                    "INSERT OR REPLACE INTO my_list (id, name, source, sourceListId, position, locationUpdateTime, kind, cover_url, description, creator, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 )
                 .map_err(|e| e.to_string())?;
             for info in list_infos {
+                let kind = info
+                    .kind
+                    .clone()
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or_else(|| default_list_kind(info.source_list_id.as_deref()));
                 stmt.execute(params![
                     info.id,
                     info.name,
                     info.source,
                     info.source_list_id,
-                    info.location_update_time
+                    info.location_update_time,
+                    kind,
+                    info.cover_url,
+                    info.description,
+                    info.creator,
+                    info.created_at.unwrap_or(now),
+                    info.updated_at.unwrap_or(now)
                 ])
                 .map_err(|e| e.to_string())?;
                 inserted_ids.push(info.id.clone());
@@ -205,18 +333,33 @@ impl SqliteDb {
     pub fn update_user_lists(&self, list_infos: &[UserListInfo]) -> Result<(), String> {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let now = now_ms();
         {
             let mut stmt = tx
                 .prepare(
-                    "UPDATE my_list SET name = ?1, source = ?2, sourceListId = ?3, locationUpdateTime = ?4 WHERE id = ?5",
+                    "UPDATE my_list SET name = ?1, source = ?2, sourceListId = ?3, locationUpdateTime = ?4, \
+                     kind = ?5, cover_url = COALESCE(?6, cover_url), description = COALESCE(?7, description), \
+                     creator = COALESCE(?8, creator), created_at = COALESCE(?9, created_at, ?11), updated_at = ?10 WHERE id = ?12",
                 )
                 .map_err(|e| e.to_string())?;
             for info in list_infos {
+                let kind = info
+                    .kind
+                    .clone()
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or_else(|| default_list_kind(info.source_list_id.as_deref()));
                 stmt.execute(params![
                     info.name,
                     info.source,
                     info.source_list_id,
                     info.location_update_time,
+                    kind,
+                    info.cover_url,
+                    info.description,
+                    info.creator,
+                    info.created_at,
+                    info.updated_at.unwrap_or(now),
+                    now,
                     info.id
                 ])
                 .map_err(|e| e.to_string())?;
@@ -251,7 +394,7 @@ impl SqliteDb {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT m.id, m.name, m.singer, m.source, m.interval, m.meta \
+                "SELECT m.id, m.name, m.singer, m.source, m.interval, m.meta, m.added_at \
                  FROM my_list_music_info m \
                  LEFT JOIN my_list_music_info_order o ON m.listId = o.listId AND m.id = o.musicInfoId \
                  WHERE m.listId = ?1 \
@@ -267,15 +410,22 @@ impl SqliteDb {
                 let source: String = row.get(3)?;
                 let interval: Option<String> = row.get(4)?;
                 let meta_str: String = row.get(5)?;
+                let added_at: Option<i64> = row.get(6)?;
                 let meta: Value = serde_json::from_str(&meta_str).unwrap_or_else(|_| json!({}));
-                Ok(json!({
+                let mut obj = json!({
                     "id": id,
                     "name": name,
                     "singer": singer,
                     "source": source,
                     "interval": interval,
                     "meta": meta,
-                }))
+                });
+                if let Some(ts) = added_at {
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert("addedAt".to_string(), json!(ts));
+                    }
+                }
+                Ok(obj)
             })
             .map_err(|e| e.to_string())?;
 
@@ -319,9 +469,10 @@ impl SqliteDb {
             insert_list_tracks(&tx, "temp", arr)?;
         }
         if let Some(user_lists) = payload.get("userList").and_then(|v| v.as_array()) {
+            let now = now_ms();
             let mut list_stmt = tx
                 .prepare(
-                    "INSERT OR REPLACE INTO my_list (id, name, source, sourceListId, position, locationUpdateTime) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT OR REPLACE INTO my_list (id, name, source, sourceListId, position, locationUpdateTime, kind, cover_url, description, creator, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )
                 .map_err(|e| e.to_string())?;
             for (pos, ul) in user_lists.iter().enumerate() {
@@ -330,8 +481,32 @@ impl SqliteDb {
                 let source = ul.get("source").and_then(|v| v.as_str());
                 let source_list_id = ul.get("sourceListId").and_then(|v| v.as_str());
                 let loc_time = ul.get("locationUpdateTime").and_then(|v| v.as_i64());
+                let kind = ul
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .filter(|k| !k.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| default_list_kind(source_list_id));
+                let cover_url = ul.get("coverUrl").and_then(|v| v.as_str());
+                let description = ul.get("description").and_then(|v| v.as_str());
+                let creator = ul.get("creator").and_then(|v| v.as_str());
+                let created_at = ul.get("createdAt").and_then(|v| v.as_i64()).unwrap_or(now);
+                let updated_at = ul.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(now);
                 list_stmt
-                    .execute(params![id, name, source, source_list_id, pos as i64, loc_time])
+                    .execute(params![
+                        id,
+                        name,
+                        source,
+                        source_list_id,
+                        pos as i64,
+                        loc_time,
+                        kind,
+                        cover_url,
+                        description,
+                        creator,
+                        created_at,
+                        updated_at
+                    ])
                     .map_err(|e| e.to_string())?;
                 if let Some(tracks) = ul.get("list").and_then(|v| v.as_array()) {
                     insert_list_tracks(&tx, id, tracks)?;
@@ -350,7 +525,7 @@ impl SqliteDb {
     ) -> Result<(), String> {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        add_music_to_list_tx(&tx, list_id, music_infos, location_type)?;
+        add_music_to_list_tx(&tx, list_id, music_infos, location_type, true)?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -368,7 +543,7 @@ impl SqliteDb {
             .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(str::to_string))
             .collect();
         remove_music_from_list_tx(&tx, from_id, &remove_ids)?;
-        add_music_to_list_tx(&tx, to_id, music_infos, location_type)?;
+        add_music_to_list_tx(&tx, to_id, music_infos, location_type, false)?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -1066,6 +1241,888 @@ impl SqliteDb {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    // ===== Library Entities (albums / artists / avatar cache) =====
+
+    pub fn get_all_library_albums(&self) -> Result<Vec<LibraryAlbumInfo>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, source, album_id, name, artist, artist_id, pic_url, publish_time, song_count, added_at \
+                 FROM library_albums ORDER BY added_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(LibraryAlbumInfo {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    album_id: row.get(2)?,
+                    name: row.get(3)?,
+                    artist: row.get(4)?,
+                    artist_id: row.get(5)?,
+                    pic_url: row.get(6)?,
+                    publish_time: row.get(7)?,
+                    song_count: row.get(8)?,
+                    added_at: row.get(9)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_library_album(&self, album: &LibraryAlbumInfo) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        insert_library_album(&conn, album)
+    }
+
+    pub fn remove_library_album(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM library_albums WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn overwrite_library_albums(&self, albums: &[LibraryAlbumInfo]) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM library_albums", [])
+            .map_err(|e| e.to_string())?;
+        for album in albums {
+            insert_library_album(&tx, album)?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn get_all_library_artists(&self) -> Result<Vec<LibraryArtistInfo>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, source, singer_id, name, avatar_url, added_at \
+                 FROM library_artists ORDER BY added_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(LibraryArtistInfo {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    singer_id: row.get(2)?,
+                    name: row.get(3)?,
+                    avatar_url: row.get(4)?,
+                    added_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_library_artist(&self, artist: &LibraryArtistInfo) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        insert_library_artist(&conn, artist)
+    }
+
+    pub fn remove_library_artist(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM library_artists WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn overwrite_library_artists(&self, artists: &[LibraryArtistInfo]) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM library_artists", [])
+            .map_err(|e| e.to_string())?;
+        for artist in artists {
+            insert_library_artist(&tx, artist)?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn get_all_artist_avatar_cache(&self) -> Result<Vec<ArtistAvatarCacheEntry>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT cache_key, singer_id, avatar_url, updated_at FROM library_artist_avatar_cache")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ArtistAvatarCacheEntry {
+                    cache_key: row.get(0)?,
+                    singer_id: row.get(1)?,
+                    avatar_url: row.get(2)?,
+                    updated_at: row.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_artist_avatar_cache(&self, entries: &[ArtistAvatarCacheEntry]) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO library_artist_avatar_cache (cache_key, singer_id, avatar_url, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(|e| e.to_string())?;
+            for entry in entries {
+                stmt.execute(params![
+                    entry.cache_key,
+                    entry.singer_id,
+                    entry.avatar_url,
+                    entry.updated_at
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    // ===== Legacy Library Migration (idempotent, v1 -> library entities) =====
+
+    pub fn migrate_legacy_library(&self, force: bool) -> Result<LibraryMigrationReport, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+
+        let already: Option<String> = conn
+            .query_row(
+                "SELECT field_value FROM db_info WHERE field_name = 'library_migration_v1' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if !force && already.as_deref() == Some("1") {
+            return Ok(LibraryMigrationReport {
+                migrated: false,
+                albums_migrated: 0,
+                artists_migrated: 0,
+                default_list_migrated: false,
+            });
+        }
+
+        self.backup_before_library_migration(&conn);
+
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let now = now_ms();
+
+        struct LegacyList {
+            id: String,
+            name: String,
+            source: Option<String>,
+            source_list_id: Option<String>,
+            cover_url: Option<String>,
+        }
+
+        let legacy_lists: Vec<LegacyList> = {
+            let mut stmt = tx
+                .prepare("SELECT id, name, source, sourceListId, cover_url FROM my_list ORDER BY position ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(LegacyList {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        source: row.get(2)?,
+                        source_list_id: row.get(3)?,
+                        cover_url: row.get(4)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+
+        let mut albums_migrated = 0usize;
+        let mut artists_migrated = 0usize;
+
+        for list in legacy_lists {
+            let source_list_id = list.source_list_id.as_deref().unwrap_or("");
+            if let Some((prefix, album_id)) = source_list_id.split_once("__album__") {
+                let source = resolve_source(list.source.as_deref(), prefix);
+                let (singer, pic_url) = first_track_singer_and_pic(&tx, &list.id)?;
+                let song_count: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM my_list_music_info WHERE listId = ?1",
+                        params![list.id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let id = format!("{source}__album__{album_id}");
+                tx.execute(
+                    "INSERT OR IGNORE INTO library_albums (id, source, album_id, name, artist, artist_id, pic_url, publish_time, song_count, added_at) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, NULL, ?7, ?8)",
+                    params![id, source, album_id, list.name, singer, pic_url, song_count, now],
+                )
+                .map_err(|e| e.to_string())?;
+                delete_list_rows(&tx, &list.id)?;
+                albums_migrated += 1;
+                continue;
+            }
+            if let Some((prefix, singer_id)) = source_list_id.split_once("__singer__") {
+                let source = resolve_source(list.source.as_deref(), prefix);
+                let (_singer, pic_url) = first_track_singer_and_pic(&tx, &list.id)?;
+                let id = format!("{source}__singer__{singer_id}");
+                tx.execute(
+                    "INSERT OR IGNORE INTO library_artists (id, source, singer_id, name, avatar_url, added_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, source, singer_id, list.name, pic_url, now],
+                )
+                .map_err(|e| e.to_string())?;
+                delete_list_rows(&tx, &list.id)?;
+                artists_migrated += 1;
+                continue;
+            }
+
+            let kind = if source_list_id.is_empty() {
+                "created"
+            } else {
+                "collected"
+            };
+            let cover_url = match list.cover_url.filter(|s| !s.is_empty()) {
+                Some(c) => Some(c),
+                None => first_track_singer_and_pic(&tx, &list.id)?.1,
+            };
+            tx.execute(
+                "UPDATE my_list SET kind = ?1, cover_url = ?2, created_at = COALESCE(created_at, ?3), updated_at = COALESCE(updated_at, ?4) WHERE id = ?5",
+                params![kind, cover_url, now, now, list.id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        // Legacy "default" (试听列表) is no longer migrated into a user list.
+        let default_list_migrated = false;
+
+        let ordered = collect_ordered_ids(&tx, "SELECT id FROM my_list ORDER BY position ASC")?;
+        update_user_list_positions(&tx, &ordered)?;
+
+        tx.execute(
+            "DELETE FROM db_info WHERE field_name = 'library_migration_v1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO db_info (field_name, field_value) VALUES ('library_migration_v1', '1')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.commit().map_err(|e| e.to_string())?;
+
+        Ok(LibraryMigrationReport {
+            migrated: true,
+            albums_migrated,
+            artists_migrated,
+            default_list_migrated,
+        })
+    }
+
+    /// Idempotent one-time cleanup for the legacy migrated "原试听列表" playlist.
+    fn cleanup_migrated_default_list(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let done: Option<String> = conn
+            .query_row(
+                "SELECT field_value FROM db_info WHERE field_name = 'library_cleanup_migrated_default_v1' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if done.as_deref() == Some("1") {
+            return Ok(());
+        }
+
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM my_list WHERE id = 'userlist_migrated_default'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM my_list_music_info WHERE listId = 'userlist_migrated_default'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM my_list_music_info_order WHERE listId = 'userlist_migrated_default'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let ordered = collect_ordered_ids(&tx, "SELECT id FROM my_list ORDER BY position ASC")?;
+        update_user_list_positions(&tx, &ordered)?;
+
+        tx.execute(
+            "DELETE FROM db_info WHERE field_name = 'library_cleanup_migrated_default_v1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO db_info (field_name, field_value) VALUES ('library_cleanup_migrated_default_v1', '1')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    fn backup_before_library_migration(&self, conn: &Connection) {
+        let Some(db_path) = self.db_path.as_ref() else {
+            return;
+        };
+        let mut bak_os = db_path.as_os_str().to_os_string();
+        bak_os.push(".pre_library_v1.bak");
+        let bak_path = PathBuf::from(bak_os);
+        if bak_path.exists() {
+            return;
+        }
+        // Flush WAL so the plain file copy contains the latest committed state.
+        let _ = conn.query_row("PRAGMA wal_checkpoint(FULL)", [], |_| Ok(()));
+        if let Err(e) = std::fs::copy(db_path, &bak_path) {
+            eprintln!(
+                "[db] failed to backup sqlite db {:?} to {:?}: {e}",
+                db_path, bak_path
+            );
+        }
+    }
+
+    // ===== Lyric time offset persistence =====
+
+    pub fn get_lyric_offset(&self, id: &str) -> Result<i64, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let offset: Option<i64> = conn
+            .query_row(
+                "SELECT offset_ms FROM lyric_offset WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(offset.unwrap_or(0))
+    }
+
+    pub fn set_lyric_offset(&self, id: &str, offset_ms: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if offset_ms == 0 {
+            conn.execute(
+                "DELETE FROM lyric_offset WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "INSERT OR REPLACE INTO lyric_offset (id, offset_ms, updated_at) VALUES (?1, ?2, ?3)",
+                params![id, offset_ms, now_ms()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Wired into IPC in P3-A2b
+    pub fn clear_lyric_offsets(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM lyric_offset", [])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ===== Runtime cache statistics & safe cleanup =====
+
+    pub fn estimate_cache_bytes(&self) -> Result<u64, String> {
+        let db_bytes: i64 = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT \
+                   COALESCE((SELECT SUM(LENGTH(CAST(id AS BLOB)) + LENGTH(CAST(url AS BLOB))) FROM music_url), 0) \
+                 + COALESCE((SELECT SUM(LENGTH(CAST(id AS BLOB)) + LENGTH(CAST(text AS BLOB))) FROM lyric WHERE source = 'raw'), 0) \
+                 + COALESCE((SELECT SUM(LENGTH(CAST(source_id AS BLOB)) + LENGTH(CAST(name AS BLOB)) + LENGTH(CAST(singer AS BLOB)) + LENGTH(CAST(meta AS BLOB))) FROM music_info_other_source), 0) \
+                 + COALESCE((SELECT SUM(LENGTH(CAST(avatar_url AS BLOB))) FROM library_artist_avatar_cache), 0)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?
+        };
+        let mut total = db_bytes.max(0) as u64;
+        if let Some(db_path) = self.db_path.as_ref() {
+            let mut wal_os = db_path.as_os_str().to_os_string();
+            wal_os.push("-wal");
+            if let Ok(meta) = std::fs::metadata(PathBuf::from(wal_os)) {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        Ok(total)
+    }
+
+    pub fn clear_runtime_cache(&self) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        {
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            // Only disposable runtime caches are cleared here. Edited lyrics,
+            // lyric offsets, playlists and download records must stay intact.
+            tx.execute_batch(
+                "DELETE FROM music_url; \
+                 DELETE FROM music_info_other_source; \
+                 DELETE FROM lyric WHERE source = 'raw'; \
+                 DELETE FROM library_artist_avatar_cache;",
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    }
+
+    /// Best-effort release of SQLite page cache / WAL read memory back to the OS.
+    /// Never fails the caller: errors (busy lock, in-memory DB, unsupported pragma)
+    /// are deliberately ignored.
+    pub fn shrink_memory(&self) {
+        let Ok(conn) = self.conn.lock() else {
+            return;
+        };
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;");
+    }
+
+    // ===== Legacy Electron lx.data.db (read-only detection & incremental import) =====
+
+    pub fn detect_legacy_lx_db(legacy_db_path: &Path) -> Result<LegacyLxDetectResult, String> {
+        if !legacy_db_path.is_file() {
+            return Ok(LegacyLxDetectResult {
+                found: false,
+                db_path: None,
+                love_count: 0,
+                user_list_count: 0,
+                total_tracks: 0,
+            });
+        }
+        let conn = open_legacy_lx_readonly(legacy_db_path)?;
+        let has_my_list = legacy_table_exists(&conn, "my_list")?;
+        let has_music_info = legacy_table_exists(&conn, "my_list_music_info")?;
+
+        let love_count = if has_music_info {
+            conn.query_row(
+                "SELECT COUNT(*) FROM my_list_music_info WHERE listId = 'love'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| e.to_string())?
+            .max(0) as usize
+        } else {
+            0
+        };
+        let user_list_count = if has_my_list {
+            conn.query_row(
+                "SELECT COUNT(*) FROM my_list WHERE id NOT IN ('default', 'love', 'temp')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| e.to_string())?
+            .max(0) as usize
+        } else {
+            0
+        };
+        let total_tracks = if has_music_info {
+            conn.query_row("SELECT COUNT(*) FROM my_list_music_info", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_err(|e| e.to_string())?
+            .max(0) as usize
+        } else {
+            0
+        };
+
+        Ok(LegacyLxDetectResult {
+            found: true,
+            db_path: Some(legacy_db_path.to_string_lossy().into_owned()),
+            love_count,
+            user_list_count,
+            total_tracks,
+        })
+    }
+
+    pub fn import_legacy_lx_db(
+        &self,
+        legacy_db_path: &Path,
+    ) -> Result<LegacyLxImportReport, String> {
+        if !legacy_db_path.is_file() {
+            return Err("legacy database file not found".to_string());
+        }
+
+        // Read everything from the legacy DB through a strictly read-only connection
+        // before touching the target database.
+        let legacy_conn = open_legacy_lx_readonly(legacy_db_path)?;
+        let has_my_list = legacy_table_exists(&legacy_conn, "my_list")?;
+        let has_music_info = legacy_table_exists(&legacy_conn, "my_list_music_info")?;
+        if !has_my_list || !has_music_info {
+            return Ok(LegacyLxImportReport {
+                imported_love_tracks: 0,
+                imported_user_lists: 0,
+                imported_list_tracks: 0,
+                skipped_duplicates: 0,
+            });
+        }
+        let has_order_table = legacy_table_exists(&legacy_conn, "my_list_music_info_order")?;
+
+        let love_tracks = read_legacy_lx_tracks(&legacy_conn, "love", has_order_table)?;
+        let legacy_lists = read_legacy_lx_lists(&legacy_conn)?;
+        let mut legacy_list_tracks = Vec::with_capacity(legacy_lists.len());
+        for list in &legacy_lists {
+            legacy_list_tracks.push(read_legacy_lx_tracks(
+                &legacy_conn,
+                &list.id,
+                has_order_table,
+            )?);
+        }
+        drop(legacy_conn);
+
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let now = now_ms();
+        let mut report = LegacyLxImportReport {
+            imported_love_tracks: 0,
+            imported_user_lists: 0,
+            imported_list_tracks: 0,
+            skipped_duplicates: 0,
+        };
+
+        // 1) "love" playlist tracks
+        let mut love_ordered = query_ordered_music_ids(&tx, "love")?;
+        {
+            let mut existing: HashSet<String> = love_ordered.iter().cloned().collect();
+            let mut new_ids = Vec::new();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR IGNORE INTO my_list_music_info \
+                     (id, listId, name, singer, source, interval, meta, added_at) \
+                     VALUES (?1, 'love', ?2, ?3, ?4, ?5, ?6, NULL)",
+                )
+                .map_err(|e| e.to_string())?;
+            for track in &love_tracks {
+                if !existing.insert(track.id.clone()) {
+                    report.skipped_duplicates += 1;
+                    continue;
+                }
+                stmt.execute(params![
+                    track.id,
+                    track.name,
+                    track.singer,
+                    track.source,
+                    track.interval,
+                    track.meta
+                ])
+                .map_err(|e| e.to_string())?;
+                new_ids.push(track.id.clone());
+                report.imported_love_tracks += 1;
+            }
+            drop(stmt);
+            if !new_ids.is_empty() {
+                love_ordered.extend(new_ids);
+                rewrite_list_order(&tx, "love", &love_ordered)?;
+            }
+        }
+
+        // 2) Custom user playlists and their tracks
+        let mut existing_list_ids: HashSet<String> =
+            collect_ordered_ids(&tx, "SELECT id FROM my_list")?
+                .into_iter()
+                .collect();
+        for (list, tracks) in legacy_lists.iter().zip(legacy_list_tracks.iter()) {
+            if existing_list_ids.insert(list.id.clone()) {
+                tx.execute(
+                    "INSERT INTO my_list \
+                     (id, name, source, sourceListId, position, locationUpdateTime, kind, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        list.id,
+                        list.name,
+                        list.source,
+                        list.source_list_id,
+                        list.position,
+                        list.location_update_time,
+                        default_list_kind(list.source_list_id.as_deref()),
+                        now,
+                        now
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+                report.imported_user_lists += 1;
+            }
+
+            let mut ordered = query_ordered_music_ids(&tx, &list.id)?;
+            {
+                let mut existing: HashSet<String> = ordered.iter().cloned().collect();
+                let mut new_ids = Vec::new();
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT OR IGNORE INTO my_list_music_info \
+                         (id, listId, name, singer, source, interval, meta, added_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+                    )
+                    .map_err(|e| e.to_string())?;
+                for track in tracks {
+                    if !existing.insert(track.id.clone()) {
+                        report.skipped_duplicates += 1;
+                        continue;
+                    }
+                    stmt.execute(params![
+                        track.id,
+                        list.id,
+                        track.name,
+                        track.singer,
+                        track.source,
+                        track.interval,
+                        track.meta
+                    ])
+                    .map_err(|e| e.to_string())?;
+                    new_ids.push(track.id.clone());
+                    report.imported_list_tracks += 1;
+                }
+                drop(stmt);
+                if !new_ids.is_empty() {
+                    ordered.extend(new_ids);
+                    rewrite_list_order(&tx, &list.id, &ordered)?;
+                }
+            }
+        }
+
+        if report.imported_user_lists > 0 {
+            let ordered_list_ids = collect_ordered_ids(
+                &tx,
+                "SELECT id FROM my_list ORDER BY position ASC, rowid ASC",
+            )?;
+            update_user_list_positions(&tx, &ordered_list_ids)?;
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(report)
+    }
+}
+
+fn default_list_kind(source_list_id: Option<&str>) -> String {
+    if source_list_id.map(|s| !s.is_empty()).unwrap_or(false) {
+        "collected".to_string()
+    } else {
+        "created".to_string()
+    }
+}
+
+struct LegacyLxTrack {
+    id: String,
+    name: String,
+    singer: String,
+    source: String,
+    interval: Option<String>,
+    meta: String,
+}
+
+struct LegacyLxList {
+    id: String,
+    name: String,
+    source: Option<String>,
+    source_list_id: Option<String>,
+    position: i64,
+    location_update_time: Option<i64>,
+}
+
+fn open_legacy_lx_readonly(legacy_db_path: &Path) -> Result<Connection, String> {
+    Connection::open_with_flags(
+        legacy_db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("failed to open legacy database {:?}: {e}", legacy_db_path))
+}
+
+fn legacy_table_exists(conn: &Connection, table: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        params![table],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|row| row.is_some())
+    .map_err(|e| format!("failed to inspect legacy database schema: {e}"))
+}
+
+fn read_legacy_lx_tracks(
+    conn: &Connection,
+    list_id: &str,
+    has_order_table: bool,
+) -> Result<Vec<LegacyLxTrack>, String> {
+    // Only the legacy columns (id, listId, name, singer, source, interval, meta)
+    // are guaranteed to exist in the original Electron database.
+    let sql = if has_order_table {
+        "SELECT m.id, COALESCE(m.name, ''), COALESCE(m.singer, ''), \
+                COALESCE(m.source, ''), m.interval, m.meta \
+         FROM my_list_music_info m \
+         LEFT JOIN my_list_music_info_order o \
+           ON o.listId = m.listId AND o.musicInfoId = m.id \
+         WHERE m.listId = ?1 \
+         ORDER BY COALESCE(o.\"order\", 2147483647) ASC, m.rowid ASC"
+    } else {
+        "SELECT m.id, COALESCE(m.name, ''), COALESCE(m.singer, ''), \
+                COALESCE(m.source, ''), m.interval, m.meta \
+         FROM my_list_music_info m \
+         WHERE m.listId = ?1 \
+         ORDER BY m.rowid ASC"
+    };
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![list_id], |row| {
+            let meta: Option<String> = row.get(5)?;
+            let meta = meta
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "{}".to_string());
+            Ok(LegacyLxTrack {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                singer: row.get(2)?,
+                source: row.get(3)?,
+                interval: row.get(4)?,
+                meta,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut tracks = Vec::new();
+    for row in rows {
+        tracks.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(tracks)
+}
+
+fn read_legacy_lx_lists(conn: &Connection) -> Result<Vec<LegacyLxList>, String> {
+    // Original my_list only has (id, name, source, sourceListId, position, locationUpdateTime);
+    // newer columns (kind / cover_url / description / creator / created_at / updated_at)
+    // must never be referenced here.
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, COALESCE(name, ''), source, sourceListId, \
+                    COALESCE(position, 0), locationUpdateTime \
+             FROM my_list \
+             ORDER BY position ASC, rowid ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(LegacyLxList {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                source: row.get(2)?,
+                source_list_id: row.get(3)?,
+                position: row.get(4)?,
+                location_update_time: row.get(5)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut lists = Vec::new();
+    for row in rows {
+        let list = row.map_err(|e| e.to_string())?;
+        if matches!(list.id.as_str(), "default" | "love" | "temp") {
+            continue;
+        }
+        lists.push(list);
+    }
+    Ok(lists)
+}
+
+fn resolve_source(row_source: Option<&str>, prefix: &str) -> String {
+    match row_source {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => prefix.to_string(),
+    }
+}
+
+fn insert_library_album(conn: &Connection, album: &LibraryAlbumInfo) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO library_albums (id, source, album_id, name, artist, artist_id, pic_url, publish_time, song_count, added_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            album.id,
+            album.source,
+            album.album_id,
+            album.name,
+            album.artist,
+            album.artist_id,
+            album.pic_url,
+            album.publish_time,
+            album.song_count,
+            album.added_at
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn insert_library_artist(conn: &Connection, artist: &LibraryArtistInfo) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO library_artists (id, source, singer_id, name, avatar_url, added_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            artist.id,
+            artist.source,
+            artist.singer_id,
+            artist.name,
+            artist.avatar_url,
+            artist.added_at
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn delete_list_rows(tx: &Connection, list_id: &str) -> Result<(), String> {
+    tx.execute("DELETE FROM my_list WHERE id = ?1", params![list_id])
+        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM my_list_music_info WHERE listId = ?1",
+        params![list_id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM my_list_music_info_order WHERE listId = ?1",
+        params![list_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn first_track_singer_and_pic(
+    tx: &Connection,
+    list_id: &str,
+) -> Result<(String, Option<String>), String> {
+    let row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT m.singer, m.meta \
+             FROM my_list_music_info m \
+             LEFT JOIN my_list_music_info_order o ON m.listId = o.listId AND m.id = o.musicInfoId \
+             WHERE m.listId = ?1 \
+             ORDER BY COALESCE(o.\"order\", 2147483647) ASC LIMIT 1",
+            params![list_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((singer, meta_str)) = row else {
+        return Ok((String::new(), None));
+    };
+    let meta: Value = serde_json::from_str(&meta_str).unwrap_or_else(|_| json!({}));
+    let pic_url = meta
+        .get("picUrl")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok((singer, pic_url))
 }
 
 fn init_schema(conn: &Connection) -> Result<(), String> {
@@ -1147,9 +2204,49 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             \"content\" TEXT NOT NULL,
             \"meta\" TEXT
         );
+        CREATE TABLE IF NOT EXISTS \"library_albums\" (
+            \"id\" TEXT PRIMARY KEY,
+            \"source\" TEXT NOT NULL,
+            \"album_id\" TEXT NOT NULL,
+            \"name\" TEXT NOT NULL,
+            \"artist\" TEXT NOT NULL,
+            \"artist_id\" TEXT,
+            \"pic_url\" TEXT,
+            \"publish_time\" TEXT,
+            \"song_count\" INTEGER,
+            \"added_at\" INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS \"library_artists\" (
+            \"id\" TEXT PRIMARY KEY,
+            \"source\" TEXT NOT NULL,
+            \"singer_id\" TEXT,
+            \"name\" TEXT NOT NULL,
+            \"avatar_url\" TEXT,
+            \"added_at\" INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS \"library_artist_avatar_cache\" (
+            \"cache_key\" TEXT PRIMARY KEY,
+            \"singer_id\" TEXT,
+            \"avatar_url\" TEXT NOT NULL,
+            \"updated_at\" INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS \"lyric_offset\" (
+            \"id\" TEXT PRIMARY KEY,
+            \"offset_ms\" INTEGER NOT NULL,
+            \"updated_at\" INTEGER NOT NULL
+        );
         ",
     )
     .map_err(|e| format!("failed to init sqlite schema: {e}"))?;
+
+    // Idempotent column migrations for pre-library databases
+    ensure_column(conn, "my_list", "kind", "TEXT NOT NULL DEFAULT 'created'")?;
+    ensure_column(conn, "my_list", "cover_url", "TEXT")?;
+    ensure_column(conn, "my_list", "description", "TEXT")?;
+    ensure_column(conn, "my_list", "creator", "TEXT")?;
+    ensure_column(conn, "my_list", "created_at", "INTEGER")?;
+    ensure_column(conn, "my_list", "updated_at", "INTEGER")?;
+    ensure_column(conn, "my_list_music_info", "added_at", "INTEGER")?;
 
     let ver: Option<String> = conn
         .query_row(
@@ -1166,6 +2263,24 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<(), String> {
+    let pragma = format!("PRAGMA table_info(\"{table}\")");
+    let mut stmt = conn.prepare(&pragma).map_err(|e| e.to_string())?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    drop(stmt);
+    if cols.iter().any(|c| c == column) {
+        return Ok(());
+    }
+    let sql = format!("ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" {col_def}");
+    conn.execute(&sql, [])
+        .map_err(|e| format!("failed to add column {table}.{column}: {e}"))?;
     Ok(())
 }
 
@@ -1231,7 +2346,7 @@ fn rewrite_list_order(tx: &Connection, list_id: &str, ids: &[String]) -> Result<
 fn insert_list_tracks(tx: &Connection, list_id: &str, tracks: &[Value]) -> Result<(), String> {
     let mut info_stmt = tx
         .prepare(
-            "INSERT OR IGNORE INTO my_list_music_info (id, listId, name, singer, source, interval, meta) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR IGNORE INTO my_list_music_info (id, listId, name, singer, source, interval, meta, added_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .map_err(|e| e.to_string())?;
     let mut ordered_ids = Vec::with_capacity(tracks.len());
@@ -1257,8 +2372,10 @@ fn insert_list_tracks(tx: &Connection, list_id: &str, tracks: &[Value]) -> Resul
             .get("meta")
             .map(|m| m.to_string())
             .unwrap_or_else(|| "{}".to_string());
+        // Legacy restored tracks carry no timestamp; never fabricate one here.
+        let added_at = track.get("addedAt").and_then(|v| v.as_i64());
         info_stmt
-            .execute(params![music_id, list_id, name, singer, source, interval, meta])
+            .execute(params![music_id, list_id, name, singer, source, interval, meta, added_at])
             .map_err(|e| e.to_string())?;
         ordered_ids.push(music_id.to_string());
     }
@@ -1271,13 +2388,15 @@ fn add_music_to_list_tx(
     list_id: &str,
     music_infos: &[Value],
     location_type: &str,
+    fabricate_added_at: bool,
 ) -> Result<(), String> {
     let existing = query_ordered_music_ids(tx, list_id)?;
     let existing_set: HashSet<String> = existing.iter().cloned().collect();
+    let now = now_ms();
 
     let mut info_stmt = tx
         .prepare(
-            "INSERT OR IGNORE INTO my_list_music_info (id, listId, name, singer, source, interval, meta) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR IGNORE INTO my_list_music_info (id, listId, name, singer, source, interval, meta, added_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .map_err(|e| e.to_string())?;
 
@@ -1304,8 +2423,12 @@ fn add_music_to_list_tx(
             .get("meta")
             .map(|m| m.to_string())
             .unwrap_or_else(|| "{}".to_string());
+        let added_at = track
+            .get("addedAt")
+            .and_then(|v| v.as_i64())
+            .or_else(|| if fabricate_added_at { Some(now) } else { None });
         info_stmt
-            .execute(params![music_id, list_id, name, singer, source, interval, meta])
+            .execute(params![music_id, list_id, name, singer, source, interval, meta, added_at])
             .map_err(|e| e.to_string())?;
         new_ids.push(music_id.to_string());
     }
@@ -1551,6 +2674,406 @@ mod tests {
         assert!(p2.is_override);
         assert_eq!(p2.lyric, "[00:00.00]edited");
         assert_eq!(p2.rawlrc_info.provider.as_deref(), Some("apple"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shrink_memory_is_non_fatal() {
+        let dir = std::env::temp_dir().join(format!(
+            "lx_db_shrink_memory_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("lx.data.db");
+        let db = SqliteDb::open(&db_path).expect("open db");
+        let t1 = json!({ "id": "m1", "name": "Song1", "singer": "A", "source": "wy", "interval": "03:00", "meta": { "songId": "1" } });
+        db.add_music_to_list("default", &[t1], "bottom").unwrap();
+
+        db.shrink_memory();
+
+        // Database must remain fully usable after shrinking.
+        assert_eq!(db.get_music_list("default").unwrap().len(), 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrated_default_playlist_is_not_created_and_existing_one_is_cleaned_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "lx_db_migrated_default_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("lx.data.db");
+
+        {
+            let db = SqliteDb::open(&db_path).expect("open db");
+            let t1 = json!({ "id": "m1", "name": "Song1", "singer": "A", "source": "wy", "interval": "03:00", "meta": { "songId": "1", "albumName": "" } });
+            db.add_music_to_list("default", &[t1], "bottom").unwrap();
+
+            let report = db.migrate_legacy_library(true).unwrap();
+            assert!(!report.default_list_migrated);
+            let lists = db.get_all_user_lists().unwrap();
+            assert!(
+                !lists.iter().any(|l| l.id == "userlist_migrated_default"),
+                "migrate must not create 原试听列表"
+            );
+
+            // Simulate an existing DB that already received the legacy migrated playlist.
+            {
+                let conn = db.conn.lock().unwrap();
+                conn.execute(
+                    "INSERT INTO my_list (id, name, position, kind) VALUES ('userlist_other', 'Other', 1, 'created')",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO my_list (id, name, position, kind) VALUES ('userlist_migrated_default', '原试听列表', 0, 'created')",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO my_list_music_info (id, listId, name, singer, source, interval, meta) \
+                     VALUES ('m1', 'userlist_migrated_default', 'Song1', 'A', 'wy', '03:00', '{}')",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO my_list_music_info_order (listId, musicInfoId, \"order\") \
+                     VALUES ('userlist_migrated_default', 'm1', 0)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "DELETE FROM db_info WHERE field_name = 'library_cleanup_migrated_default_v1'",
+                    [],
+                )
+                .unwrap();
+            }
+        }
+
+        {
+            let db = SqliteDb::open(&db_path).expect("reopen db");
+            let lists = db.get_all_user_lists().unwrap();
+            assert!(
+                !lists.iter().any(|l| l.id == "userlist_migrated_default"),
+                "legacy migrated default playlist must be cleaned up"
+            );
+            assert!(
+                lists.iter().any(|l| l.id == "userlist_other"),
+                "other playlists must remain intact"
+            );
+            let conn = db.conn.lock().unwrap();
+            let migrated_tracks: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM my_list_music_info WHERE listId = 'userlist_migrated_default'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(migrated_tracks, 0);
+            let migrated_orders: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM my_list_music_info_order WHERE listId = 'userlist_migrated_default'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(migrated_orders, 0);
+            let marker: String = conn
+                .query_row(
+                    "SELECT field_value FROM db_info WHERE field_name = 'library_cleanup_migrated_default_v1' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(marker, "1");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lyric_offset_roundtrip_and_zero_deletes() {
+        let dir = std::env::temp_dir().join(format!(
+            "lx_db_lyric_offset_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("lx.data.db");
+        let db = SqliteDb::open(&db_path).expect("open db");
+
+        assert_eq!(db.get_lyric_offset("m1").unwrap(), 0);
+        db.set_lyric_offset("m1", 1200).unwrap();
+        assert_eq!(db.get_lyric_offset("m1").unwrap(), 1200);
+        db.set_lyric_offset("m1", -2500).unwrap();
+        assert_eq!(db.get_lyric_offset("m1").unwrap(), -2500);
+        db.set_lyric_offset("m2", 300).unwrap();
+        assert_eq!(db.get_lyric_offset("m2").unwrap(), 300);
+
+        // Zero resets by deleting the row.
+        db.set_lyric_offset("m1", 0).unwrap();
+        assert_eq!(db.get_lyric_offset("m1").unwrap(), 0);
+        {
+            let conn = db.conn.lock().unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM lyric_offset WHERE id = 'm1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+
+        db.clear_lyric_offsets().unwrap();
+        assert_eq!(db.get_lyric_offset("m2").unwrap(), 0);
+        {
+            let conn = db.conn.lock().unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM lyric_offset", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_bytes_estimate_and_clear_preserves_edited_lyric() {
+        let dir = std::env::temp_dir().join(format!(
+            "lx_db_cache_clear_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("lx.data.db");
+        let db = SqliteDb::open(&db_path).expect("open db");
+
+        let track = json!({
+            "id": "m1",
+            "name": "Song1",
+            "singer": "A",
+            "source": "wy",
+            "interval": "03:00",
+            "meta": { "songId": "1", "albumName": "" }
+        });
+        db.add_music_to_list("default", &[track], "bottom").unwrap();
+        db.save_music_url("m1", "https://example.com/audio/m1.mp3")
+            .unwrap();
+        db.save_lyric(
+            "m1",
+            "raw",
+            Some("wy"),
+            &LyricInfo {
+                lyric: "[00:00.00]raw lyric line".to_string(),
+                tlyric: Some("[00:00.00]raw translation".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.save_lyric(
+            "m1",
+            "edited",
+            Some("wy"),
+            &LyricInfo {
+                lyric: "[00:00.00]edited lyric line".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.save_other_source(
+            "src1",
+            &[json!({
+                "id": "o1",
+                "source": "tx",
+                "name": "Other Song",
+                "singer": "Other Singer",
+                "meta": { "songId": "9" }
+            })],
+        )
+        .unwrap();
+        db.upsert_artist_avatar_cache(&[ArtistAvatarCacheEntry {
+            cache_key: "k1".to_string(),
+            singer_id: Some("s1".to_string()),
+            avatar_url: "https://example.com/avatar.png".to_string(),
+            updated_at: now_ms(),
+        }])
+        .unwrap();
+        db.set_lyric_offset("m1", 800).unwrap();
+
+        let before = db.estimate_cache_bytes().unwrap();
+        assert!(before > 0, "cache estimate should include stored data");
+
+        db.clear_runtime_cache().unwrap();
+
+        assert_eq!(db.get_music_url("m1").unwrap(), "");
+        assert_eq!(db.get_music_url_count().unwrap(), 0);
+        assert!(db.get_other_source("src1").unwrap().is_empty());
+        assert!(db.get_all_artist_avatar_cache().unwrap().is_empty());
+        assert_eq!(db.get_lyric_count_by_source("raw").unwrap(), 0);
+
+        // Edited lyric, lyric offset and playlists must survive the cleanup.
+        let player_lyric = db.get_player_lyric("m1").unwrap();
+        assert!(player_lyric.is_override);
+        assert_eq!(player_lyric.lyric, "[00:00.00]edited lyric line");
+        assert!(player_lyric.rawlrc_info.lyric.is_empty());
+        assert_eq!(db.get_lyric_offset("m1").unwrap(), 800);
+        let list = db.get_music_list("default").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["id"], "m1");
+
+        let after = db.estimate_cache_bytes().unwrap();
+        assert!(
+            after < before,
+            "cache estimate should shrink after cleanup (before={before}, after={after})"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_lx_db_detect_and_import_is_readonly_and_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "lx_db_legacy_import_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy_path = dir.join("legacy_lx.data.db");
+
+        // Build a legacy Electron-style DB with only the old 6 my_list columns.
+        {
+            let legacy = Connection::open(&legacy_path).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE TABLE my_list (
+                        id TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        source TEXT,
+                        sourceListId TEXT,
+                        position INTEGER NOT NULL,
+                        locationUpdateTime INTEGER,
+                        PRIMARY KEY(id)
+                    );
+                    CREATE TABLE my_list_music_info (
+                        id TEXT NOT NULL,
+                        listId TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        singer TEXT NOT NULL,
+                        source TEXT NOT NULL,
+                        interval TEXT,
+                        meta TEXT NOT NULL,
+                        UNIQUE(id, listId)
+                    );
+                    CREATE TABLE my_list_music_info_order (
+                        listId TEXT NOT NULL,
+                        musicInfoId TEXT NOT NULL,
+                        \"order\" INTEGER NOT NULL
+                    );
+                    INSERT INTO my_list (id, name, source, sourceListId, position, locationUpdateTime) VALUES
+                        ('default', '试听列表', NULL, NULL, 0, NULL),
+                        ('love', '我的喜欢', NULL, NULL, 1, NULL),
+                        ('temp', '临时列表', NULL, NULL, 2, NULL),
+                        ('userlist_1', '自建歌单', NULL, NULL, 3, 1700000000000),
+                        ('userlist_2', '收藏歌单', 'wy', '12345', 4, NULL);
+                    INSERT INTO my_list_music_info (id, listId, name, singer, source, interval, meta) VALUES
+                        ('l1', 'love', 'Love One', 'A', 'wy', '03:00', '{\"songId\":\"1\"}'),
+                        ('l2', 'love', 'Love Two', 'B', 'tx', '04:00', '{\"songId\":\"2\"}'),
+                        ('u1', 'userlist_1', 'User One', 'C', 'wy', '02:00', '{}'),
+                        ('u2', 'userlist_1', 'User Two', 'D', 'kg', '02:30', '{}'),
+                        ('u3', 'userlist_2', 'User Three', 'E', 'kw', '05:00', '{}'),
+                        ('d1', 'default', 'Default One', 'F', 'wy', '01:00', '{}');
+                    INSERT INTO my_list_music_info_order (listId, musicInfoId, \"order\") VALUES
+                        ('love', 'l1', 1),
+                        ('love', 'l2', 0),
+                        ('userlist_1', 'u1', 0),
+                        ('userlist_1', 'u2', 1),
+                        ('userlist_2', 'u3', 0),
+                        ('default', 'd1', 0);",
+                )
+                .unwrap();
+        }
+        let legacy_bytes_before = std::fs::read(&legacy_path).unwrap();
+
+        // Missing legacy file: detect reports not found, import errors.
+        let missing_path = dir.join("missing.data.db");
+        let missing = SqliteDb::detect_legacy_lx_db(&missing_path).unwrap();
+        assert!(!missing.found);
+        assert!(missing.db_path.is_none());
+        assert_eq!(missing.love_count, 0);
+        assert_eq!(missing.user_list_count, 0);
+        assert_eq!(missing.total_tracks, 0);
+
+        let detect = SqliteDb::detect_legacy_lx_db(&legacy_path).unwrap();
+        assert!(detect.found);
+        let expected_path = legacy_path.to_string_lossy().into_owned();
+        assert_eq!(detect.db_path.as_deref(), Some(expected_path.as_str()));
+        assert_eq!(detect.love_count, 2);
+        assert_eq!(detect.user_list_count, 2);
+        assert_eq!(detect.total_tracks, 6);
+
+        let target_path = dir.join("target").join("lx.data.db");
+        let db = SqliteDb::open(&target_path).expect("open target db");
+        assert_eq!(
+            db.import_legacy_lx_db(&missing_path).unwrap_err(),
+            "legacy database file not found"
+        );
+
+        let report = db.import_legacy_lx_db(&legacy_path).unwrap();
+        assert_eq!(report.imported_love_tracks, 2);
+        assert_eq!(report.imported_user_lists, 2);
+        assert_eq!(report.imported_list_tracks, 3);
+        assert_eq!(report.skipped_duplicates, 0);
+
+        let love_ids: Vec<String> = db
+            .get_music_list("love")
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(love_ids, vec!["l2", "l1"]);
+        assert!(db.get_music_list("default").unwrap().is_empty());
+
+        let lists = db.get_all_user_lists().unwrap();
+        let list_ids: Vec<&str> = lists.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(list_ids, vec!["userlist_1", "userlist_2"]);
+        let list1 = lists.iter().find(|l| l.id == "userlist_1").unwrap();
+        assert_eq!(list1.kind.as_deref(), Some("created"));
+        assert_eq!(list1.location_update_time, Some(1700000000000));
+        let list2 = lists.iter().find(|l| l.id == "userlist_2").unwrap();
+        assert_eq!(list2.kind.as_deref(), Some("collected"));
+        assert_eq!(list2.source_list_id.as_deref(), Some("12345"));
+
+        let user_list_1_ids: Vec<String> = db
+            .get_music_list("userlist_1")
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(user_list_1_ids, vec!["u1", "u2"]);
+        let user_list_2_ids: Vec<String> = db
+            .get_music_list("userlist_2")
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(user_list_2_ids, vec!["u3"]);
+
+        // The legacy file must remain byte-for-byte untouched (read-only access).
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes_before);
+
+        // Second import must be idempotent: everything is skipped as duplicate.
+        let report2 = db.import_legacy_lx_db(&legacy_path).unwrap();
+        assert_eq!(report2.imported_love_tracks, 0);
+        assert_eq!(report2.imported_user_lists, 0);
+        assert_eq!(report2.imported_list_tracks, 0);
+        assert_eq!(report2.skipped_duplicates, 5);
+        assert_eq!(db.get_music_list("love").unwrap().len(), 2);
+        assert_eq!(db.get_music_list("userlist_1").unwrap().len(), 2);
+        assert_eq!(db.get_music_list("userlist_2").unwrap().len(), 1);
+        assert_eq!(db.get_all_user_lists().unwrap().len(), 2);
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes_before);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

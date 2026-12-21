@@ -120,17 +120,22 @@ export default {
     if (this._albumCache.id == key && this._albumCache.promise) return this._albumCache.promise
 
     const promise = (async() => {
-      const all = []
-      let total = 0
-      for (let pn = 0; pn < this.max_album_pages; pn++) {
-        const body = await this._request(`http://search.kuwo.cn/r.s?all=&artistid=${key}&ft=album&itemset=web_2013&client=kt&pn=${pn}&rn=${this.limit_album_fetch}&rformat=json&encoding=utf8`)
-        if (!body?.albumlist) {
-          if (pn == 0) throw new Error('get singer album list failed.')
-          break
+      const fetchAlbumPage = (pn) => this._request(`http://search.kuwo.cn/r.s?all=&artistid=${key}&ft=album&itemset=web_2013&client=kt&pn=${pn}&rn=${this.limit_album_fetch}&rformat=json&encoding=utf8`)
+      const firstBody = await fetchAlbumPage(0)
+      if (!firstBody?.albumlist) throw new Error('get singer album list failed.')
+
+      const all = [...firstBody.albumlist]
+      const total = parseInt(firstBody.total) || 0
+      if (firstBody.albumlist.length >= this.limit_album_fetch && all.length < total && this.max_album_pages > 1) {
+        const totalPages = Math.ceil(total / this.limit_album_fetch)
+        const lastPage = Math.min(this.max_album_pages - 1, totalPages - 1)
+        const extraPages = await Promise.all(
+          Array.from({ length: lastPage }, (_, idx) => fetchAlbumPage(idx + 1).catch(() => null)),
+        )
+        for (const body of extraPages) {
+          if (!body?.albumlist) break
+          all.push(...body.albumlist)
         }
-        if (pn == 0) total = parseInt(body.total) || 0
-        all.push(...body.albumlist)
-        if (body.albumlist.length < this.limit_album_fetch || all.length >= total) break
       }
       // 这个接口返回的顺序是乱的（2008, 2003, 2004, 2007…），必须自己按发行日期倒序。
       // pub 是 'YYYY-MM-DD'，字符串比较就够；没有日期的排到最后。

@@ -1,5 +1,17 @@
+import { invoke } from '@tauri-apps/api/core'
 import { checkPath, joinPath, extname, basename, readFile, getFileStats } from '@common/utils/nodejs'
 import { decodeKrc } from '@common/utils/lyricUtils/kg'
+
+export interface LocalAudioMeta {
+  path: string
+  name: string
+  singer: string
+  albumName: string
+  durationMs: number
+  interval: string
+  ext: string
+  fileSize: number
+}
 
 export const checkDownloadFileAvailable = async(musicInfo: LX.Download.ListItem, savePath: string): Promise<boolean> => {
   return musicInfo.isComplate && !/\.ape$/.test(musicInfo.metadata.fileName) &&
@@ -40,8 +52,32 @@ export const getMusicFilePath = async(musicInfo: LX.Music.MusicInfo | LX.Downloa
   return ''
 }
 
+const createLocalMusicInfoFromMeta = (meta: LocalAudioMeta): LX.Music.MusicInfoLocal => {
+  const rawExt = meta.ext ? `.${meta.ext}` : extname(meta.path)
+  const fallbackName = basename(meta.path, rawExt).trim()
+  return {
+    id: meta.path,
+    name: meta.name?.trim() || fallbackName,
+    singer: meta.singer ?? '',
+    source: 'local',
+    interval: meta.interval ?? '',
+    meta: {
+      albumName: meta.albumName ?? '',
+      filePath: meta.path,
+      songId: meta.path,
+      picUrl: '',
+      ext: (meta.ext || rawExt.replace(/^\./, '')).toLowerCase(),
+    },
+  }
+}
+
 export const createLocalMusicInfo = async(path: string): Promise<LX.Music.MusicInfoLocal | null> => {
   if (!await checkPath(path)) return null
+  try {
+    const meta = await invoke<LocalAudioMeta>('local_read_meta', { path })
+    if (meta) return createLocalMusicInfoFromMeta({ ...meta, path: meta.path || path })
+  } catch {}
+
   const ext = extname(path)
   const name = basename(path, ext).trim()
 
@@ -61,7 +97,18 @@ export const createLocalMusicInfo = async(path: string): Promise<LX.Music.MusicI
   }
 }
 
+export const scanLocalMusicDir = async(dir: string, recursive: boolean = true, maxFiles: number = 10000): Promise<LX.Music.MusicInfoLocal[]> => {
+  const metas = await invoke<LocalAudioMeta[]>('local_scan_dir', { dir, recursive, maxFiles })
+  if (!Array.isArray(metas)) return []
+  return metas.map(meta => createLocalMusicInfoFromMeta(meta))
+}
+
 export const getLocalMusicFilePic = async(path: string): Promise<string | { format: string, data: Buffer } | null> => {
+  try {
+    const embedded = await invoke<string | null>('local_read_pic', { path })
+    if (embedded) return embedded
+  } catch {}
+
   const filePath = new RegExp('\\' + extname(path) + '$')
   let picPath = path.replace(filePath, '.jpg')
   let stats = await getFileStats(picPath)
@@ -117,6 +164,11 @@ export const getLocalMusicFileLyric = async(path: string): Promise<LX.Music.Lyri
       console.log(e)
     }
   }
+
+  try {
+    const embedded = await invoke<string | null>('local_read_lyric', { path })
+    if (embedded?.trim()) return { lyric: embedded }
+  } catch {}
 
   return null
 }

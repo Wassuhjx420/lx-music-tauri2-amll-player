@@ -1,52 +1,46 @@
 <template>
   <div :class="$style.btns">
     <button v-if="playBtn" type="button" :aria-label="$t('list__play')" @contextmenu.capture.stop @click.stop="handleClick('play')">
-      <svg v-once version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 287.386 287.386" space="preserve">
-        <use xlink:href="#icon-testPlay" />
-      </svg>
+      <Play :size="14" :stroke-width="2" fill="currentColor" aria-hidden="true" />
     </button>
     <button v-if="listAddBtn" type="button" :aria-label="$t('list__add_to')" @contextmenu.capture.stop @click.stop="handleClick('listAdd')">
-      <svg v-once version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 42 42" space="preserve">
-        <use xlink:href="#icon-addTo" />
-      </svg>
+      <ListPlus :size="15" :stroke-width="1.9" aria-hidden="true" />
     </button>
     <button v-if="downloadBtn && appSetting['download.enable']" type="button" :aria-label="$t('list__download')" @contextmenu.capture.stop @click.stop="handleClick('download')">
-      <svg v-once version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 475.078 475.077" space="preserve">
-        <use xlink:href="#icon-download" />
-      </svg>
+      <Download :size="14" :stroke-width="1.9" aria-hidden="true" />
     </button>
     <button v-if="startBtn" type="button" :aria-label="$t('list__start')" @contextmenu.capture.stop @click.stop="handleClick('start')">
-      <svg v-once version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 1024 1024" space="preserve">
-        <use xlink:href="#icon-play" />
-      </svg>
+      <Play :size="14" :stroke-width="2" fill="currentColor" aria-hidden="true" />
     </button>
     <button v-if="pauseBtn" type="button" :aria-label="$t('list__pause')" @contextmenu.capture.stop @click.stop="handleClick('pause')">
-      <svg v-once version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 1024 1024" space="preserve">
-        <use xlink:href="#icon-pause" />
-      </svg>
+      <Pause :size="14" :stroke-width="2" fill="currentColor" aria-hidden="true" />
     </button>
     <button v-if="fileBtn" type="button" :aria-label="$t('list__file')" @contextmenu.capture.stop @click.stop="handleClick('file')">
-      <svg v-once version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="-61 0 512 512" space="preserve">
-        <use xlink:href="#icon-musicFile" />
-      </svg>
+      <FolderOpen :size="14" :stroke-width="1.9" aria-hidden="true" />
     </button>
     <button v-if="searchBtn" type="button" :aria-label="$t('list__search')" @contextmenu.capture.stop @click.stop="handleClick('search')">
-      <svg v-once version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 30.239 30.239" space="preserve">
-        <use xlink:href="#icon-search" />
-      </svg>
+      <Search :size="14" :stroke-width="1.9" aria-hidden="true" />
     </button>
     <button v-if="removeBtn" type="button" :aria-label="$t('list__remove')" @click.stop="handleClick('remove')">
-      <svg v-once version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 212.982 212.982" space="preserve">
-        <use xlink:href="#icon-delete" />
-      </svg>
+      <Trash2 :size="14" :stroke-width="1.9" aria-hidden="true" />
     </button>
   </div>
 </template>
 
 <script>
+import { Download, FolderOpen, ListPlus, Pause, Play, Search, Trash2 } from '@lucide/vue'
 import { appSetting } from '@renderer/store/setting'
 
 export default {
+  components: {
+    Download,
+    FolderOpen,
+    ListPlus,
+    Pause,
+    Play,
+    Search,
+    Trash2,
+  },
   props: {
     index: {
       type: Number,
@@ -105,37 +99,31 @@ export default {
 .btns {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   line-height: 1;
 
   button {
     background-color: transparent;
     border: none;
-    border-radius: @radius-xs;
+    border-radius: @radius-sm;
     cursor: pointer;
-    width: 26px;
-    height: 26px;
+    width: 28px;
+    height: 28px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    color: var(--color-button-font);
+    color: var(--color-font-label);
     outline: none;
-    transition: background-color @transition-fast, transform @spring-press;
+    transition: background-color @transition-fast, color @transition-fast;
     padding: 0;
 
-    svg {
-      height: 15px;
-      width: 15px;
-      fill: currentColor;
-    }
-
     &:hover {
-      background-color: var(--color-button-background-hover);
+      background-color: var(--ui-hover-surface);
+      color: var(--color-primary);
     }
 
     &:active {
-      transform: scale(0.88);
-      background-color: var(--color-button-background-active);
+      background-color: var(--ui-active-surface);
     }
   }
 }

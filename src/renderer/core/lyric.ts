@@ -4,6 +4,7 @@ import { lyric, setLines, setOffset, setTempOffset, setText } from '@renderer/st
 import { isPlay, musicInfo } from '@renderer/store/player/state'
 import { setStatusText } from '@renderer/store/player/action'
 import { markRawList } from '@common/utils/vueTools'
+import { invoke } from '@tauri-apps/api/core'
 import { appSetting } from '@renderer/store/setting'
 import { onNewDesktopLyricProcess } from '@renderer/utils/ipc'
 import { onWindowSleep, onWindowWake } from '@renderer/core/windowLifecycle'
@@ -138,6 +139,30 @@ export const init = () => {
   })
 }
 
+let pendingOffsetSave: { id: string, offsetMs: number } | null = null
+let lyricOffsetSaveTimer: ReturnType<typeof setTimeout> | null = null
+const flushPendingOffsetSave = () => {
+  if (lyricOffsetSaveTimer != null) {
+    clearTimeout(lyricOffsetSaveTimer)
+    lyricOffsetSaveTimer = null
+  }
+  const pending = pendingOffsetSave
+  pendingOffsetSave = null
+  if (!pending) return
+  void invoke('lyric_offset_set', { id: pending.id, offsetMs: pending.offsetMs }).catch(() => {})
+}
+const persistLyricOffset = (id: string, offsetMs: number) => {
+  if (pendingOffsetSave && pendingOffsetSave.id !== id) {
+    // 切歌前把上一首尚未写入的偏移立即落库
+    flushPendingOffsetSave()
+  } else if (lyricOffsetSaveTimer != null) {
+    clearTimeout(lyricOffsetSaveTimer)
+    lyricOffsetSaveTimer = null
+  }
+  pendingOffsetSave = { id, offsetMs }
+  lyricOffsetSaveTimer = setTimeout(flushPendingOffsetSave, 300)
+}
+
 export const setLyricOffset = (offset: number) => {
   const tempOffset = offset - lyric.offset
   setTempOffset(tempOffset)
@@ -146,6 +171,7 @@ export const setLyricOffset = (offset: number) => {
     action: 'set_offset',
     data: tempOffset,
   })
+  if (musicInfo.id) persistLyricOffset(musicInfo.id, Math.round(tempOffset))
 
   if (isPlay.value) {
     setTimeout(() => {
@@ -191,6 +217,18 @@ export const setLyric = () => {
         lxlrc: musicInfo.lxlrc,
       },
     })
+    const targetId = musicInfo.id
+    void invoke<number>('lyric_offset_get', { id: targetId }).then(savedOffset => {
+      if (musicInfo.id !== targetId) return
+      if (typeof savedOffset !== 'number' || !Number.isFinite(savedOffset) || savedOffset === 0) return
+      setTempOffset(savedOffset)
+      lrc.setOffset(savedOffset)
+      if (isPlay.value) {
+        const time = getCurrentTime()
+        sendDesktopLyricInfo({ action: 'set_play', data: time })
+        lrc.play(time)
+      }
+    }).catch(() => {})
   } else {
     lrc.setLyric('')
   }

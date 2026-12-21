@@ -1521,8 +1521,9 @@ export const getAutomaticLyric = async(
     // 只要有时间戳（Rank >= 120），且优于当前已记录的最佳结果，立即向外通知
     if (rank >= 120) {
       if (!progressiveBest || isLyricBetter(lyric, progressiveBest)) {
-        progressiveBest = lyric
-        onProgressiveLyric?.(tryBorrowTranslation(lyric))
+        const emitted = tryBorrowTranslation(lyric)
+        progressiveBest = emitted
+        onProgressiveLyric?.(emitted)
       } else if (progressiveBest && !hasLyricTranslation(progressiveBest) && hasLyricTranslation(lyric)) {
         if (appSetting['lyric.autoMatchTranslation']) {
           // Current best had no translation, but a newly arrived source provided one!
@@ -1547,16 +1548,75 @@ export const getAutomaticLyric = async(
   const stage1Providers = providersToTry.filter(p => primarySet.has(p))
   const stage2Providers = providersToTry.filter(p => !primarySet.has(p))
 
-  // Step 1: 并发执行第一阶段候选源
-  await Promise.all(
-    stage1Providers.map(async providerId => {
-      const lyric = await fetchCandidateLyric(providerId, query)
-      if (lyric) {
-        candidateMap.set(providerId, lyric)
-        tryEmitProgressive(lyric)
+  // 首选源保持门控：当 amll / apple 仍在进行中时，暂缓发射低优先级候选，避免切换歌曲时先闪一下国内源歌词
+  const PREFERRED_HOLD_TIMEOUT_MS = 1600
+  const pendingPreferred = new Set<SearchableProviderId>()
+  if (stage1Providers.includes('amll')) pendingPreferred.add('amll')
+  if (stage1Providers.includes('apple') && isAppleMusicConfigured()) pendingPreferred.add('apple')
+  let holdExpired = false
+  let holdTimer: ReturnType<typeof setTimeout> | null = null
+  const clearHoldTimer = () => {
+    if (holdTimer) {
+      clearTimeout(holdTimer)
+      holdTimer = null
+    }
+  }
+  const canPendingPreferredBeat = (rank: number): boolean => {
+    return (pendingPreferred.has('amll') && rank < 900) || (pendingPreferred.has('apple') && rank < 800)
+  }
+  const getBestStageCandidate = (): LX.Music.LyricInfo | null => {
+    let best: LX.Music.LyricInfo | null = null
+    for (const lyric of candidateMap.values()) {
+      if (!hasAnyLyric(lyric)) continue
+      if (!best || isLyricBetter(lyric, best)) best = lyric
+    }
+    return best
+  }
+  const flushProgressive = () => {
+    const best = getBestStageCandidate()
+    if (!best) return
+    const previousBest = progressiveBest
+    tryEmitProgressive(best)
+    if (previousBest && progressiveBest && !hasLyricTranslation(progressiveBest) && appSetting['lyric.autoMatchTranslation']) {
+      const enriched = tryBorrowTranslation(progressiveBest)
+      if (hasLyricTranslation(enriched)) {
+        progressiveBest = enriched
+        onProgressiveLyric?.(enriched)
       }
-    }),
-  )
+    }
+  }
+
+  // Step 1: 并发执行第一阶段候选源
+  try {
+    await Promise.all(
+      stage1Providers.map(async providerId => {
+        let lyric: LX.Music.LyricInfo | null = null
+        try {
+          lyric = await fetchCandidateLyric(providerId, query)
+        } finally {
+          pendingPreferred.delete(providerId)
+        }
+        if (lyric) candidateMap.set(providerId, lyric)
+        const best = getBestStageCandidate()
+        if (!best || getLyricRank(best) < 120) return
+        if (!holdExpired && canPendingPreferredBeat(getLyricRank(best))) {
+          // 更高优先级首选源仍在请求中，暂不发射，等待其返回或超时兜底
+          if (!holdTimer) {
+            holdTimer = setTimeout(() => {
+              holdExpired = true
+              holdTimer = null
+              flushProgressive()
+            }, PREFERRED_HOLD_TIMEOUT_MS)
+          }
+        } else {
+          clearHoldTimer()
+          flushProgressive()
+        }
+      }),
+    )
+  } finally {
+    clearHoldTimer()
+  }
 
   let currentBest: LX.Music.LyricInfo | null = null
   for (const lyric of candidateMap.values()) {

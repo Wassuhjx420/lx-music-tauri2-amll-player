@@ -1,144 +1,259 @@
 <template>
-  <material-popup-btn ref="btn_ref" :class="$style.btnContent">
-    <button :class="$style.btn" :aria-label="nextTogglePlayName">
-      <svg
-        v-if="appSetting['player.togglePlayMethod'] == 'listLoop'"
-        version="1.1"
-        xmlns="http://www.w3.org/2000/svg"
-        xlink="http://www.w3.org/1999/xlink"
-        height="80%" viewBox="0 0 24 24" space="preserve"
-      >
-        <use xlink:href="#icon-list-loop" />
-      </svg>
-      <svg
-        v-else-if="appSetting['player.togglePlayMethod'] == 'random'"
-        version="1.1"
-        xmlns="http://www.w3.org/2000/svg"
-        xlink="http://www.w3.org/1999/xlink"
-        width="100%" viewBox="0 0 24 24" space="preserve"
-      >
-        <use xlink:href="#icon-list-random" />
-      </svg>
-      <svg
-        v-else-if="appSetting['player.togglePlayMethod'] == 'list'"
-        version="1.1"
-        xmlns="http://www.w3.org/2000/svg"
-        xlink="http://www.w3.org/1999/xlink"
-        width="100%" viewBox="0 0 32 32" space="preserve"
-      >
-        <use xlink:href="#icon-list-order" />
-      </svg>
-      <svg
-        v-else-if="appSetting['player.togglePlayMethod'] == 'singleLoop'"
-        version="1.1"
-        xmlns="http://www.w3.org/2000/svg"
-        xlink="http://www.w3.org/1999/xlink"
-        width="100%" viewBox="0 0 24 24" space="preserve"
-      >
-        <use xlink:href="#icon-single-loop" />
-      </svg>
-      <svg v-else version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="100%" viewBox="0 0 32 32" space="preserve">
-        <use xlink:href="#icon-single" />
-      </svg>
+  <div :class="[$style.btnContent, { [$style.pillWrap]: pill }]">
+    <button
+      type="button"
+      :class="[$style.btn, { [$style.pillBtn]: pill, [$style.modeActive]: pill && isActive }]"
+      :aria-label="labelText"
+      @pointerdown="isPressed = true"
+      @pointerup="isPressed = false"
+      @pointercancel="isPressed = false"
+      @pointerleave="isPressed = false"
+      @click="handleClick"
+    >
+      <span :class="[$style.pressWrap, { [$style.pressed]: isPressed }]" aria-hidden="true">
+        <span :class="$style.iconStage">
+          <span v-if="isShuffleKind" :class="$style.iconSlot">
+            <Shuffle :size="pill ? 20 : 16" :stroke-width="1.95" />
+          </span>
+          <transition
+            v-else
+            :enter-active-class="$style.iconEnterActive"
+            :enter-from-class="$style.iconHidden"
+            :leave-active-class="$style.iconLeaveActive"
+            :leave-to-class="$style.iconHidden"
+          >
+            <span v-if="mode === 'singleLoop'" key="single" :class="$style.iconSlot">
+              <Repeat1 :size="pill ? 20 : 16" :stroke-width="1.95" />
+            </span>
+            <span v-else key="loop" :class="$style.iconSlot">
+              <Repeat :size="pill ? 20 : 16" :stroke-width="1.95" />
+            </span>
+          </transition>
+        </span>
+      </span>
+      <span v-if="pill" :class="[$style.dot, { [$style.dotVisible]: isActive }]" aria-hidden="true" />
     </button>
-    <template #content>
-      <div :class="$style.setting">
-        <button :class="$style.btn" :aria-label="$t('player__play_toggle_mode_list_loop')" @click="toggleMode('listLoop')">
-          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 24 24" space="preserve">
-            <use xlink:href="#icon-list-loop" />
-          </svg>
-        </button>
-        <button :class="$style.btn" :aria-label="$t('player__play_toggle_mode_random')" @click="toggleMode('random')">
-          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="100%" viewBox="0 0 24 24" space="preserve">
-            <use xlink:href="#icon-list-random" />
-          </svg>
-        </button>
-        <button :class="$style.btn" :aria-label="$t('player__play_toggle_mode_list')" @click="toggleMode('list')">
-          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="100%" viewBox="0 0 32 32" space="preserve">
-            <use xlink:href="#icon-list-order" />
-          </svg>
-        </button>
-        <button :class="$style.btn" :aria-label="$t('player__play_toggle_mode_single_loop')" @click="toggleMode('singleLoop')">
-          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="100%" viewBox="0 0 24 24" space="preserve">
-            <use xlink:href="#icon-single-loop" />
-          </svg>
-        </button>
-        <button :class="$style.btn" :aria-label="$t('player__play_toggle_mode_off')" @click="toggleMode('none')">
-          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="100%" viewBox="0 0 32 32" space="preserve">
-            <use xlink:href="#icon-single" />
-          </svg>
-        </button>
-      </div>
-    </template>
-  </material-popup-btn>
+  </div>
 </template>
 
-<script setup>
-import { ref } from '@common/utils/vueTools'
-// import useNextTogglePlay from '@renderer/utils/compositions/useNextTogglePlay'
-// import useToggleDesktopLyric from '@renderer/utils/compositions/useToggleDesktopLyric'
-// import { musicInfo, playMusicInfo } from '@renderer/store/player/state'
+<script>
+import { computed, ref, watch } from '@common/utils/vueTools'
+import { Repeat, Repeat1, Shuffle } from '@lucide/vue'
 import { appSetting } from '@renderer/store/setting'
+import { useI18n } from '@renderer/plugins/i18n'
 import useNextTogglePlay from '@renderer/utils/compositions/useNextTogglePlay'
 
-const btn_ref = ref(null)
+const lastNonRandomMode = ref('listLoop')
+
+watch(() => appSetting['player.togglePlayMethod'], (mode) => {
+  if (mode !== 'random') lastNonRandomMode.value = mode
+}, { immediate: true })
+</script>
+
+<script setup>
+
+const props = defineProps({
+  pill: {
+    type: Boolean,
+    default: false,
+  },
+  kind: {
+    type: String,
+    default: 'repeat',
+  },
+})
+
+const t = useI18n()
 
 const {
   nextTogglePlayName,
   toggleNextPlayMode,
 } = useNextTogglePlay()
 
-const toggleMode = (mode) => {
-  btn_ref.value.hide()
-  toggleNextPlayMode(mode)
-}
+const isPressed = ref(false)
 
+const isShuffleKind = computed(() => props.kind === 'shuffle')
+
+const mode = computed(() => appSetting['player.togglePlayMethod'])
+
+const isActive = computed(() => {
+  if (isShuffleKind.value) return mode.value === 'random'
+  return mode.value === 'listLoop' || mode.value === 'singleLoop'
+})
+
+const labelText = computed(() => {
+  if (isShuffleKind.value) return t('player__play_toggle_mode_random')
+  switch (mode.value) {
+    case 'listLoop': return t('player__play_toggle_mode_list_loop')
+    case 'singleLoop': return t('player__play_toggle_mode_single_loop')
+    case 'list': return t('player__play_toggle_mode_list')
+    default: return nextTogglePlayName.value
+  }
+})
+
+const handleClick = () => {
+  if (isShuffleKind.value) {
+    toggleNextPlayMode(isActive.value ? (lastNonRandomMode.value || 'listLoop') : 'random')
+    return
+  }
+  if (mode.value === 'listLoop') {
+    toggleNextPlayMode('singleLoop')
+  } else if (mode.value === 'singleLoop') {
+    toggleNextPlayMode('list')
+  } else {
+    toggleNextPlayMode('listLoop')
+  }
+}
 </script>
 
 <style lang="less" module>
 @import '@renderer/assets/styles/layout.less';
+
 .btnContent {
   flex: none;
-  height: 100%;
+  display: inline-flex;
+  align-items: center;
+
+  &.pillWrap {
+    width: var(--ym-dock-pill-width, 52px);
+    height: var(--ym-dock-height, @height-player);
+  }
+}
+
+.pressWrap {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  transform-origin: center center;
+  will-change: transform;
+  backface-visibility: hidden;
+  transition: transform 210ms var(--motion-spring-12);
+  .mixin-motion-crisp();
+
+  &.pressed {
+    transform: translate3d(0, 0, 0) scale3d(0.88, 0.88, 1);
+    transition: transform 75ms cubic-bezier(0.2, 0, 0, 1);
+  }
+}
+
+:global(:root.disableAnimation) .pressWrap,
+:global(:root.disableAnimation) .dot {
+  transition: none !important;
 }
 
 .btn {
   position: relative;
-  // color: var(--color-button-font);
+  color: var(--color-font);
+  opacity: .72;
   justify-content: center;
   align-items: center;
-  transition: color @transition-normal;
+  transition: color @transition-fast, opacity @transition-fast, background-color @transition-fast;
   cursor: pointer;
   background-color: transparent;
   border: none;
-  width: 24px;
+  width: 28px;
+  height: 28px;
+  border-radius: @radius-sm;
   display: flex;
-  flex-flow: column nowrap;
   padding: 0;
+  outline: none;
 
-  svg {
-    transition: opacity @transition-fast;
-    opacity: .6;
-    filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.2));
-  }
   &:hover {
-    svg {
-      opacity: .9;
-    }
+    opacity: 1;
+    background-color: var(--ui-hover-surface);
   }
+
   &:active {
-    svg {
-      opacity: 1;
+    opacity: 1;
+    background-color: var(--ui-active-surface);
+  }
+}
+
+.btn.pillBtn {
+  width: var(--ym-dock-pill-width, 52px);
+  height: var(--ym-dock-height, @height-player);
+  border-radius: var(--ym-dock-radius, @radius-dock);
+  background-color: var(--ym-floating);
+  border: none;
+  color: var(--ym-muted);
+  opacity: 1;
+  box-shadow: var(--ui-shadow-playbar);
+  transition:
+    background-color 120ms ease,
+    color 140ms ease;
+  .mixin-motion-crisp();
+
+  &:hover {
+    background-color: var(--ym-surface);
+    color: var(--ym-ink);
+  }
+
+  &.modeActive {
+    color: var(--color-primary);
+
+    &:hover {
+      color: var(--color-primary);
     }
   }
 }
 
-.setting {
-  display: flex;
-  flex-flow: row nowrap;
-  font-size: 14px;
-  gap: 10px;
+:global(html.theme-dark) .btn.pillBtn:hover {
+  background-color: var(--ym-raised);
 }
 
+.iconStage {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
 
+.iconSlot {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  will-change: transform, opacity;
+  backface-visibility: hidden;
+}
+
+.iconEnterActive,
+.iconLeaveActive {
+  transition:
+    opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  .mixin-motion-crisp();
+}
+
+.iconHidden {
+  opacity: 0;
+  transform: scale3d(0.72, 0.72, 1);
+}
+
+.dot {
+  position: absolute;
+  bottom: var(--ym-dock-dot-bottom, 11px);
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background-color: var(--color-primary);
+  opacity: 0;
+  transform: scale3d(0, 0, 1);
+  will-change: transform, opacity;
+  transition: transform 240ms var(--motion-spring-20), opacity 200ms ease;
+  .mixin-motion-crisp();
+
+  &.dotVisible {
+    opacity: 1;
+    transform: scale3d(1, 1, 1);
+  }
+}
 </style>

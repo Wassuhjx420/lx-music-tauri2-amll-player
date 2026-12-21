@@ -16,7 +16,7 @@
       muted
       loop
       playsinline
-      preload="auto"
+      preload="metadata"
       aria-hidden="true"
       @loadeddata="handleVideoReady"
       @canplay="handleVideoCanPlay"
@@ -150,6 +150,30 @@ const handleStaticCoverError = () => {
   staticCover.value = props.fallbackSrc ?? ''
 }
 
+const capHlsLevelTo720p = (instance: Hls) => {
+  const levels = instance.levels
+  if (!levels?.length) return
+  const getLevelSize = (level: { height?: number, width?: number }) => Math.max(level.height ?? 0, level.width ?? 0)
+  let capIdx = -1
+  let smallestIdx = -1
+  let smallestSize = Number.POSITIVE_INFINITY
+  for (let index = 0; index < levels.length; index++) {
+    const size = getLevelSize(levels[index])
+    if (size <= 0) continue
+    if (size <= 720) capIdx = index
+    if (size < smallestSize) {
+      smallestSize = size
+      smallestIdx = index
+    }
+  }
+  // If every rendition exceeds 720p, fall back to the smallest available one.
+  if (capIdx < 0) capIdx = smallestIdx
+  if (capIdx < 0) return
+  instance.autoLevelCapping = capIdx
+  if (instance.currentLevel > capIdx) instance.currentLevel = capIdx
+  if (instance.nextLevel > capIdx) instance.nextLevel = capIdx
+}
+
 const attachMotionArtwork = async(url: string, currentLoadId: number) => {
   currentMotionUrl = url
   const media = video.value
@@ -162,7 +186,7 @@ const attachMotionArtwork = async(url: string, currentLoadId: number) => {
     const instance = new HlsCtor({
       backBufferLength: 0,
       capLevelToPlayerSize: true,
-      enableWorker: false,
+      enableWorker: true,
       lowLatencyMode: false,
       maxBufferLength: 6,
       maxMaxBufferLength: 10,
@@ -171,6 +195,7 @@ const attachMotionArtwork = async(url: string, currentLoadId: number) => {
     hls = instance
     instance.on(HlsCtor.Events.MANIFEST_PARSED, () => {
       if (currentLoadId != loadId || hls != instance) return
+      capHlsLevelTo720p(instance)
       motionReady.value = true
       syncPlayback()
     })

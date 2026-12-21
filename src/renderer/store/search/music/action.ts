@@ -4,6 +4,7 @@ import { deduplicationList, toNewMusicInfo } from '@renderer/utils'
 import { sortInsert, similar } from '@common/utils/common'
 
 import { sources, maxPages, listInfos } from './state'
+import { runAggregatedTasks } from '../shared'
 import { onForegroundMemoryTrim, onWindowDeepSleep } from '@renderer/core/windowLifecycle'
 import router from '@renderer/router'
 
@@ -98,29 +99,35 @@ export const search = async(text: string, page: number, sourceId: LX.OnlineSourc
   const listInfo = listInfos[sourceId]
   if (!text) return resetListInfo(sourceId)
   const key = `${page}__${text}`
+  if (listInfo?.key == key && listInfo?.list.length) return listInfo.list
   if (sourceId == 'all') {
     listInfo!.noItemLabel = window.i18n.t('list__loading')
     listInfo!.key = key
-    let task = []
+    const tasks: Array<{ source: LX.OnlineSource, promise: Promise<SearchResult> }> = []
     for (const source of sources) {
       if (source == 'all') continue
-      task.push((music[source]?.musicSearch.search(text, page, listInfos.all.limit) ?? Promise.reject(new Error('source not found: ' + source))).catch((error: any) => {
-        console.log(error)
-        return {
-          allPage: 1,
-          limit: 30,
-          list: [],
-          source,
-          total: 0,
-        }
-      }))
+      tasks.push({
+        source,
+        promise: music[source]?.musicSearch.search(text, page, listInfos.all.limit) ?? Promise.reject(new Error('source not found: ' + source)),
+      })
     }
-    return Promise.all(task).then((results: SearchResult[]) => {
-      if (key != listInfo!.key) return []
-      return setLists(results, page, text)
+    let latestList: LX.Music.MusicInfo[] = []
+    await runAggregatedTasks<SearchResult>({
+      tasks,
+      fallback: source => ({
+        allPage: 1,
+        limit: 30,
+        list: [],
+        source,
+        total: 0,
+      }),
+      isStale: () => key != listInfo!.key,
+      onFlush: results => {
+        latestList = setLists(results, page, text)
+      },
     })
+    return key == listInfo!.key ? latestList : []
   } else {
-    if (listInfo?.key == key && listInfo?.list.length) return listInfo?.list
     listInfo!.noItemLabel = window.i18n.t('list__loading')
     listInfo!.key = key
     return music[sourceId].musicSearch.search(text, page, listInfo!.limit).then((data: SearchResult) => {

@@ -4,6 +4,7 @@ import {
   saveLyric,
   saveMusicUrl,
   getMusicUrl as getStoreMusicUrl,
+  registerLyricRamCacheInvalidator,
 } from '@renderer/utils/ipc'
 import {
   buildLyricInfo,
@@ -13,18 +14,34 @@ import {
   handleGetOnlinePicUrl,
   getCachedLyricInfo,
   getLyricQualityTier,
+  hasLyricTranslation,
   isLyricBetter,
 } from './utils'
+import { getLyricRank } from './lyricProvider'
 import { LruCache } from '@renderer/utils/lruCache'
 import { onForegroundMemoryTrim, onWindowDeepSleep } from '@renderer/core/windowLifecycle'
 
 const builtLyricRamCache = new LruCache<string, LX.Player.LyricInfo>(8)
+const attemptedTier2UpgradeKeys = new Set<string>()
 onForegroundMemoryTrim(() => {
   builtLyricRamCache.trim(4)
 })
 onWindowDeepSleep(() => {
   builtLyricRamCache.clear()
+  attemptedTier2UpgradeKeys.clear()
 })
+
+export const invalidateBuiltLyricRamCache = (musicInfo?: { source: string, id: string }) => {
+  if (musicInfo) {
+    const key = `${musicInfo.source}:${musicInfo.id}`
+    builtLyricRamCache.delete(key)
+    attemptedTier2UpgradeKeys.delete(key)
+  } else {
+    builtLyricRamCache.clear()
+    attemptedTier2UpgradeKeys.clear()
+  }
+}
+registerLyricRamCacheInvalidator(invalidateBuiltLyricRamCache)
 
 /* export const setMusicUrl = ({ musicInfo, type, url }: {
   musicInfo: LX.Music.MusicInfo
@@ -99,15 +116,26 @@ export const getLyricInfo = async({ musicInfo, isRefresh, allowToggleSource = tr
   onToggleSource?: (musicInfo?: LX.Music.MusicInfoOnline) => void
   onLyricUpdate?: (lyricInfo: LX.Player.LyricInfo) => void
 }): Promise<LX.Player.LyricInfo> => {
+  let isSettled = false
+  let progressiveSeq = 0
   let progressiveEmittedLyric: LX.Music.LyricInfo | LX.Player.LyricInfo | null = null
   const handleProgressive = (progressiveLyric: LX.Music.LyricInfo) => {
-    if (!onLyricUpdate) return
-    if (!progressiveEmittedLyric || isLyricBetter(progressiveLyric, progressiveEmittedLyric)) {
-      progressiveEmittedLyric = progressiveLyric
-      void buildLyricInfo(progressiveLyric).then(built => {
-        onLyricUpdate(built)
-      })
-    }
+    const emit = onLyricUpdate
+    if (isSettled || !emit) return
+    const canEmit = !progressiveEmittedLyric ||
+      isLyricBetter(progressiveLyric, progressiveEmittedLyric) ||
+      (
+        !hasLyricTranslation(progressiveEmittedLyric) &&
+        hasLyricTranslation(progressiveLyric) &&
+        getLyricRank(progressiveLyric) >= getLyricRank(progressiveEmittedLyric)
+      )
+    if (!canEmit) return
+    progressiveEmittedLyric = progressiveLyric
+    const seq = ++progressiveSeq
+    void buildLyricInfo(progressiveLyric).then(built => {
+      if (isSettled || seq !== progressiveSeq) return
+      emit(built)
+    })
   }
 
   if (!isRefresh) {
@@ -115,13 +143,17 @@ export const getLyricInfo = async({ musicInfo, isRefresh, allowToggleSource = tr
     const ramHit = builtLyricRamCache.get(ramKey)
     if (ramHit) {
       const tier = getLyricQualityTier(ramHit)
-      if (ramHit.isOverride || tier >= 3) return ramHit
+      if (ramHit.isOverride || tier >= 3) {
+        isSettled = true
+        return ramHit
+      }
     }
     const cachedLyric = await getCachedLyricInfo(musicInfo)
     if (cachedLyric) {
       if (cachedLyric.isOverride) {
         const built = await buildLyricInfo(cachedLyric)
         builtLyricRamCache.set(ramKey, built)
+        isSettled = true
         return built
       }
 
@@ -130,36 +162,68 @@ export const getLyricInfo = async({ musicInfo, isRefresh, allowToggleSource = tr
       if (tier >= 3) {
         const built = await buildLyricInfo(cachedLyric)
         builtLyricRamCache.set(ramKey, built)
+        isSettled = true
         return built
       }
 
-      // Tier 2: Line-synced lyric already cached. Return immediately for instant display (<5ms),
-      // and check for higher-tier (word-synced) upgrade in the background.
+      // Tier 2: Line-synced lyric already cached.
       if (tier >= 2) {
-        progressiveEmittedLyric = cachedLyric
-        void handleGetOnlineLyricInfo({
-          musicInfo,
-          onToggleSource,
-          isRefresh,
-          allowToggleSource,
-          onProgressiveLyric: handleProgressive,
-        }).then(async({ lyricInfo: newLyricInfo, isFromCache }) => {
-          if (isFromCache) return
-          if (isLyricBetter(newLyricInfo, cachedLyric)) {
+        const isPreferredProvider = cachedLyric.provider === 'apple' || cachedLyric.provider === 'amll'
+        // Apple / AMLL lyric or already attempted upgrade this session: return immediately (<5ms).
+        if (isPreferredProvider || attemptedTier2UpgradeKeys.has(ramKey)) {
+          const built = await buildLyricInfo(cachedLyric)
+          builtLyricRamCache.set(ramKey, built)
+          isSettled = true
+          return built
+        }
+
+        // Non-Apple/non-AMLL Tier-2 cache not yet checked this session: avoid flashing the stale
+        // domestic lyric before Apple Music arrives, but keep a fallback timer for slow/offline networks.
+        attemptedTier2UpgradeKeys.add(ramKey)
+        if (attemptedTier2UpgradeKeys.size > 200) {
+          const oldestKey = attemptedTier2UpgradeKeys.values().next().value
+          if (oldestKey !== undefined) attemptedTier2UpgradeKeys.delete(oldestKey)
+        }
+
+        let fallbackTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+          fallbackTimer = null
+          if (!isSettled && !progressiveEmittedLyric) handleProgressive(cachedLyric)
+        }, 1600)
+
+        try {
+          const { lyricInfo: newLyricInfo, isFromCache } = await handleGetOnlineLyricInfo({
+            musicInfo,
+            onToggleSource,
+            isRefresh: false,
+            allowToggleSource,
+            onProgressiveLyric: handleProgressive,
+          })
+          if (!isFromCache && isLyricBetter(newLyricInfo, cachedLyric)) {
             void saveLyric(musicInfo, newLyricInfo)
             const built = await buildLyricInfo(newLyricInfo)
             builtLyricRamCache.set(ramKey, built)
-            onLyricUpdate?.(built)
+            isSettled = true
+            return built
           }
-        }).catch(() => {})
+        } catch {
+          // 网络失败时回退到 cachedLyric
+        } finally {
+          if (fallbackTimer) {
+            clearTimeout(fallbackTimer)
+            fallbackTimer = null
+          }
+        }
 
         const built = await buildLyricInfo(cachedLyric)
         builtLyricRamCache.set(ramKey, built)
+        isSettled = true
         return built
       }
     }
   } else {
-    builtLyricRamCache.delete(`${musicInfo.source}:${musicInfo.id}`)
+    const ramKey = `${musicInfo.source}:${musicInfo.id}`
+    builtLyricRamCache.delete(ramKey)
+    attemptedTier2UpgradeKeys.delete(ramKey)
   }
 
   // lrcRequest = music[musicInfo.source].getLyric(musicInfo)
@@ -171,12 +235,16 @@ export const getLyricInfo = async({ musicInfo, isRefresh, allowToggleSource = tr
     onProgressiveLyric: handleProgressive,
   }).then(async({ lyricInfo, musicInfo: targetMusicInfo, isFromCache }) => {
     // lrcRequest = null
-    if (isFromCache) return buildLyricInfo(lyricInfo)
+    if (isFromCache) {
+      isSettled = true
+      return buildLyricInfo(lyricInfo)
+    }
     if (targetMusicInfo.id == musicInfo.id) void saveLyric(musicInfo, lyricInfo)
     else void saveLyric(targetMusicInfo, lyricInfo)
 
     const built = await buildLyricInfo(lyricInfo)
     builtLyricRamCache.set(`${musicInfo.source}:${musicInfo.id}`, built)
+    isSettled = true
     return built
   })
 }

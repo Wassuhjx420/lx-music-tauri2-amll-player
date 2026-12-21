@@ -1,42 +1,50 @@
-<template lang="pug">
-dt#update {{ $t('setting__update') }}
-dd
-  .gap-top
-    base-checkbox(id="setting__update_showChangeLog" :model-value="appSetting['common.showChangeLog']" :label="$t('setting__update_show_change_log')" @update:model-value="updateSetting({'common.showChangeLog': $event})")
-  .gap-top
-    .gap-top
-      .p.small(@click="handleOpenDevTools") {{ $t('setting__update_current_label') }}{{ versionInfo.version }}
-      .p.small(v-if="commit_id")
-        | {{ $t('setting__update_commit_id') }}
-        span.select {{ commit_id }}
-      .p.small(v-if="commit_date") {{ $t('setting__update_commit_date') }}{{ commit_date }}
+<template>
+  <div>
+    <SettingSection>
+      <SettingRow :label="$t('setting__update_show_change_log')">
+        <base-switch
+          id="setting__update_showChangeLog"
+          :model-value="appSetting['common.showChangeLog']"
+          @update:model-value="updateSetting({ 'common.showChangeLog': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__update_current_label')">
+        <span :class="$style.metaText" @click="handleOpenDevTools">{{ versionInfo.version }}</span>
+      </SettingRow>
+      <SettingRow v-if="commit_id" :label="$t('setting__update_commit_id')">
+        <span class="select" :class="$style.metaText">{{ commit_id }}</span>
+      </SettingRow>
+      <SettingRow v-if="commit_date" :label="$t('setting__update_commit_date')">
+        <span :class="$style.metaText">{{ commit_date }}</span>
+      </SettingRow>
+      <SettingRow :label="$t('setting__update_latest_label')">
+        <span :class="$style.metaText">
+          {{ versionInfo.newVersion && versionInfo.newVersion.version != '0.0.0' ? versionInfo.newVersion.version : $t('setting__update_unknown') }}
+        </span>
+      </SettingRow>
+      <SettingRow v-if="downloadProgress" :label="$t('setting__update_downloading')" :description="downloadProgress" />
+      <SettingRow v-if="versionInfo.newVersion" :label="statusLabel" />
+      <SettingRow v-else-if="versionInfo.status == 'checking'" :label="$t('setting__update_checking')" />
+    </SettingSection>
 
-    .p.small.gap-top
-      | {{ $t('setting__update_latest_label') }}{{ versionInfo.newVersion && versionInfo.newVersion.version != '0.0.0' ? versionInfo.newVersion.version : $t('setting__update_unknown') }}
-    .p.small(v-if="downloadProgress" style="line-height: 1.5;")
-      | {{ $t('setting__update_downloading') }}
-      br
-      | {{ $t('setting__update_progress') }}{{ downloadProgress }}
-    template(v-if="versionInfo.newVersion")
-      .p(v-if="versionInfo.isLatest")
-        span {{ $t('setting__update_latest') }}
-      .p(v-else-if="versionInfo.isUnknown")
-        span {{ $t('setting__update_unknown_tip') }}
-      .p(v-else-if="versionInfo.status != 'downloading'")
-        span {{ $t('setting__update_new_version') }}
-    .p.small(v-else-if="versionInfo.status =='checking'") {{ $t('setting__update_checking') }}
-dd
-  h3#update_changelog {{ appUpdateLog.title }}
-  div(:class="$style.changelogCard")
-    .p.small(:class="$style.subtitle") {{ appUpdateLog.subtitle }}
-    div(:class="$style.changeList")
-      div(v-for="(item, index) in appUpdateLog.changes" :key="index" :class="$style.changeItem")
-        h4(:class="$style.itemHeader")
-          span(:class="$style.itemBadge") {{ index + 1 }}
-          span {{ item.title }}
-        p(:class="$style.itemDesc") {{ item.desc }}
-    .gap-top
-      base-btn(min @click="isShowChangeLog = true") 查看更新弹窗
+    <SettingSection id="update_changelog" :title="appUpdateLog.title" padded>
+      <template #actions>
+        <base-btn min @click="isShowChangeLog = true">查看更新弹窗</base-btn>
+      </template>
+      <div :class="$style.changelogCard">
+        <div :class="$style.subtitle">{{ appUpdateLog.subtitle }}</div>
+        <div :class="$style.changeList">
+          <div v-for="(item, index) in appUpdateLog.changes" :key="index" :class="$style.changeItem">
+            <h4 :class="$style.itemHeader">
+              <span :class="$style.itemBadge">{{ index + 1 }}</span>
+              <span>{{ item.title }}</span>
+            </h4>
+            <p :class="$style.itemDesc">{{ item.desc }}</p>
+          </div>
+        </div>
+      </div>
+    </SettingSection>
+  </div>
 </template>
 
 <script>
@@ -47,9 +55,15 @@ import { openDevTools } from '@renderer/utils/ipc'
 import { useI18n } from '@renderer/plugins/i18n'
 import { appSetting, updateSetting } from '@renderer/store/setting'
 import { appUpdateLog } from '@renderer/utils/updateLog'
+import SettingSection from './shared/SettingSection.vue'
+import SettingRow from './shared/SettingRow.vue'
 
 export default {
   name: 'SettingUpdate',
+  components: {
+    SettingSection,
+    SettingRow,
+  },
   setup() {
     let lastClickTime = 0
     let clickNum = 0
@@ -80,9 +94,18 @@ export default {
         : ''
     })
 
+    const statusLabel = computed(() => {
+      if (!versionInfo.newVersion) return ''
+      if (versionInfo.isLatest) return t('setting__update_latest')
+      if (versionInfo.isUnknown) return t('setting__update_unknown_tip')
+      if (versionInfo.status != 'downloading') return t('setting__update_new_version')
+      return ''
+    })
+
     return {
       versionInfo,
       downloadProgress,
+      statusLabel,
       handleOpenDevTools,
       appSetting,
       updateSetting,
@@ -98,12 +121,14 @@ export default {
 <style lang="less" module>
 @import '@renderer/assets/styles/layout.less';
 
+.metaText {
+  font-size: 13px;
+  color: var(--color-font-label);
+  .mixin-tabular-nums();
+}
+
 .changelogCard {
-  max-width: 680px;
-  background-color: var(--color-primary-light-900-alpha-200, rgba(255, 255, 255, 0.03));
-  border-radius: 6px;
-  padding: 16px 18px;
-  border: 1px solid var(--color-primary-light-100-alpha-300, rgba(0, 0, 0, 0.08));
+  max-width: 100%;
 }
 
 .subtitle {

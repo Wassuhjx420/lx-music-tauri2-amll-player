@@ -54,14 +54,19 @@ export const moveListMusics = async(fromId: string, toId: string, musicInfos: LX
   })
 }
 
-export const createUserList = async({ name, id = `userlist_${Date.now()}`, list = [], source, sourceListId, position = -1 }: {
+export const createUserList = async({ name, id = `userlist_${Date.now()}`, list = [], source, sourceListId, position = -1, kind, coverUrl, description, creator }: {
   name?: string
   id?: string
   list?: LX.Music.MusicInfo[]
   source?: LX.OnlineSource
   sourceListId?: string
   position?: number
+  kind?: 'created' | 'collected'
+  coverUrl?: string | null
+  description?: string | null
+  creator?: string | null
 }) => {
+  const now = Date.now()
   await createUserListAction({
     position: position < 0 ? userLists.length : position,
     listInfos: [
@@ -70,7 +75,13 @@ export const createUserList = async({ name, id = `userlist_${Date.now()}`, list 
         name: name ?? 'list',
         source,
         sourceListId,
-        locationUpdateTime: position < 0 ? null : Date.now(),
+        locationUpdateTime: position < 0 ? null : now,
+        kind: kind ?? (sourceListId ? 'collected' : 'created'),
+        coverUrl: coverUrl ?? null,
+        description: description ?? null,
+        creator: creator ?? null,
+        createdAt: now,
+        updatedAt: now,
       },
     ],
   })

@@ -1,3 +1,4 @@
+import { LIST_IDS } from '@common/constants'
 import { onBeforeUnmount } from '@common/utils/vueTools'
 import { getEnvParams, getViewPrevState, sendInited } from '@renderer/utils/ipc'
 import { warmupNavSettings } from '@renderer/utils/data'
@@ -41,10 +42,15 @@ export default () => {
   const router = useRouter()
   const trimUnusedLists = (includeViewedList: boolean) => {
     const keepIds = new Set<string>()
+    // 音乐库“我喜欢的音乐”始终保留在内存中，避免前台内存回收 / 深度休眠后列表消失
+    keepIds.add(LIST_IDS.LOVE)
     if (playInfo.playerListId) keepIds.add(playInfo.playerListId)
-    if (includeViewedList && router.currentRoute.value.path === '/list') {
-      const viewedId = router.currentRoute.value.query.id
-      if (typeof viewedId === 'string' && viewedId) keepIds.add(viewedId)
+    if (includeViewedList) {
+      const path = router.currentRoute.value.path
+      if (path === '/list' || path === '/playlist/detail') {
+        const viewedId = router.currentRoute.value.query.id
+        if (typeof viewedId === 'string' && viewedId) keepIds.add(viewedId)
+      }
     }
     trimInactiveMusicLists(keepIds)
   }

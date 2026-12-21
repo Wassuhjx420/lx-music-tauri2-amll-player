@@ -1,36 +1,31 @@
-import { userLists } from '@renderer/store/list/state'
-import { dialog } from '@renderer/plugins/Dialog'
-import syncSourceList from '@renderer/store/list/syncSourceList'
-import { createUserList, setTempList } from '@renderer/store/list/action'
+import { setTempList } from '@renderer/store/list/action'
 import { playList } from '@renderer/core/player/action'
 import { LIST_IDS } from '@common/constants'
-import { toMD5 } from '@renderer/utils'
+import { makeLibraryArtistId, toggleLibraryArtist } from '@renderer/store/library'
 
 // 带 singer 段是为了不和同 id 的歌单/专辑撞车
 const getListId = (id: string, source: LX.OnlineSource) => `${source}__singer__${id}`
 
-export const addSingerDetail = async(id: string, source: LX.OnlineSource, name: string | undefined, list: LX.Music.MusicInfoOnline[]) => {
-  if (!list.length) return
-  const listId = getListId(id, source)
-  const targetList = userLists.find(l => l.sourceListId == listId)
-  if (targetList) {
-    const confirm = await dialog.confirm({
-      message: window.i18n.t('duplicate_list_tip', { name: targetList.name }),
-      cancelButtonText: window.i18n.t('lists__import_part_button_cancel'),
-      confirmButtonText: window.i18n.t('confirm_button_text'),
-    })
-    if (!confirm) return
-    void syncSourceList(targetList)
-    return
-  }
-
-  await createUserList({
-    name,
-    id: `${source}_${toMD5(listId)}`,
-    list: [...list],
-    source,
-    sourceListId: listId,
+export const toggleSingerCollect = async(info: {
+  id?: string
+  source: LX.OnlineSource
+  name: string
+  avatarUrl?: string | null
+}): Promise<boolean> => {
+  if (!info.source || !info.name) return false
+  return toggleLibraryArtist({
+    id: info.id ? makeLibraryArtistId(info.source, info.id) : '',
+    source: info.source,
+    singerId: info.id ?? null,
+    name: info.name,
+    avatarUrl: info.avatarUrl ?? null,
+    addedAt: Date.now(),
   })
+}
+
+// 兼容旧调用：不再把热门歌曲塞进歌单，改为收藏/取消收藏艺人到音乐库
+export const addSingerDetail = async(id: string, source: LX.OnlineSource, name: string | undefined) => {
+  return toggleSingerCollect({ id, source, name: name ?? '' })
 }
 
 /**

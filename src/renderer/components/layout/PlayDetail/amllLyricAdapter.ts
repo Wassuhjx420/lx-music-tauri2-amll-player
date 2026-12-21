@@ -36,6 +36,92 @@ interface WordTimingResult {
   endTime: number
 }
 
+interface SanitizeRubyInput {
+  word?: unknown
+  startTime?: unknown
+  endTime?: unknown
+}
+
+interface SanitizeWordInput {
+  word?: unknown
+  startTime?: unknown
+  endTime?: unknown
+  romanWord?: unknown
+  ruby?: unknown
+}
+
+interface SanitizeLineInput {
+  words?: unknown
+  translatedLyric?: unknown
+  romanLyric?: unknown
+  startTime?: unknown
+  endTime?: unknown
+  isBG?: unknown
+  isDuet?: unknown
+}
+
+/**
+ * Coerce any value into a non-negative finite timestamp (milliseconds).
+ * Guards the strict `assertValidLyricTimestamps` check in core 0.7.2.
+ */
+const toValidTime = (value: unknown, fallback = 0): number => {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : fallback
+}
+
+/**
+ * Produce plain, `structuredClone`-safe lyric lines whose timestamps always satisfy
+ * `startTime <= endTime`, are finite and non-negative.
+ */
+const sanitizeLyricLines = (lines: LyricLine[]): LyricLine[] => {
+  return (Array.isArray(lines) ? lines : []).map((rawLine) => {
+    const line = rawLine as SanitizeLineInput
+    const rawWords = Array.isArray(line.words) ? line.words as SanitizeWordInput[] : []
+    const firstWordStart = rawWords.length ? toValidTime(rawWords[0].startTime, 0) : 0
+    const lineStart = toValidTime(line.startTime, firstWordStart)
+
+    const words: LyricWord[] = rawWords.map((rawWord) => {
+      const startTime = toValidTime(rawWord.startTime, lineStart)
+      const endTime = Math.max(startTime, toValidTime(rawWord.endTime, startTime))
+      const word: LyricWord = {
+        word: String(rawWord.word ?? ''),
+        startTime,
+        endTime,
+      }
+
+      if (typeof rawWord.romanWord === 'string' && rawWord.romanWord) {
+        word.romanWord = rawWord.romanWord
+      }
+
+      if (Array.isArray(rawWord.ruby)) {
+        const ruby = (rawWord.ruby as SanitizeRubyInput[]).map((rawRuby) => {
+          const rubyStart = toValidTime(rawRuby.startTime, startTime)
+          return {
+            word: String(rawRuby.word ?? ''),
+            startTime: rubyStart,
+            endTime: Math.max(rubyStart, toValidTime(rawRuby.endTime, rubyStart)),
+          }
+        })
+        if (ruby.length) word.ruby = ruby
+      }
+
+      return word
+    })
+
+    const lastWordEnd = words.length ? words[words.length - 1].endTime : lineStart
+    const endTime = Math.max(lineStart, toValidTime(line.endTime, lastWordEnd))
+
+    return {
+      words,
+      translatedLyric: String(line.translatedLyric ?? ''),
+      romanLyric: String(line.romanLyric ?? ''),
+      startTime: lineStart,
+      endTime,
+      isBG: Boolean(line.isBG),
+      isDuet: Boolean(line.isDuet),
+    }
+  })
+}
+
 const timestampValue = String.raw`\d{1,3}(?::\d{1,3}){1,2}(?:[.,]\d{1,3})?`
 const timestampRx = new RegExp(`\\[(${timestampValue})\\]`, 'g')
 const timestampPrefixRx = new RegExp(`^(?:\\[${timestampValue}\\])+`)
@@ -244,7 +330,7 @@ export const parseAmllLyric = (
     }
 
     return {
-      lines,
+      lines: sanitizeLyricLines(lines),
       untimedLines: [],
       format: 'ttml',
       hasTimeline: true,
@@ -313,7 +399,7 @@ export const parseAmllLyric = (
   }
 
   return {
-    lines: result,
+    lines: sanitizeLyricLines(result),
     untimedLines: [],
     format: 'lrc',
     hasTimeline: true,

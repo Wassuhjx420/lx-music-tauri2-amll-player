@@ -1,53 +1,80 @@
 <template>
-  <div :data-tauri-drag-region="isFullscreen ? null : 'deep'" :class="[$style.aside, { [$style.fullscreen]: isFullscreen }]">
+  <aside
+    :data-tauri-drag-region="isFullscreen ? null : 'deep'"
+    :class="[$style.aside, { [$style.fullscreen]: isFullscreen }]"
+  >
     <ControlBtns v-if="appSetting['common.controlBtnPosition'] == 'left'" />
-    <div v-else :data-tauri-drag-region="isFullscreen ? null : 'deep'" :class="$style.logo">L X</div>
+    <div v-else :class="$style.topSpacer" :data-tauri-drag-region="isFullscreen ? null : 'deep'" />
+
+    <div :data-tauri-drag-region="isFullscreen ? null : 'deep'" :class="$style.brandWrap">
+      <router-link to="/songList/list" :class="$style.brandMark" aria-label="LX Music">
+        <Music2 :size="20" :stroke-width="2.2" aria-hidden="true" />
+      </router-link>
+    </div>
+
     <NavBar data-tauri-drag-dblclick="false" />
-  </div>
+  </aside>
 </template>
 
 <script setup>
+import { Music2 } from '@lucide/vue'
 import { isFullscreen } from '@renderer/store'
 import { appSetting } from '@renderer/store/setting'
 
 import ControlBtns from './ControlBtns.vue'
 import NavBar from './NavBar.vue'
-
 </script>
-
 
 <style lang="less" module>
 @import '@renderer/assets/styles/layout.less';
 
 .aside {
-  // box-shadow: 0 0 5px rgba(0, 0, 0, .3);
-  transition: @transition-normal;
-  transition-property: background-color;
-  // background-color: @color-theme-sidebar;
-  // background-color: @color-aside-background;
-  // border-right: 2px solid var(--color-primary);
+  width: @width-app-left;
+  height: 100%;
   user-select: none;
   display: flex;
   flex-flow: column nowrap;
+  align-items: center;
+  box-sizing: border-box;
+  background: transparent;
+  overflow: visible;
 
   &.fullscreen {
-    .logo {
-      display: none;
+    .topSpacer {
+      height: 22px;
     }
   }
 }
 
-.logo {
-  box-sizing: border-box;
-  padding: 0 13%;
-  height: 50px;
-  color: var(--color-nav-font);
-  opacity: .8;
+.topSpacer {
   flex: none;
-  text-align: center;
-  line-height: 50px;
-  font-weight: bold;
-  // -webkit-app-region: no-drag;
+  height: 36px;
+  width: 100%;
 }
 
+.brandWrap {
+  flex: none;
+  padding: 6px 0 28px;
+  display: flex;
+  justify-content: center;
+  width: 100%;
+}
+
+.brandMark {
+  width: 40px;
+  height: 40px;
+  border-radius: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--ym-rail-mark-bg);
+  color: var(--ym-rail-mark-fg);
+  text-decoration: none;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14);
+  transition: opacity @transition-fast;
+
+  &:hover {
+    opacity: 0.92;
+  }
+}
 </style>

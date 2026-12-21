@@ -2,7 +2,7 @@
 // import { weapi } from './utils/crypto'
 import { sizeFormate, formatPlayTime } from '../../index'
 // import musicDetailApi from './musicDetail'
-import { eapiRequest } from './utils/index'
+import { eapiRequest, normalizePicUrl } from './utils/index'
 
 export default {
   limit: 30,
@@ -17,7 +17,7 @@ export default {
     //   total: page == 1,
     //   offset: limit * (page - 1),
     // })
-    const searchRequest = eapiRequest('/api/search/song/list/page', {
+    const searchRequest = eapiRequest('/api/search/song/page', {
       keyword: str,
       needCorrect: '1',
       channel: 'typing',
@@ -39,7 +39,7 @@ export default {
     // console.log(rawList)
     if (!rawList) return []
     return rawList.map(item => {
-      item = item.baseInfo.simpleSongData
+      item = item.baseInfo
       const types = []
       const _types = {}
       let size
@@ -83,7 +83,7 @@ export default {
         source: 'wy',
         interval: formatPlayTime(item.dt / 1000),
         songmid: item.id,
-        img: item.al.picUrl,
+        img: normalizePicUrl(item.al?.picUrl),
         lrc: null,
         types,
         _types,

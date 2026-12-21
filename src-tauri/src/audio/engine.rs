@@ -26,6 +26,7 @@ use crate::audio::dsp::{
 };
 use crate::audio::mf_decoder::{MfAudioDecoder, MfPacketResult};
 use crate::audio::source::{open_audio_source, OpenedSource, StreamedMediaSource};
+use crate::audio::wasapi_exclusive::WasapiExclusiveStream;
 use crate::audio_proxy::AudioProxy;
 use crate::http_bridge::ProxyConfig;
 
@@ -46,6 +47,15 @@ pub struct AudioDeviceInfo {
     pub device_id: String,
     pub label: String,
     pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExclusiveModeResult {
+    pub exclusive_requested: bool,
+    pub exclusive_active: bool,
+    pub sample_rate: u32,
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,12 +228,40 @@ enum DecodeCmd {
     Shutdown,
 }
 
+enum OutputBackend {
+    Cpal(Stream),
+    WasapiExclusive(WasapiExclusiveStream),
+}
+
+impl OutputBackend {
+    fn play(&self) -> Result<(), String> {
+        match self {
+            Self::Cpal(stream) => stream
+                .play()
+                .map_err(|e| format!("failed to start WASAPI stream: {e}")),
+            Self::WasapiExclusive(stream) => stream.play(),
+        }
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        match self {
+            Self::Cpal(stream) => stream
+                .pause()
+                .map_err(|e| format!("failed to pause WASAPI stream: {e}")),
+            Self::WasapiExclusive(stream) => stream.pause(),
+        }
+    }
+}
+
 struct StreamHolder {
-    stream: Option<Stream>,
+    stream: Option<OutputBackend>,
     device_id: String,
     max_channels: bool,
     out_sr: u32,
     is_playing_hw: bool,
+    exclusive_mode: bool,
+    exclusive_active: bool,
+    last_fallback_reason: Option<String>,
 }
 
 pub struct AudioEngine {
@@ -283,6 +321,9 @@ impl AudioEngine {
                 max_channels: false,
                 out_sr: 48000,
                 is_playing_hw: false,
+                exclusive_mode: false,
+                exclusive_active: false,
+                last_fallback_reason: None,
             }),
             event_tx,
         });
@@ -326,18 +367,33 @@ impl AudioEngine {
             // Drop old stream cleanly before allocating new one
             holder.stream = None;
             holder.is_playing_hw = false;
-            let (stream, sr) = build_cpal_output_stream(
+            let preferred_sr = {
+                let sr = self.shared.out_sample_rate.load(Ordering::Relaxed);
+                if sr == 0 {
+                    48000
+                } else {
+                    sr
+                }
+            };
+            let (stream, sr, exclusive_active, fallback_reason) = open_output_backend(
                 &holder.device_id,
                 holder.max_channels,
+                holder.exclusive_mode,
+                preferred_sr,
                 Arc::clone(&self.shared),
                 self.event_tx.clone(),
             )?;
+            holder.exclusive_active = exclusive_active;
+            holder.last_fallback_reason = fallback_reason;
             let prev_sr = holder.out_sr;
             holder.out_sr = sr;
-            self.shared.out_sample_rate.store(sr, Ordering::Relaxed);
+            self.shared
+                .out_sample_rate
+                .store(sr, Ordering::Release);
             if prev_sr != sr {
                 self.allocate_ring_buffer(sr);
                 self.shared.dsp_dirty.fetch_add(1, Ordering::Release);
+                let _ = self.decode_tx.send(DecodeCmd::Wake);
             }
             holder.stream = Some(stream);
         }
@@ -349,9 +405,7 @@ impl AudioEngine {
         let mut holder = self.stream_holder.lock();
         if !holder.is_playing_hw {
             if let Some(ref stream) = holder.stream {
-                stream
-                    .play()
-                    .map_err(|e| format!("failed to start WASAPI stream: {e}"))?;
+                stream.play()?;
                 holder.is_playing_hw = true;
             }
         }
@@ -469,7 +523,11 @@ impl AudioEngine {
         if let Some(ref mut cons) = *self.shared.cons_pcm.lock() {
             cons.clear();
         }
-        self.pause_hw_stream_if_idle();
+        // Do not freeze/pause the WASAPI stream here: pausing leaves 10-40ms of stale
+        // driver-buffered frames that flush as a fast blip on the next play. Keeping the
+        // stream running lets the output callback emit silence (with micro-fadeout) until
+        // `event_tick_loop` suspends the hardware after 3s of idle.
+        self.shared.touch_activity();
         let _ = self.decode_tx.send(DecodeCmd::Stop { epoch });
         if was_has {
             let _ = self.event_tx.send(AudioInternalEvent::Emptied { epoch });
@@ -499,9 +557,9 @@ impl AudioEngine {
             };
             self.shared.set_status(next);
         }
-        self.shared
-            .position_us
-            .store((clamped * 1_000_000.0).round() as u64, Ordering::Release);
+        // NOTE: do NOT overwrite `position_us` here. `apply_active_seek` owns the
+        // authoritative update and only commits it when the decoder actually seeks;
+        // a failed seek must keep reporting the true playback position.
         let _ = self.decode_tx.send(DecodeCmd::Seek {
             epoch,
             sec: clamped,
@@ -656,6 +714,33 @@ impl AudioEngine {
         Ok(())
     }
 
+    pub fn set_exclusive_mode(&self, enabled: bool) -> Result<ExclusiveModeResult, String> {
+        let was_active;
+        {
+            let mut holder = self.stream_holder.lock();
+            holder.exclusive_mode = enabled;
+            was_active = holder.is_playing_hw;
+            // Drop the old backend completely before creating the new one so the exclusive
+            // device handle is fully released (Drop joins the output thread) before reopening.
+            holder.stream = None;
+            holder.is_playing_hw = false;
+            holder.exclusive_active = false;
+            holder.last_fallback_reason = None;
+        }
+
+        if was_active || self.shared.playing.load(Ordering::Relaxed) {
+            self.ensure_stream_active()?;
+        }
+
+        let holder = self.stream_holder.lock();
+        Ok(ExclusiveModeResult {
+            exclusive_requested: holder.exclusive_mode,
+            exclusive_active: holder.exclusive_active,
+            sample_rate: holder.out_sr,
+            fallback_reason: holder.last_fallback_reason.clone(),
+        })
+    }
+
     pub fn set_max_channels(&self, enable: bool) -> Result<(), String> {
         let mut holder = self.stream_holder.lock();
         if holder.max_channels == enable {
@@ -796,6 +881,256 @@ fn build_cpal_output_stream(
     Ok((stream, sample_rate))
 }
 
+/// Opens the requested output backend: WASAPI exclusive when enabled (with seamless fallback
+/// to the cpal shared-mode stream on any failure), otherwise the cpal shared-mode stream.
+///
+/// Returns `(backend, sample_rate, exclusive_active, fallback_reason)`.
+fn open_output_backend(
+    device_id: &str,
+    max_channels: bool,
+    exclusive_mode: bool,
+    preferred_sr: u32,
+    shared: Arc<AudioShared>,
+    event_tx: tokio_mpsc::UnboundedSender<AudioInternalEvent>,
+) -> Result<(OutputBackend, u32, bool, Option<String>), String> {
+    if !exclusive_mode {
+        let (stream, sr) =
+            build_cpal_output_stream(device_id, max_channels, shared, event_tx)?;
+        return Ok((OutputBackend::Cpal(stream), sr, false, None));
+    }
+
+    let preferred_sr = if preferred_sr == 0 { 48000 } else { preferred_sr };
+    // Filled in once `open` reports the negotiated hardware rate; the stream starts paused
+    // so the render callback cannot run before we store it.
+    let negotiated_sr = Arc::new(AtomicU32::new(0));
+    let fill_sr = Arc::clone(&negotiated_sr);
+    let fill_shared = Arc::clone(&shared);
+    let fill_tx = event_tx.clone();
+    let mut render_state: Option<StereoRenderState> = None;
+    let fill = move |out_stereo: &mut [f32]| {
+        let sr = fill_sr.load(Ordering::Acquire);
+        let state = render_state.get_or_insert_with(|| {
+            StereoRenderState::new(if sr == 0 { preferred_sr } else { sr })
+        });
+        state.render_stereo_f32(out_stereo, &fill_shared, &fill_tx);
+    };
+
+    let invalid_shared = Arc::clone(&shared);
+    let invalid_tx = event_tx.clone();
+    let on_invalidated = move |msg: String| {
+        eprintln!("[lx-audio] WASAPI exclusive stream invalidated: {msg}");
+        invalid_shared
+            .stream_needs_rebuild
+            .store(true, Ordering::Release);
+        let _ = invalid_tx.send(AudioInternalEvent::DeviceChanged);
+    };
+
+    match WasapiExclusiveStream::open(device_id, preferred_sr, fill, on_invalidated) {
+        Ok((stream, sr)) => {
+            negotiated_sr.store(sr, Ordering::Release);
+            Ok((OutputBackend::WasapiExclusive(stream), sr, true, None))
+        }
+        Err(err) => {
+            eprintln!("[lx-audio] WASAPI exclusive failed ({err}), falling back to shared mode");
+            let (stream, sr) =
+                build_cpal_output_stream(device_id, max_channels, shared, event_tx)?;
+            Ok((OutputBackend::Cpal(stream), sr, false, Some(err)))
+        }
+    }
+}
+
+/// Shared stereo PCM render state machine used by both the cpal shared-mode callback and the
+/// WASAPI exclusive-mode callback, guaranteeing identical fade/underrun/clock/event behavior.
+struct StereoRenderState {
+    sample_rate: u32,
+    gain_cur: f32,
+    last_out_l: f32,
+    last_out_r: f32,
+    underrun_frames_acc: usize,
+    waiting_hysteresis_frames: usize,
+    frac_ns: f64,
+    tap_scratch: Vec<f32>,
+    pop_scratch: Vec<f32>,
+}
+
+impl StereoRenderState {
+    fn new(sample_rate: u32) -> Self {
+        let sample_rate = sample_rate.max(1);
+        Self {
+            sample_rate,
+            gain_cur: 0.0_f32,
+            last_out_l: 0.0_f32,
+            last_out_r: 0.0_f32,
+            underrun_frames_acc: 0usize,
+            waiting_hysteresis_frames: (sample_rate as usize / 10).max(512),
+            frac_ns: 0.0_f64,
+            tap_scratch: Vec::with_capacity(2048),
+            pop_scratch: Vec::with_capacity(4096),
+        }
+    }
+
+    /// Renders interleaved stereo `f32` frames into `out_stereo` (`out_stereo.len() / 2` frames).
+    fn render_stereo_f32(
+        &mut self,
+        out_stereo: &mut [f32],
+        shared: &AudioShared,
+        event_tx: &tokio_mpsc::UnboundedSender<AudioInternalEvent>,
+    ) {
+        let frames_total = out_stereo.len() / 2;
+        if frames_total == 0 {
+            return;
+        }
+
+        let is_playing = shared.playing.load(Ordering::Acquire)
+            && !shared.loading.load(Ordering::Acquire)
+            && !shared.seeking.load(Ordering::Acquire)
+            && !shared.ended_emitted.load(Ordering::Acquire);
+        let vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
+        let muted = shared.muted.load(Ordering::Relaxed);
+        let target_gain = if is_playing && !muted && vol > 0.0001 {
+            vol
+        } else {
+            0.0
+        };
+
+        if !is_playing {
+            let fade = frames_total.min(32);
+            if fade > 0 && (self.last_out_l.abs() > 1e-5 || self.last_out_r.abs() > 1e-5) {
+                for frame_idx in 0..fade {
+                    let k = 1.0 - ((frame_idx + 1) as f32 / fade as f32);
+                    out_stereo[frame_idx * 2] = self.last_out_l * k;
+                    out_stereo[frame_idx * 2 + 1] = self.last_out_r * k;
+                }
+                for s in &mut out_stereo[fade * 2..] {
+                    *s = 0.0;
+                }
+            } else {
+                out_stereo.fill(0.0);
+            }
+            self.last_out_l = 0.0;
+            self.last_out_r = 0.0;
+            self.gain_cur = 0.0;
+            self.underrun_frames_acc = 0;
+            return;
+        }
+
+        let mut frames_popped = 0usize;
+        let mut ring_empty_after = false;
+        self.tap_scratch.clear();
+        let need_spectrum = shared.spectrum_low_freq.load(Ordering::Relaxed)
+            || shared.spectrum_full_bins.load(Ordering::Relaxed);
+
+        if let Some(mut cons_guard) = shared.cons_pcm.try_lock() {
+            if let Some(cons) = cons_guard.as_mut() {
+                let avail_frames = cons.occupied_len() / 2;
+                let take_frames = avail_frames.min(frames_total);
+                if take_frames > 0 {
+                    let needed_samples = take_frames * 2;
+                    if self.pop_scratch.len() < needed_samples {
+                        self.pop_scratch.resize(needed_samples, 0.0);
+                    }
+                    let popped = cons.pop_slice(&mut self.pop_scratch[..needed_samples]);
+                    frames_popped = popped / 2;
+                }
+                ring_empty_after = cons.is_empty();
+            }
+        }
+
+        if frames_popped > 0 {
+            for frame_idx in 0..frames_popped {
+                let l = self.pop_scratch[frame_idx * 2];
+                let r = self.pop_scratch[frame_idx * 2 + 1];
+                // Smooth ~5ms gain ramp to eliminate click/pop on mute/volume/resume
+                self.gain_cur += (target_gain - self.gain_cur) * 0.015;
+                if (target_gain - self.gain_cur).abs() < 1e-4 {
+                    self.gain_cur = target_gain;
+                }
+                let out_l = (l * self.gain_cur).clamp(-1.0, 1.0);
+                let out_r = (r * self.gain_cur).clamp(-1.0, 1.0);
+                self.last_out_l = out_l;
+                self.last_out_r = out_r;
+                out_stereo[frame_idx * 2] = out_l;
+                out_stereo[frame_idx * 2 + 1] = out_r;
+                if need_spectrum {
+                    let vis_g = if muted { 0.0 } else { vol };
+                    self.tap_scratch.push(l * vis_g);
+                    self.tap_scratch.push(r * vis_g);
+                }
+            }
+        }
+
+        if frames_popped < frames_total {
+            // Micro-fadeout over up to 32 frames on underrun/EOF so discontinuity never clicks
+            let rem = frames_total - frames_popped;
+            let fade = rem.min(32);
+            if fade > 0 && (self.last_out_l.abs() > 1e-5 || self.last_out_r.abs() > 1e-5) {
+                for step in 0..fade {
+                    let k = 1.0 - ((step + 1) as f32 / fade as f32);
+                    let frame_idx = frames_popped + step;
+                    out_stereo[frame_idx * 2] = self.last_out_l * k;
+                    out_stereo[frame_idx * 2 + 1] = self.last_out_r * k;
+                }
+                for s in &mut out_stereo[(frames_popped + fade) * 2..] {
+                    *s = 0.0;
+                }
+            } else {
+                for s in &mut out_stereo[frames_popped * 2..] {
+                    *s = 0.0;
+                }
+            }
+            self.last_out_l = 0.0;
+            self.last_out_r = 0.0;
+        }
+
+        if need_spectrum && !self.tap_scratch.is_empty() {
+            if let Some(mut sp) = shared.prod_spectrum.try_lock() {
+                let _ = sp.push_slice(&self.tap_scratch);
+            }
+        }
+
+        if frames_popped > 0 {
+            self.underrun_frames_acc = 0;
+            if shared.waiting_emitted.swap(false, Ordering::AcqRel) {
+                shared.set_status(PlaybackStatus::Playing);
+                let epoch = shared.load_epoch.load(Ordering::Relaxed);
+                let _ = event_tx.send(AudioInternalEvent::Playing { epoch });
+            }
+            let rate = f32::from_bits(shared.playback_rate_bits.load(Ordering::Relaxed)) as f64;
+            self.frac_ns += (frames_popped as f64 / self.sample_rate as f64)
+                * rate
+                * 1_000_000_000.0;
+            if self.frac_ns >= 1000.0 {
+                let add_us = (self.frac_ns / 1000.0).floor() as u64;
+                self.frac_ns -= (add_us as f64) * 1000.0;
+                let dur_us = shared.duration_ms.load(Ordering::Relaxed) * 1000;
+                let prev = shared.position_us.fetch_add(add_us, Ordering::Relaxed);
+                if dur_us > 0 && prev + add_us > dur_us {
+                    shared.position_us.store(dur_us, Ordering::Relaxed);
+                }
+            }
+        } else if shared.decode_eof.load(Ordering::Acquire) && ring_empty_after {
+            if !shared.ended_emitted.swap(true, Ordering::AcqRel) {
+                shared.playing.store(false, Ordering::Release);
+                shared.set_status(PlaybackStatus::Ended);
+                let dur_us = shared.duration_ms.load(Ordering::Relaxed) * 1000;
+                if dur_us > 0 {
+                    shared.position_us.store(dur_us, Ordering::Relaxed);
+                }
+                let epoch = shared.load_epoch.load(Ordering::Relaxed);
+                let _ = event_tx.send(AudioInternalEvent::Ended { epoch });
+            }
+        } else if !shared.decode_eof.load(Ordering::Acquire) {
+            self.underrun_frames_acc = self.underrun_frames_acc.saturating_add(frames_total);
+            if self.underrun_frames_acc >= self.waiting_hysteresis_frames
+                && !shared.waiting_emitted.swap(true, Ordering::AcqRel)
+            {
+                let epoch = shared.load_epoch.load(Ordering::Relaxed);
+                let _ = event_tx.send(AudioInternalEvent::Waiting { epoch });
+            }
+        }
+    }
+}
+
 fn build_typed_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
@@ -809,171 +1144,30 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let out_ch = channels as usize;
-    let mut gain_cur = 0.0_f32;
-    let mut last_out_l = 0.0_f32;
-    let mut last_out_r = 0.0_f32;
-    let mut underrun_frames_acc = 0usize;
-    let waiting_hysteresis_frames = (sample_rate as usize / 10).max(512);
-    let mut frac_ns = 0.0_f64;
-    let mut tap_scratch = Vec::with_capacity(2048);
-    let mut pop_scratch = Vec::with_capacity(4096);
+    let mut render_state = StereoRenderState::new(sample_rate);
+    let mut stereo_scratch = Vec::<f32>::with_capacity(4096 * 2);
 
     device
         .build_output_stream(
             config,
             move |output: &mut [T], _: &OutputCallbackInfo| {
-                let is_playing = shared.playing.load(Ordering::Acquire)
-                    && !shared.loading.load(Ordering::Acquire)
-                    && !shared.seeking.load(Ordering::Acquire)
-                    && !shared.ended_emitted.load(Ordering::Acquire);
-                let vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
-                let muted = shared.muted.load(Ordering::Relaxed);
-                let target_gain = if is_playing && !muted && vol > 0.0001 {
-                    vol
-                } else {
-                    0.0
-                };
                 let frames_total = output.len() / out_ch.max(1);
-
-                if !is_playing {
-                    let fade = frames_total.min(32);
-                    if fade > 0 && (last_out_l.abs() > 1e-5 || last_out_r.abs() > 1e-5) {
-                        for frame_idx in 0..fade {
-                            let k = 1.0 - ((frame_idx + 1) as f32 / fade as f32);
-                            write_stereo_frame(output, out_ch, frame_idx, last_out_l * k, last_out_r * k);
-                        }
-                        for s in &mut output[fade * out_ch..] {
-                            *s = T::EQUILIBRIUM;
-                        }
-                    } else {
-                        for s in output.iter_mut() {
-                            *s = T::EQUILIBRIUM;
-                        }
-                    }
-                    last_out_l = 0.0;
-                    last_out_r = 0.0;
-                    gain_cur = 0.0;
-                    underrun_frames_acc = 0;
+                if frames_total == 0 {
                     return;
                 }
-
-                let mut frames_popped = 0usize;
-                let mut ring_empty_after = false;
-                tap_scratch.clear();
-                let need_spectrum = shared.spectrum_low_freq.load(Ordering::Relaxed)
-                    || shared.spectrum_full_bins.load(Ordering::Relaxed);
-
-                if let Some(mut cons_guard) = shared.cons_pcm.try_lock() {
-                    if let Some(cons) = cons_guard.as_mut() {
-                        let avail_frames = cons.occupied_len() / 2;
-                        let take_frames = avail_frames.min(frames_total);
-                        if take_frames > 0 {
-                            let needed_samples = take_frames * 2;
-                            if pop_scratch.len() < needed_samples {
-                                pop_scratch.resize(needed_samples, 0.0);
-                            }
-                            let popped = cons.pop_slice(&mut pop_scratch[..needed_samples]);
-                            frames_popped = popped / 2;
-                        }
-                        ring_empty_after = cons.is_empty();
-                    }
+                let needed_samples = frames_total * 2;
+                if stereo_scratch.len() < needed_samples {
+                    stereo_scratch.resize(needed_samples, 0.0);
                 }
-
-                if frames_popped > 0 {
-                    for frame_idx in 0..frames_popped {
-                        let l = pop_scratch[frame_idx * 2];
-                        let r = pop_scratch[frame_idx * 2 + 1];
-                        // Smooth ~5ms gain ramp to eliminate click/pop on mute/volume/resume
-                        gain_cur += (target_gain - gain_cur) * 0.015;
-                        if (target_gain - gain_cur).abs() < 1e-4 {
-                            gain_cur = target_gain;
-                        }
-                        let out_l = (l * gain_cur).clamp(-1.0, 1.0);
-                        let out_r = (r * gain_cur).clamp(-1.0, 1.0);
-                        last_out_l = out_l;
-                        last_out_r = out_r;
-                        write_stereo_frame(output, out_ch, frame_idx, out_l, out_r);
-                        if need_spectrum {
-                            let vis_g = if muted { 0.0 } else { vol };
-                            tap_scratch.push(l * vis_g);
-                            tap_scratch.push(r * vis_g);
-                        }
-                    }
-                }
-
-                if frames_popped < frames_total {
-                    // Micro-fadeout over up to 32 frames on underrun/EOF so discontinuity never clicks
-                    let rem = frames_total - frames_popped;
-                    let fade = rem.min(32);
-                    if fade > 0 && (last_out_l.abs() > 1e-5 || last_out_r.abs() > 1e-5) {
-                        for step in 0..fade {
-                            let k = 1.0 - ((step + 1) as f32 / fade as f32);
-                            write_stereo_frame(
-                                output,
-                                out_ch,
-                                frames_popped + step,
-                                last_out_l * k,
-                                last_out_r * k,
-                            );
-                        }
-                        for s in &mut output[(frames_popped + fade) * out_ch..] {
-                            *s = T::EQUILIBRIUM;
-                        }
-                    } else {
-                        for s in &mut output[frames_popped * out_ch..] {
-                            *s = T::EQUILIBRIUM;
-                        }
-                    }
-                    last_out_l = 0.0;
-                    last_out_r = 0.0;
-                }
-
-                if need_spectrum && !tap_scratch.is_empty() {
-                    if let Some(mut sp) = shared.prod_spectrum.try_lock() {
-                        let _ = sp.push_slice(&tap_scratch);
-                    }
-                }
-
-                if frames_popped > 0 {
-                    underrun_frames_acc = 0;
-                    if shared.waiting_emitted.swap(false, Ordering::AcqRel) {
-                        shared.set_status(PlaybackStatus::Playing);
-                        let epoch = shared.load_epoch.load(Ordering::Relaxed);
-                        let _ = event_tx.send(AudioInternalEvent::Playing { epoch });
-                    }
-                    let rate =
-                        f32::from_bits(shared.playback_rate_bits.load(Ordering::Relaxed)) as f64;
-                    frac_ns += (frames_popped as f64 / sample_rate.max(1) as f64)
-                        * rate
-                        * 1_000_000_000.0;
-                    if frac_ns >= 1000.0 {
-                        let add_us = (frac_ns / 1000.0).floor() as u64;
-                        frac_ns -= (add_us as f64) * 1000.0;
-                        let dur_us = shared.duration_ms.load(Ordering::Relaxed) * 1000;
-                        let prev = shared.position_us.fetch_add(add_us, Ordering::Relaxed);
-                        if dur_us > 0 && prev + add_us > dur_us {
-                            shared.position_us.store(dur_us, Ordering::Relaxed);
-                        }
-                    }
-                } else if shared.decode_eof.load(Ordering::Acquire) && ring_empty_after {
-                    if !shared.ended_emitted.swap(true, Ordering::AcqRel) {
-                        shared.playing.store(false, Ordering::Release);
-                        shared.set_status(PlaybackStatus::Ended);
-                        let dur_us = shared.duration_ms.load(Ordering::Relaxed) * 1000;
-                        if dur_us > 0 {
-                            shared.position_us.store(dur_us, Ordering::Relaxed);
-                        }
-                        let epoch = shared.load_epoch.load(Ordering::Relaxed);
-                        let _ = event_tx.send(AudioInternalEvent::Ended { epoch });
-                    }
-                } else if !shared.decode_eof.load(Ordering::Acquire) {
-                    underrun_frames_acc = underrun_frames_acc.saturating_add(frames_total);
-                    if underrun_frames_acc >= waiting_hysteresis_frames
-                        && !shared.waiting_emitted.swap(true, Ordering::AcqRel)
-                    {
-                        let epoch = shared.load_epoch.load(Ordering::Relaxed);
-                        let _ = event_tx.send(AudioInternalEvent::Waiting { epoch });
-                    }
+                render_state.render_stereo_f32(
+                    &mut stereo_scratch[..needed_samples],
+                    &shared,
+                    &event_tx,
+                );
+                for frame_idx in 0..frames_total {
+                    let out_l = stereo_scratch[frame_idx * 2];
+                    let out_r = stereo_scratch[frame_idx * 2 + 1];
+                    write_stereo_frame(output, out_ch, frame_idx, out_l, out_r);
                 }
             },
             err_cb,
@@ -1669,6 +1863,12 @@ fn run_track_session(
     let mut decode_done = opened.first_eof;
     let mut stereo_buf = opened.first_pcm;
 
+    // The outgoing decode thread has fully exited by the time this epoch starts, so clear
+    // any residual PCM it may have pushed after `load()` cleared the ring buffer on the IPC thread.
+    if let Some(ref mut cons) = *engine.shared.cons_pcm.lock() {
+        cons.clear();
+    }
+
     // Push primed first packet and pre-buffer ~250ms before starting WASAPI playback
     if !stereo_buf.is_empty() {
         let out_pcm = pipeline.process_chunk(&mut stereo_buf);
@@ -1739,6 +1939,40 @@ fn run_track_session(
         return drain_latest_control(rx);
     }
 
+    // Drain any control commands already queued during prebuffer before clearing `loading`
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            c @ (DecodeCmd::Load { .. } | DecodeCmd::Shutdown) => return Some(c),
+            DecodeCmd::Stop { epoch: e } if e == epoch => return None,
+            c @ DecodeCmd::Seek { epoch: e, .. } if e == epoch => {
+                pending_cmd = Some(c);
+            }
+            DecodeCmd::Stop { .. } | DecodeCmd::Seek { .. } | DecodeCmd::Wake => {}
+        }
+    }
+
+    // Apply a pending seek BEFORE clearing `loading` and starting playback so audio at
+    // position 0 does not blip before the seek takes effect.
+    if let Some(DecodeCmd::Seek { epoch: e, sec }) = pending_cmd.take() {
+        if e == epoch {
+            apply_active_seek(
+                engine,
+                rx,
+                epoch,
+                &cancel,
+                &mut active,
+                sec,
+                &mut pipeline,
+                &mut stereo_buf,
+                &mut decode_done,
+            );
+        }
+    }
+
+    if engine.shared.load_epoch.load(Ordering::Acquire) != epoch || cancel.load(Ordering::Relaxed) {
+        return drain_latest_control(rx);
+    }
+
     engine.shared.loading.store(false, Ordering::Release);
     let _ = engine
         .event_tx
@@ -1754,22 +1988,6 @@ fn run_track_session(
         let _ = engine.event_tx.send(AudioInternalEvent::Playing { epoch });
     } else if engine.shared.status() == PlaybackStatus::Loading {
         engine.shared.set_status(PlaybackStatus::Paused);
-    }
-
-    if let Some(DecodeCmd::Seek { epoch: e, sec }) = pending_cmd.take() {
-        if e == epoch {
-            apply_active_seek(
-                engine,
-                rx,
-                epoch,
-                &cancel,
-                &mut active,
-                sec,
-                &mut pipeline,
-                &mut stereo_buf,
-                &mut decode_done,
-            );
-        }
     }
 
     loop {
@@ -1875,7 +2093,8 @@ fn apply_active_seek(
     stereo_buf: &mut Vec<f32>,
     decode_done: &mut bool,
 ) {
-    if active.seek(sec) {
+    let seek_ok = active.seek(sec);
+    if seek_ok {
         pipeline.reset();
         if let Some(ref mut cons) = *engine.shared.cons_pcm.lock() {
             cons.clear();
@@ -1884,50 +2103,55 @@ fn apply_active_seek(
         engine.shared.decode_eof.store(false, Ordering::Release);
         engine.shared.ended_emitted.store(false, Ordering::Release);
         engine.shared.waiting_emitted.store(false, Ordering::Release);
-    }
-    engine
-        .shared
-        .position_us
-        .store((sec.max(0.0) * 1_000_000.0).round() as u64, Ordering::Release);
+        engine
+            .shared
+            .position_us
+            .store((sec.max(0.0) * 1_000_000.0).round() as u64, Ordering::Release);
 
-    // Pre-buffer ~125ms post-seek before clearing `seeking` so playback resumes cleanly without clicks
-    let prebuffer_seek = ((pipeline.out_sr as usize) / 8) * 2;
-    while !*decode_done {
-        if engine.shared.load_epoch.load(Ordering::Acquire) != epoch || cancel.load(Ordering::Relaxed)
-        {
-            break;
-        }
-        let occ = engine
-            .prod_pcm
-            .lock()
-            .as_ref()
-            .map(|p| p.occupied_len())
-            .unwrap_or(0);
-        if occ >= prebuffer_seek {
-            break;
-        }
-        match active.next_stereo_chunk(stereo_buf, cancel) {
-            DecoderRead::Samples { sample_rate } => {
-                pipeline.handle_input_sample_rate(sample_rate, engine);
-                let out_pcm = pipeline.process_chunk(stereo_buf);
-                if !out_pcm.is_empty() {
-                    // Push directly without checking `seeking` since we are inside seek pre-buffer
-                    if let Some(ref mut prod) = *engine.prod_pcm.lock() {
-                        prod.push_slice(&out_pcm);
+        // Pre-buffer ~125ms post-seek before clearing `seeking` so playback resumes cleanly without clicks
+        let prebuffer_seek = ((pipeline.out_sr as usize) / 8) * 2;
+        while !*decode_done {
+            if engine.shared.load_epoch.load(Ordering::Acquire) != epoch
+                || cancel.load(Ordering::Relaxed)
+            {
+                break;
+            }
+            let occ = engine
+                .prod_pcm
+                .lock()
+                .as_ref()
+                .map(|p| p.occupied_len())
+                .unwrap_or(0);
+            if occ >= prebuffer_seek {
+                break;
+            }
+            match active.next_stereo_chunk(stereo_buf, cancel) {
+                DecoderRead::Samples { sample_rate } => {
+                    pipeline.handle_input_sample_rate(sample_rate, engine);
+                    let out_pcm = pipeline.process_chunk(stereo_buf);
+                    if !out_pcm.is_empty() {
+                        // Push directly without checking `seeking` since we are inside seek pre-buffer
+                        if let Some(ref mut prod) = *engine.prod_pcm.lock() {
+                            prod.push_slice(&out_pcm);
+                        }
                     }
                 }
-            }
-            DecoderRead::Eof => {
-                *decode_done = true;
-                flush_dsp_tail_pipeline(engine, rx, epoch, cancel, pipeline);
-                engine.shared.decode_eof.store(true, Ordering::Release);
-                break;
-            }
-            DecoderRead::Interrupted | DecoderRead::Fatal(_) => {
-                *decode_done = true;
-                break;
+                DecoderRead::Eof => {
+                    *decode_done = true;
+                    flush_dsp_tail_pipeline(engine, rx, epoch, cancel, pipeline);
+                    engine.shared.decode_eof.store(true, Ordering::Release);
+                    break;
+                }
+                DecoderRead::Interrupted | DecoderRead::Fatal(_) => {
+                    *decode_done = true;
+                    break;
+                }
             }
         }
+    } else {
+        eprintln!(
+            "[lx-audio] seek to {sec:.2}s failed; preserving actual playback position"
+        );
     }
 
     engine.shared.seeking.store(false, Ordering::Release);
@@ -1937,7 +2161,7 @@ fn apply_active_seek(
         duration_ms: engine.shared.duration_ms.load(Ordering::Relaxed),
         playback_rate: f32::from_bits(engine.shared.playback_rate_bits.load(Ordering::Relaxed)),
     });
-    if engine.shared.playing.load(Ordering::Acquire) {
+    if engine.shared.playing.load(Ordering::Acquire) && !engine.shared.loading.load(Ordering::Acquire) {
         engine.shared.set_status(PlaybackStatus::Playing);
         let _ = engine.event_tx.send(AudioInternalEvent::Playing { epoch });
     }
@@ -2024,6 +2248,7 @@ fn event_tick_loop(engine_weak: std::sync::Weak<AudioEngine>) {
     let mut analyser = SpectrumAnalyser::new();
     let mut sample_scratch = [0.0_f32; 2048];
     let mut last_progress_tick = Instant::now();
+    let mut last_low_freq_tick = Instant::now();
     let mut last_low_freq_sent: f32 = -1.0;
 
     loop {
@@ -2050,9 +2275,16 @@ fn event_tick_loop(engine_weak: std::sync::Weak<AudioEngine>) {
                     let even = count - (count % 2);
                     analyser.push_interleaved(&sample_scratch[..even]);
                     analyser.compute_snapshot();
+                    // LowFreq-only consumers are throttled to ~20Hz with a coarser delta
+                    // threshold; full-bins (visualizer) keeps the 32ms cadence.
+                    let low_freq_delta = if need_bins { 0.005 } else { 0.01 };
+                    let low_freq_ready = need_bins
+                        || last_low_freq_tick.elapsed() >= Duration::from_millis(48);
                     if need_low
-                        && (analyser.latest_low_freq - last_low_freq_sent).abs() > 0.005
+                        && low_freq_ready
+                        && (analyser.latest_low_freq - last_low_freq_sent).abs() > low_freq_delta
                     {
+                        last_low_freq_tick = Instant::now();
                         last_low_freq_sent = analyser.latest_low_freq;
                         let _ = engine.event_tx.send(AudioInternalEvent::LowFreq {
                             value: analyser.latest_low_freq,
@@ -2066,7 +2298,9 @@ fn event_tick_loop(engine_weak: std::sync::Weak<AudioEngine>) {
                 }
             }
 
-            if last_progress_tick.elapsed() >= Duration::from_millis(220) {
+            if last_progress_tick.elapsed() >= Duration::from_millis(220)
+                && !engine.shared.seeking.load(Ordering::Acquire)
+            {
                 last_progress_tick = Instant::now();
                 let epoch = engine.shared.load_epoch.load(Ordering::Relaxed);
                 let position_ms = engine.shared.position_us.load(Ordering::Relaxed) / 1000;
@@ -2089,7 +2323,7 @@ fn event_tick_loop(engine_weak: std::sync::Weak<AudioEngine>) {
             // Idle WASAPI stream suspend after 3 seconds of silence to save power/CPU
             let idle_ms =
                 monotonic_ms().saturating_sub(engine.shared.last_activity_ms.load(Ordering::Relaxed));
-            if idle_ms > 3000 {
+            if idle_ms > 3000 && !engine.shared.loading.load(Ordering::Acquire) {
                 engine.pause_hw_stream_if_idle();
             }
         }

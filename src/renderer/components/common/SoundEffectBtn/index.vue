@@ -1,8 +1,6 @@
 <template>
-  <button :class="$style.btn" :aria-label="$t('player__sound_effect')" @click="visible = true">
-    <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="90%" viewBox="0 0 24 24" space="preserve">
-      <use xlink:href="#icon-tune-variant" />
-    </svg>
+  <button v-if="!hideButton" :class="$style.btn" :aria-label="$t('player__sound_effect')" @click="visible = true">
+    <svg-icon name="tune-variant" />
   </button>
   <material-modal :show="visible" bg-close="bg-close" :teleport="teleport" @close="visible = false">
     <!-- <main :class="$style.main"> -->
@@ -41,9 +39,19 @@ defineProps({
     type: String,
     default: '#root',
   },
+  hideButton: {
+    type: Boolean,
+    default: false,
+  },
 })
 
 const visible = ref(false)
+
+defineExpose({
+  open() {
+    visible.value = true
+  },
+})
 
 const showTip = ref(false)
 
@@ -71,6 +79,8 @@ watch(visible, (visible) => {
   padding: 0;
 
   svg {
+    width: 18px;
+    height: 18px;
     transition: opacity @transition-fast;
     opacity: .6;
     filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.2));

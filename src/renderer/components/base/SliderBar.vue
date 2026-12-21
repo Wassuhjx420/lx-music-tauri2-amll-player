@@ -1,117 +1,88 @@
 <template>
-  <div :class="[$style.sliderContent, { [$style.disabled]: disabled, [$style.dragging]: isDragging }, className]">
-    <div :class="[$style.slider]">
-      <div
-        ref="dom_sliderBar"
-        :class="[$style.sliderBar, { [$style.noTransition]: isDragging }]"
-        :style="{ transform: `scaleX(${(value - min) / (max - min) || 0})` }"
-      />
-    </div>
-    <div :class="$style.sliderMask" @mousedown="handleSliderMsDown" />
-  </div>
+  <SliderRoot
+    ref="rootRef"
+    :model-value="[currentValue]"
+    :min="min"
+    :max="max"
+    :step="step"
+    :disabled="disabled"
+    :class="[$style.sliderContent, { [$style.disabled]: disabled, [$style.dragging]: dragging }, className]"
+    @update:model-value="handleValueChange"
+  >
+    <SliderTrack :class="$style.slider">
+      <SliderRange :class="$style.sliderRange" />
+    </SliderTrack>
+    <SliderThumb :class="$style.sliderThumb">
+      <span :class="$style.thumbVisual" />
+    </SliderThumb>
+  </SliderRoot>
 </template>
 
-<script>
-import { ref, onBeforeUnmount } from '@common/utils/vueTools'
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from '@common/utils/vueTools'
+import { SliderRange, SliderRoot, SliderThumb, SliderTrack } from 'radix-vue'
+import { bindDrag } from '@renderer/utils/springMotion'
 
-export default {
-  props: {
-    className: {
-      type: String,
-      default: '',
-    },
-    value: {
-      type: Number,
-      required: true,
-    },
-    min: {
-      type: Number,
-      required: true,
-    },
-    max: {
-      type: Number,
-      required: true,
-    },
-    step: {
-      type: Number,
-      default: 1,
-    },
-    disabled: {
-      type: Boolean,
-      default: false,
-    },
-  },
-  emits: ['change'],
-  setup(props, { emit }) {
-    const isDragging = ref(false)
-    const sliderEvent = {
-      isMsDown: false,
-      msDownX: 0,
-      msDownRatio: 0,
-    }
-    const dom_sliderBar = ref(null)
+const props = withDefaults(defineProps<{
+  className?: string
+  value?: number
+  modelValue?: number
+  min: number
+  max: number
+  step?: number
+  disabled?: boolean
+}>(), {
+  className: '',
+  value: undefined,
+  modelValue: undefined,
+  step: 1,
+  disabled: false,
+})
 
-    const clampValue = val => {
-      if (val < props.min) return props.min
-      if (val > props.max) return props.max
-      return val
-    }
-    const getSteppedValue = val => {
-      const step = props.step > 0 ? props.step : 1
-      const stepped = Math.round((val - props.min) / step) * step + props.min
-      return clampValue(Number(stepped.toFixed(10)))
-    }
-    const getSliderWidth = () => dom_sliderBar.value?.clientWidth || 0
-    const getRange = () => props.max - props.min
-    const emitSteppedValue = rawValue => {
-      const value = getSteppedValue(rawValue)
-      emit('change', value)
-      return value
-    }
+const emit = defineEmits<{
+  (e: 'change', value: number): void
+  (e: 'update:modelValue', value: number): void
+}>()
 
-    const handleSliderMsDown = event => {
-      if (props.disabled) return
-      const width = getSliderWidth()
-      if (!width) return
+const rootRef = ref<{ $el?: HTMLElement } | HTMLElement | null>(null)
+const dragging = ref(false)
+let disposeDrag: (() => void) | null = null
 
-      sliderEvent.isMsDown = true
-      isDragging.value = true
-      sliderEvent.msDownX = event.clientX
+const currentValue = computed(() => {
+  const val = props.modelValue ?? props.value ?? props.min
+  if (val < props.min) return props.min
+  if (val > props.max) return props.max
+  return val
+})
 
-      const rawValue = (event.offsetX / width) * getRange() + props.min
-      const value = emitSteppedValue(rawValue)
-      sliderEvent.msDownRatio = getRange() === 0 ? 0 : (value - props.min) / getRange()
-    }
-
-    const handleSliderMsUp = () => {
-      sliderEvent.isMsDown = false
-      isDragging.value = false
-    }
-
-    const handleSliderMsMove = event => {
-      if (!sliderEvent.isMsDown || props.disabled) return
-      const width = getSliderWidth()
-      if (!width) return
-
-      const ratio = sliderEvent.msDownRatio + (event.clientX - sliderEvent.msDownX) / width
-      const rawValue = ratio * getRange() + props.min
-      emitSteppedValue(rawValue)
-    }
-
-    document.addEventListener('mousemove', handleSliderMsMove)
-    document.addEventListener('mouseup', handleSliderMsUp)
-    onBeforeUnmount(() => {
-      document.removeEventListener('mousemove', handleSliderMsMove)
-      document.removeEventListener('mouseup', handleSliderMsUp)
-    })
-
-    return {
-      handleSliderMsDown,
-      dom_sliderBar,
-      isDragging,
-    }
-  },
+const handleValueChange = (values: number[] | undefined) => {
+  if (props.disabled || !values || values.length === 0) return
+  const next = Number(values[0].toFixed(10))
+  emit('update:modelValue', next)
+  emit('change', next)
 }
+
+onMounted(() => {
+  const el = (rootRef.value as { $el?: HTMLElement } | null)?.$el ?? rootRef.value
+  if (!(el instanceof HTMLElement)) return
+  disposeDrag = bindDrag(el, {
+    native: true,
+    axis: 'x',
+    focusOnStart: false,
+    enabled: () => !props.disabled,
+    start() {
+      dragging.value = true
+    },
+    end() {
+      dragging.value = false
+    },
+  })
+})
+
+onBeforeUnmount(() => {
+  disposeDrag?.()
+  disposeDrag = null
+})
 </script>
 
 <style lang="less" module>
@@ -121,61 +92,99 @@ export default {
   flex: none;
   position: relative;
   width: 100px;
-  padding: 8px 0;
+  height: 20px;
   display: flex;
   align-items: center;
-  opacity: .7;
-  transition: opacity @transition-fast;
+  user-select: none;
+  touch-action: none;
+  cursor: pointer;
+  opacity: .85;
+  transition: opacity var(--motion-dur-quick) var(--motion-ease-out);
 
-  &:hover, &.dragging {
+  &:hover,
+  &:focus-within,
+  &.dragging {
     opacity: 1;
 
     .slider {
-      height: 6px;
+      transform: scaleY(1.45);
+    }
+
+    .thumbVisual {
+      transform: scale(1);
+      opacity: 1;
+    }
+  }
+
+  &.dragging {
+    cursor: grabbing;
+
+    .thumbVisual {
+      transform: scale(1.22);
+      box-shadow: 0 0 0 4px var(--color-primary-alpha-800), 0 2px 6px rgba(0, 0, 0, 0.28);
     }
   }
 
   &.disabled {
-    opacity: .3;
-    .sliderMask {
+    opacity: .35;
+    cursor: not-allowed;
+
+    .sliderThumb {
       cursor: not-allowed;
     }
   }
 }
 
 .slider {
-  width: 100%;
+  position: relative;
+  flex-grow: 1;
   height: 4px;
   border-radius: @radius-pill;
   overflow: hidden;
+  transform-origin: center center;
   background-color: var(--color-primary-alpha-700);
-  position: relative;
-  transition: height @spring-smooth, background-color @transition-fast;
+  transition: transform var(--motion-dur-fast) var(--motion-ease-out), background-color var(--motion-dur-fast) var(--motion-ease-out);
 }
 
-.sliderBar {
+.sliderRange {
   position: absolute;
-  left: 0;
-  top: 0;
-  transform: scaleX(0);
-  transform-origin: 0;
-  width: 100%;
   height: 100%;
   border-radius: @radius-pill;
-  transition: transform 0.18s ease-out;
   background-color: var(--color-button-font);
-  box-shadow: 0 0 4px rgba(0, 0, 0, 0.18);
+}
 
-  &.noTransition {
-    transition: none !important;
+.sliderThumb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  outline: none;
+  cursor: grab;
+
+  &:hover .thumbVisual {
+    transform: scale(1.12);
+  }
+
+  &:focus-visible .thumbVisual {
+    transform: scale(1.12);
+    box-shadow: 0 0 0 3px var(--color-primary-alpha-700), 0 1px 4px rgba(0, 0, 0, 0.25);
   }
 }
 
-.sliderMask {
-  position: absolute;
-  top: 0;
-  width: 100%;
-  height: 100%;
-  cursor: pointer;
+.thumbVisual {
+  display: block;
+  width: 12px;
+  height: 12px;
+  border-radius: @radius-pill;
+  background-color: #fff;
+  border: 1.5px solid var(--color-primary);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  opacity: .9;
+  transform: scale(0.84);
+  .mixin-motion-crisp();
+  transition:
+    transform var(--motion-dur-press) var(--motion-spring-30),
+    opacity var(--motion-dur-quick) var(--motion-ease-out);
 }
 </style>

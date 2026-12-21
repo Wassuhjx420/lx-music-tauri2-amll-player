@@ -6,6 +6,7 @@ const modules = {
     system_theme_change: 'system_theme_change',
     theme_change: 'theme_change',
     get_system_fonts: 'get_system_fonts',
+    get_system_font_families: 'get_system_font_families',
     get_app_setting: 'get_app_setting',
     set_app_setting: 'set_app_setting',
   },
@@ -49,8 +50,6 @@ const modules = {
     max: 'max',
     start_dragging: 'start_dragging',
     fullscreen: 'fullscreen',
-    toggle_topmost: 'toggle_topmost',
-    get_topmost_state: 'get_topmost_state',
     is_maximized: 'is_maximized',
     is_fullscreen: 'is_fullscreen',
     set_app_name: 'set_app_name',
@@ -181,6 +180,19 @@ const modules = {
     status: 'status',
     set_config: 'set_config',
   },
+  library: {
+    album_get_all: 'album_get_all',
+    album_save: 'album_save',
+    album_remove: 'album_remove',
+    album_overwrite: 'album_overwrite',
+    artist_get_all: 'artist_get_all',
+    artist_save: 'artist_save',
+    artist_remove: 'artist_remove',
+    artist_overwrite: 'artist_overwrite',
+    avatar_cache_get_all: 'avatar_cache_get_all',
+    avatar_cache_set: 'avatar_cache_set',
+    migrate_legacy: 'migrate_legacy',
+  },
 }
 
 
@@ -205,3 +217,4 @@ export const DISLIKE_EVENT_NAME = modules.dislike
 export const WIN_MAIN_RENDERER_EVENT_NAME = modules.winMain
 export const WIN_LYRIC_RENDERER_EVENT_NAME = modules.winLyric
 export const HOTKEY_RENDERER_EVENT_NAME = modules.hotKey
+export const LIBRARY_EVENT_NAME = modules.library

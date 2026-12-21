@@ -1,70 +1,81 @@
-<template lang="pug">
-dt#other {{ $t('setting__other') }}
-dd
-  div
-    .gap-top
-      base-checkbox(id="setting_transparent_window" :model-value="appSetting['common.transparentWindow']" :label="$t('setting__other_transparent_window')" @update:model-value="updateSetting({'common.transparentWindow': $event})")
-      svg-icon(class="help-icon" name="help-circle-outline" :aria-label="$t('setting__other_transparent_window_tip')")
+<template>
+  <div>
+    <SettingSection>
+      <SettingRow
+        :label="$t('setting__other_transparent_window')"
+        :tip="$t('setting__other_transparent_window_tip')"
+      >
+        <base-switch
+          id="setting_transparent_window"
+          :model-value="appSetting['common.transparentWindow']"
+          @update:model-value="updateSetting({ 'common.transparentWindow': $event })"
+        />
+      </SettingRow>
+      <SettingRow id="other_tray_theme" :label="$t('setting__other_tray_theme')">
+        <base-segmented
+          :model-value="appSetting['tray.themeId']"
+          :list="trayThemeList"
+          @update:model-value="updateSetting({ 'tray.themeId': $event })"
+        />
+      </SettingRow>
+    </SettingSection>
 
-dd
-  h3#other_tray_theme {{ $t('setting__other_tray_theme') }}
-  div
-    base-checkbox.gap-left(
-      v-for="item in trayThemeList" :id="'setting_tray_theme_' + item.id" :key="item.id" :model-value="appSetting['tray.themeId']" name="setting_tray_theme"
-      need :label="item.label" :value="item.id" @update:model-value="updateSetting({'tray.themeId': $event})")
-dd
-  h3#other_resource_cache
-    | {{ $t('setting__other_resource_cache') }}
-    svg-icon(class="help-icon" name="help-circle-outline" :aria-label="$t('setting__other_resource_cache_tip')")
-  div
-    .p
-      | {{ $t('setting__other_resource_cache_label') }}
-      span.auto-hidden {{ cacheSize }}
-    .p
-      base-btn.btn(min :disabled="isDisabledResourceCacheClear" @click="clearResourceCache") {{ $t('setting__other_resource_cache_clear_btn') }}
+    <SettingSection
+      id="other_resource_cache"
+      :title="$t('setting__other_resource_cache')"
+      :tip="$t('setting__other_resource_cache_tip')"
+    >
+      <SettingRow :label="$t('setting__other_resource_cache_label')">
+        <span class="auto-hidden" :class="$style.countText">{{ cacheSize }}</span>
+        <base-btn min :disabled="isDisabledResourceCacheClear" @click="clearResourceCache">
+          {{ $t('setting__other_resource_cache_clear_btn') }}
+        </base-btn>
+      </SettingRow>
+    </SettingSection>
 
-dd
-  h3#other_other_source {{ $t('setting__other_other_cache') }}
-  div
-    .p
-      | {{ $t('setting__other_other_source_label') }}
-      span.auto-hidden {{ otherSourceCount }}
-    .p
-      | {{ $t('setting__other_music_url_label') }}
-      span.auto-hidden {{ musicUrlCount }}
-    .p
-      | {{ $t('setting__other_lyric_raw_label') }}
-      span.auto-hidden {{ lyricRawCount }}
-    .p
-      base-btn.btn(min :disabled="isDisabledOtherSourceCacheClear" @click="handleClearOtherSourceCache") {{ $t('setting__other_other_source_clear_btn') }}
-      base-btn.btn(min :disabled="isDisabledMusicUrlCacheClear" @click="handleClearMusicUrlCache") {{ $t('setting__other_music_url_clear_btn') }}
-      base-btn.btn(min :disabled="isDisabledLyricRawCacheClear" @click="handleClearLyricRawCache") {{ $t('setting__other_lyric_raw_clear_btn') }}
+    <SettingSection id="other_other_source" :title="$t('setting__other_other_cache')">
+      <SettingRow :label="$t('setting__other_other_source_label')">
+        <span class="auto-hidden" :class="$style.countText">{{ otherSourceCount }}</span>
+        <base-btn min :disabled="isDisabledOtherSourceCacheClear" @click="handleClearOtherSourceCache">
+          {{ $t('setting__other_other_source_clear_btn') }}
+        </base-btn>
+      </SettingRow>
+      <SettingRow :label="$t('setting__other_music_url_label')">
+        <span class="auto-hidden" :class="$style.countText">{{ musicUrlCount }}</span>
+        <base-btn min :disabled="isDisabledMusicUrlCacheClear" @click="handleClearMusicUrlCache">
+          {{ $t('setting__other_music_url_clear_btn') }}
+        </base-btn>
+      </SettingRow>
+      <SettingRow :label="$t('setting__other_lyric_raw_label')">
+        <span class="auto-hidden" :class="$style.countText">{{ lyricRawCount }}</span>
+        <base-btn min :disabled="isDisabledLyricRawCacheClear" @click="handleClearLyricRawCache">
+          {{ $t('setting__other_lyric_raw_clear_btn') }}
+        </base-btn>
+      </SettingRow>
+      <SettingRow :label="$t('setting__other_lyric_edited_label')">
+        <span class="auto-hidden" :class="$style.countText">{{ lyricEditedCount }}</span>
+        <base-btn min :disabled="isDisabledLyricEditedCacheClear" @click="handleClearLyricEditedCache">
+          {{ $t('setting__other_lyric_edited_clear_btn') }}
+        </base-btn>
+      </SettingRow>
+    </SettingSection>
 
-dd
-  h3#other_lyric_edited {{ $t('setting__other_dislike_list') }}
-  div
-    .p
-      | {{ $t('setting__other_dislike_list_label') }}
-      span.auto-hidden {{ dislikeRuleCount }}
-    .p
-      base-btn.btn(min @click="isShowDislikeList = true") {{ $t('setting__other_dislike_list_show_btn') }}
-  DislikeListModal(v-model="isShowDislikeList")
+    <SettingSection :title="$t('setting__other_dislike_list')">
+      <SettingRow :label="$t('setting__other_dislike_list_label')">
+        <span class="auto-hidden" :class="$style.countText">{{ dislikeRuleCount }}</span>
+        <base-btn min @click="isShowDislikeList = true">
+          {{ $t('setting__other_dislike_list_show_btn') }}
+        </base-btn>
+      </SettingRow>
+      <SettingRow :label="$t('setting__other_listdata')">
+        <base-btn min variant="danger" @click="handleClearListData">
+          {{ $t('setting__other_listdata_clear_btn') }}
+        </base-btn>
+      </SettingRow>
+    </SettingSection>
 
-dd
-  h3#other_lyric_edited {{ $t('setting__other_lyric_edited_cache') }}
-  div
-    .p
-      | {{ $t('setting__other_lyric_edited_label') }}
-      span.auto-hidden {{ lyricEditedCount }}
-    .p
-      base-btn.btn(min :disabled="isDisabledLyricEditedCacheClear" @click="handleClearLyricEditedCache") {{ $t('setting__other_lyric_edited_clear_btn') }}
-
-dd
-  h3#other_lyric_edited {{ $t('setting__other_listdata') }}
-  div
-    .p
-      base-btn.btn(min @click="handleClearListData") {{ $t('setting__other_listdata_clear_btn') }}
-
+    <DislikeListModal v-model="isShowDislikeList" />
+  </div>
 </template>
 
 <script>
@@ -83,12 +94,16 @@ import { appSetting, updateSetting } from '@renderer/store/setting'
 import { overwriteListFull } from '@renderer/store/list/listManage'
 import { dislikeRuleCount } from '@renderer/store/dislikeList'
 import DislikeListModal from './DislikeListModal.vue'
+import SettingSection from './shared/SettingSection.vue'
+import SettingRow from './shared/SettingRow.vue'
 import { TRAY_AUTO_ID } from '@common/constants'
 
 export default {
   name: 'SettingOther',
   components: {
     DislikeListModal,
+    SettingSection,
+    SettingRow,
   },
   setup() {
     const t = useI18n()
@@ -244,3 +259,14 @@ export default {
   },
 }
 </script>
+
+<style lang="less" module>
+@import '@renderer/assets/styles/layout.less';
+
+.countText {
+  font-size: 13px;
+  color: var(--color-font-label);
+  .mixin-tabular-nums();
+  margin-right: 4px;
+}
+</style>

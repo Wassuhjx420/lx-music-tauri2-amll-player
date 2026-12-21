@@ -1,14 +1,10 @@
 <template>
   <div v-show="!isFullscreen" ref="dom_btns" data-tauri-drag-region="false" :class="$style.controlBtn">
     <button type="button" :class="[$style.btn, $style.close]" :aria-label="$t('close')" @click="closeWindow">
-      <svg :class="$style.controlBtniIcon" version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="100%" viewBox="0 0 24 24" space="preserve">
-        <use xlink:href="#icon-window-close" />
-      </svg>
+      <X :class="$style.controlBtniIcon" :size="9" :stroke-width="2.5" aria-hidden="true" />
     </button>
     <button type="button" :class="[$style.btn, $style.min]" :aria-label="$t('min')" @click="minWindow">
-      <svg :class="$style.controlBtniIcon" version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="100%" viewBox="0 0 24 24" space="preserve">
-        <use xlink:href="#icon-window-minimize" />
-      </svg>
+      <Minus :class="$style.controlBtniIcon" :size="9" :stroke-width="2.5" aria-hidden="true" />
     </button>
     <button
       type="button"
@@ -17,12 +13,8 @@
       :aria-label="isMax ? $t('restore') : $t('max')"
       @click="maxWindow"
     >
-      <svg v-if="!isMax" :class="$style.controlBtniIcon" version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="100%" viewBox="0 0 24 24" space="preserve">
-        <use xlink:href="#icon-window-maximize" />
-      </svg>
-      <svg v-else :class="$style.controlBtniIcon" version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="100%" viewBox="0 0 24 24" space="preserve">
-        <use xlink:href="#icon-window-restore" />
-      </svg>
+      <Minimize2 v-if="isMax" :class="$style.controlBtniIcon" :size="8" :stroke-width="2.4" aria-hidden="true" />
+      <Maximize2 v-else :class="$style.controlBtniIcon" :size="8" :stroke-width="2.4" aria-hidden="true" />
     </button>
   </div>
 </template>
@@ -31,6 +23,7 @@
 import { minWindow, maxWindow, closeWindow, isWindowMaximized, onWindowMaximizedChange } from '@renderer/utils/ipc'
 import { onMounted, onBeforeUnmount, ref, useCssModule } from '@common/utils/vueTools'
 import { isFullscreen } from '@renderer/store'
+import { Maximize2, Minimize2, Minus, X } from '@lucide/vue'
 
 const dom_btns = ref()
 const isMax = ref(false)
@@ -81,34 +74,36 @@ onBeforeUnmount(() => {
 @control-btn-height: 6%;
 .controlBtn {
   box-sizing: border-box;
-  padding: 0 7px;
+  padding: 0 10px;
   display: flex;
   align-items: center;
-  justify-content: space-evenly;
+  justify-content: center;
+  gap: 6px;
   width: 100%;
-  height: @control-btn-height;
-  opacity: .5;
+  height: 36px;
+  opacity: .8;
   transition: opacity @transition-normal;
   &.hover {
-    opacity: .8;
+    opacity: 1;
     .controlBtniIcon {
       opacity: 1;
     }
   }
-
 }
 .btn {
   position: relative;
-  width: @control-btn-width;
-  height: @control-btn-width;
+  width: 13px;
+  height: 13px;
   background: none;
   border: none;
   display: flex;
+  align-items: center;
+  justify-content: center;
   outline: none;
-  padding: 1px;
+  padding: 0;
   cursor: pointer;
   border-radius: 50%;
-  color: var(--color-font);
+  color: rgba(0, 0, 0, 0.65);
 
   &.min {
     background-color: var(--color-btn-min);

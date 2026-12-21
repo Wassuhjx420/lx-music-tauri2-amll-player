@@ -2,6 +2,8 @@ import { getPlayInfo } from '@renderer/utils/ipc'
 import music from '@renderer/utils/musicSdk'
 import { log } from '@common/utils'
 import { getListMusics, getUserLists, registerAction } from '@renderer/store/list/action'
+import { LIST_IDS } from '@common/constants'
+import { bumpLibraryRevision, initLibraryData } from '@renderer/store/library'
 
 
 import useInitUserApi from './useInitUserApi'
@@ -38,10 +40,12 @@ export default () => {
 
   let unregister: null | (() => void) = null
   let unregisterDislikeEvent: null | (() => void) = null
+  let unregisterLibrary: null | (() => void) = null
 
   onBeforeUnmount(() => {
     if (unregister) unregister()
     if (unregisterDislikeEvent) unregisterDislikeEvent()
+    if (unregisterLibrary) unregisterLibrary()
   })
 
   return async() => {
@@ -53,8 +57,15 @@ export default () => {
     void music.init() // 初始化音乐sdk
     unregister = registerAction((ids) => {
       window.app_event.myListUpdate(ids)
+      if (ids.includes(LIST_IDS.LOVE)) bumpLibraryRevision()
     })
     window.lxData.userLists = await getUserLists() // 获取用户列表
+    unregisterLibrary = await initLibraryData() // 初始化音乐库数据
+    // 预热收藏列表，让音乐库页签的计数立即可用
+    await getListMusics(LIST_IDS.LOVE).catch(err => {
+      log.error(err)
+    })
+    bumpLibraryRevision()
     unregisterDislikeEvent = registerRemoteDislikeAction()
     await initDislikeInfo() // 获取不喜欢列表
     await initPrevPlayInfo().catch(err => {

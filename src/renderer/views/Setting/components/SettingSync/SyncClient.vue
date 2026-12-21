@@ -1,13 +1,17 @@
-<template lang="pug">
-dd
-  h3 {{ $t('setting__sync_client_mode') }}
-  div
-    .p.small {{ $t('setting__sync_client_status', { status: clientStatus }) }}
-    .p.small {{ $t('setting__sync_client_address', { address: sync.client.status.address.join(', ') || '' }) }}
-    .p
-      .p.small {{ $t('setting__sync_client_host') }}
-      div
-        base-input.gap-left(:class="$style.hostInput" :model-value="appSetting['sync.client.host']" :disabled="sync.enable" :placeholder="$t('setting__sync_client_host_tip')" @update:model-value="setSyncClientHost")
+<template>
+  <SettingSection :title="$t('setting__sync_client_mode')">
+    <SettingRow :label="$t('setting__sync_client_status', { status: clientStatus })" />
+    <SettingRow :label="$t('setting__sync_client_address', { address: sync.client.status.address.join(', ') || '' })" />
+    <SettingRow :label="$t('setting__sync_client_host')">
+      <base-input
+        :class="$style.hostInput"
+        :model-value="appSetting['sync.client.host']"
+        :disabled="sync.enable"
+        :placeholder="$t('setting__sync_client_host_tip')"
+        @update:model-value="setSyncClientHost"
+      />
+    </SettingRow>
+  </SettingSection>
 </template>
 
 <script>
@@ -17,9 +21,15 @@ import { useI18n } from '@renderer/plugins/i18n'
 import { appSetting, updateSetting } from '@renderer/store/setting'
 import { debounce } from '@common/utils/common'
 import { SYNC_CODE } from '@common/constants_sync'
+import SettingSection from '../shared/SettingSection.vue'
+import SettingRow from '../shared/SettingRow.vue'
 
 export default {
   name: 'SettingSyncClient',
+  components: {
+    SettingSection,
+    SettingRow,
+  },
   setup() {
     const t = useI18n()
 
@@ -64,6 +74,7 @@ export default {
 }
 
 .hostInput {
-  min-width: 380px;
+  width: 260px;
+  max-width: 100%;
 }
 </style>

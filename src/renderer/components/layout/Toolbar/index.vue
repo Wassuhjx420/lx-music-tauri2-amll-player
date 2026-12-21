@@ -1,21 +1,59 @@
 <template>
-  <div :data-tauri-drag-region="isFullscreen ? null : 'deep'" :class="[$style.toolbar, { [$style.fullscreen]: isFullscreen }, appSetting['common.controlBtnPosition'] == 'left' ? $style.controlBtnLeft : $style.controlBtnRight]">
-    <div data-tauri-drag-region="false" :class="$style.searchWrap">
-      <SearchInput />
+  <header
+    :data-tauri-drag-region="isFullscreen ? null : 'deep'"
+    :class="[$style.toolbar, { [$style.fullscreen]: isFullscreen }]"
+  >
+    <div data-tauri-drag-region="false" :class="$style.leftNav">
+      <button
+        type="button"
+        :class="$style.circleBtn"
+        :disabled="!canGoBack"
+        :aria-label="$t('back')"
+        @click="goBack"
+      >
+        <ChevronLeft :size="18" :stroke-width="2" aria-hidden="true" />
+      </button>
     </div>
-    <div v-if="appSetting['common.controlBtnPosition'] == 'left'" :data-tauri-drag-region="isFullscreen ? null : 'deep'" :class="$style.logo">L X</div>
-    <ControlBtns v-else />
-  </div>
+
+    <div :data-tauri-drag-region="isFullscreen ? null : 'deep'" :class="$style.dragFiller" />
+
+    <ControlBtns v-if="appSetting['common.controlBtnPosition'] !== 'left'" />
+  </header>
 </template>
 
 <script setup>
+import { computed } from '@common/utils/vueTools'
+import { ChevronLeft } from '@lucide/vue'
+import { useRoute, useRouter } from '@common/utils/vueRouter'
 import { isFullscreen } from '@renderer/store'
 import { appSetting } from '@renderer/store/setting'
 import ControlBtns from './ControlBtns.vue'
-import SearchInput from './SearchInput.vue'
 
+const DETAIL_FALLBACK_MAP = {
+  '/songList/detail': '/songList/list',
+  '/album/detail': '/search',
+  '/singer/detail': '/search',
+  '/playlist/detail': '/list?tab=playlists',
+}
+
+const route = useRoute()
+const router = useRouter()
+
+const canGoBack = computed(() => {
+  return Boolean(route.fullPath) && (Boolean(window.history.state?.back) || Boolean(DETAIL_FALLBACK_MAP[route.path]))
+})
+
+const goBack = () => {
+  if (window.history.state?.back != null) {
+    router.back()
+    return
+  }
+  const fallbackPath = DETAIL_FALLBACK_MAP[route.path]
+  if (fallbackPath) {
+    void router.replace(fallbackPath)
+  }
+}
 </script>
-
 
 <style lang="less" module>
 @import '@renderer/assets/styles/layout.less';
@@ -23,42 +61,50 @@ import SearchInput from './SearchInput.vue'
 .toolbar {
   display: flex;
   height: @height-toolbar;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  padding-left: 15px;
-  z-index: 2;
-
-  &.fullscreen {
-    .logo {
-      display: none;
-    }
-  }
-
-  &.controlBtnLeft {
-    .control {
-      display: none;
-    }
-  }
-  &.controlBtnRight {
-    justify-content: space-between;
-  }
+  padding: 0;
+  background: transparent;
+  box-sizing: border-box;
+  z-index: 15;
 }
 
-.searchWrap {
+.leftNav {
+  flex: none;
+  padding: 14px 0 0 24px;
   display: flex;
   align-items: center;
+  gap: 8px;
 }
 
-.logo {
-  box-sizing: border-box;
-  padding: 0 @height-toolbar * .4;
-  height: @height-toolbar;
-  color: var(--color-primary);
-  flex: none;
-  text-align: center;
-  line-height: @height-toolbar;
-  font-weight: bold;
-  // -webkit-app-region: no-drag;
+.circleBtn {
+  width: 34px;
+  height: 34px;
+  border: none;
+  border-radius: 50%;
+  background-color: var(--ym-glass-surface);
+  color: var(--ym-nav-ink);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  outline: none;
+  padding: 0;
+  transition: background-color 160ms ease;
+
+  &:hover:not(:disabled) {
+    background-color: var(--ym-glass-raised);
+  }
+
+  &:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
 }
 
+.dragFiller {
+  flex: 1 1 auto;
+  height: 100%;
+  min-width: 60px;
+}
 </style>

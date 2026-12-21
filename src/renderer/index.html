@@ -44,9 +44,107 @@
 
     window.dom_style = document.createElement('style')
     document.head.appendChild(window.dom_style)
+    window.__ymAccentStyle = document.createElement('style')
+    window.__ymAccentStyle.id = 'ym-accent-override'
+    document.head.appendChild(window.__ymAccentStyle)
 
-    window.setTheme = colors => {
-      window.dom_style.innerText = `:root {${(Object.entries(colors)).map(([key, value]) => `${key}:${value};`).join('')}}`
+    const YM_SWATCH_MAP = {
+      lilac: { dark: [214, 176, 250], light: [124, 79, 214] },
+      sky: { dark: [142, 197, 255], light: [47, 125, 225] },
+      mint: { dark: [143, 227, 192], light: [31, 158, 110] },
+      sun: { dark: [246, 196, 83], light: [200, 138, 10] },
+      rose: { dark: [255, 158, 181], light: [214, 64, 106] },
+      flame: { dark: [255, 154, 92], light: [217, 96, 30] },
+    }
+    const readYmPref = (key, fallback) => {
+      try { return window.localStorage.getItem(key) || fallback } catch { return fallback }
+    }
+    const resolveYmDark = () => {
+      const scheme = readYmPref('ym_color_scheme', 'dark')
+      if (scheme === 'dark') return true
+      if (scheme === 'light') return false
+      return Boolean(window.shouldUseDarkColors)
+    }
+    const shadeRgb = (r, g, b, target, ratio) => [
+      Math.max(0, Math.min(255, Math.round(r + (target - r) * ratio))),
+      Math.max(0, Math.min(255, Math.round(g + (target - g) * ratio))),
+      Math.max(0, Math.min(255, Math.round(b + (target - b) * ratio))),
+    ]
+    const pushAlphas = (out, prefix, r, g, b) => {
+      for (let j = 1; j <= 9; j++) {
+        out.push(`${prefix}-alpha-${j * 100}:rgba(${r},${g},${b},${(1 - 0.1 * j).toFixed(2)});`)
+      }
+    }
+    const applyBootAccent = (isDark) => {
+      const swatchKey = readYmPref('ym_accent_swatch', 'lilac')
+      const spec = YM_SWATCH_MAP[swatchKey] || YM_SWATCH_MAP.lilac
+      const [r, g, b] = isDark ? spec.dark : spec.light
+      const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255
+      const ink = lum > 0.58 ? '#0b0b0d' : '#ffffff'
+      const out = [
+        `--ym-accent:rgb(${r},${g},${b});`,
+        `--ym-accent-ink:${ink};`,
+        `--ym-accent-selection:rgba(${r},${g},${b},0.32);`,
+        `--color-theme:rgb(${r},${g},${b});`,
+        `--color-primary:rgb(${r},${g},${b});`,
+        `--color-nav-font:${isDark ? '#f7f7f8' : '#0b0b0d'};`,
+        `--color-badge-primary:rgb(${r},${g},${b});`,
+        '--background-image:none;',
+      ]
+      pushAlphas(out, '--color-primary', r, g, b)
+      const darkTarget = isDark ? 16 : 0
+      const lightTarget = isDark ? 245 : 255
+      for (let i = 1; i <= 10; i++) {
+        const ratio = i * 0.08
+        const [dr, dg, db] = shadeRgb(r, g, b, darkTarget, ratio)
+        out.push(`--color-primary-dark-${i * 100}:rgb(${dr},${dg},${db});`)
+        pushAlphas(out, `--color-primary-dark-${i * 100}`, dr, dg, db)
+        const [lr, lg, lb] = shadeRgb(r, g, b, lightTarget, ratio)
+        out.push(`--color-primary-light-${i * 100}:rgb(${lr},${lg},${lb});`)
+        pushAlphas(out, `--color-primary-light-${i * 100}`, lr, lg, lb)
+      }
+      const [d1r, d1g, d1b] = shadeRgb(r, g, b, darkTarget, 0.12)
+      out.push(
+        `--color-primary-font:rgb(${r},${g},${b});`,
+        `--color-primary-font-hover:rgba(${r},${g},${b},0.84);`,
+        `--color-primary-font-active:rgb(${d1r},${d1g},${d1b});`,
+        `--color-primary-background:${isDark ? '#18181b' : '#f4f4f5'};`,
+        `--color-primary-background-hover:${isDark ? '#242428' : '#e4e4e7'};`,
+        `--color-primary-background-active:${isDark ? '#303036' : '#d9d9de'};`,
+        `--color-button-font:${isDark ? '#f7f7f8' : '#0b0b0d'};`,
+        `--color-button-font-selected:${ink};`,
+        `--color-button-background:${isDark ? '#242428' : '#e4e4e7'};`,
+        `--color-button-background-selected:rgba(${r},${g},${b},0.22);`,
+        `--color-button-background-hover:${isDark ? '#303036' : '#d9d9de'};`,
+        `--color-button-background-active:${isDark ? '#3a3a42' : '#ceced5'};`,
+      )
+      const inkHi = isDark ? 247 : 11
+      const inkLo = isDark ? 24 : 255
+      for (let step = 0; step <= 20; step++) {
+        const key = String(step * 50).padStart(3, '0')
+        const ch = Math.round(inkLo + (inkHi - inkLo) * (step / 20))
+        out.push(`--color-${key}:rgb(${ch},${ch},${isDark ? Math.min(255, ch + 1) : Math.min(255, ch + 2)});`)
+      }
+      out.push(
+        `--color-font:${isDark ? '#f7f7f8' : '#0b0b0d'};`,
+        `--color-font-label:${isDark ? '#a1a1aa' : '#52525b'};`,
+        `--color-content-background:${isDark ? '#0b0b0d' : '#ffffff'};`,
+        `--color-main-background:${isDark ? '#0b0b0d' : '#ffffff'};`,
+        `--color-app-background:${isDark ? '#0b0b0d' : '#ffffff'};`,
+      )
+      window.__ymAccentStyle.textContent = `:root:root{${out.join('')}}`
+    }
+    const initDark = resolveYmDark()
+    document.documentElement.classList.toggle('theme-dark', initDark)
+    document.documentElement.classList.remove('theme-has-bg')
+    applyBootAccent(initDark)
+
+    window.setTheme = () => {
+      const isDark = resolveYmDark()
+      document.documentElement.classList.toggle('theme-dark', isDark)
+      document.documentElement.classList.remove('theme-has-bg')
+      window.dom_style.innerText = ''
+      applyBootAccent(isDark)
     }
     const applyThemeColor = (theme) => {
       theme = JSON.parse(decodeURIComponent(theme))

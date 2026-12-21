@@ -1,5 +1,14 @@
 <template>
   <div :class="$style.list">
+    <div :class="$style.listToolbar">
+      <div :class="$style.listHeading">
+        <h2 v-if="listName" :class="$style.listTitle">{{ listName }}</h2>
+        <span :class="$style.listCount">{{ list.length }}</span>
+      </div>
+      <div :class="$style.toolbarRight">
+        <search-list :list="list" @action="handleMusicSearchAction" />
+      </div>
+    </div>
     <div class="thead">
       <table>
         <thead>
@@ -34,9 +43,7 @@
           <div class="list-item-cell no-select" :class="$style.num" style="flex: 0 0 5%;">
             <transition name="play-active">
               <div v-if="playerInfo.isPlayList && playerInfo.playIndex === index" :class="$style.playIcon">
-                <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="50%" viewBox="0 0 512 512" space="preserve">
-                  <use xlink:href="#icon-play-outline" />
-                </svg>
+                <common-playing-bars :size="15" />
               </div>
               <div v-else class="num">{{ index + 1 }}</div>
             </transition>
@@ -56,7 +63,7 @@
             <span v-else class="select" :aria-label="item.meta.albumName">{{ item.meta.albumName }}</span>
           </div>
           <div class="list-item-cell" style="flex: 0 0 9%;"><span class="no-select">{{ item.interval || '--/--' }}</span></div>
-          <div class="list-item-cell" style="flex: 0 0 16%; padding-left: 0; padding-right: 0;">
+          <div class="list-item-cell list-item-actions" style="flex: 0 0 16%; padding-left: 0; padding-right: 0;">
             <material-list-buttons :index="index" :download-btn="assertApiSupport(item.source) && item.source != 'local'" @btn-click="handleListBtnClick" />
           </div>
         </div>
@@ -74,9 +81,7 @@
           <div class="list-item-cell no-select" :class="$style.num" style="flex: 0 0 5%;">
             <transition name="play-active">
               <div v-if="playerInfo.isPlayList && playerInfo.playIndex === index" :class="$style.playIcon">
-                <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="50%" viewBox="0 0 512 512" space="preserve">
-                  <use xlink:href="#icon-play-outline" />
-                </svg>
+                <common-playing-bars :size="15" />
               </div>
               <div v-else class="num">{{ index + 1 }}</div>
             </transition>
@@ -112,27 +117,55 @@
     />
     <common-download-modal v-model:show="isShowDownload" :music-info="selectedDownloadMusicInfo" teleport="#view" :list-id="listId" />
     <common-download-multiple-modal v-model:show="isShowDownloadMultiple" :list="selectedList" teleport="#view" :list-id="listId" @confirm="removeAllSelect" />
-    <search-list :list="list" @action="handleMusicSearchAction" />
-    <music-sort-modal v-model:show="isShowMusicSortModal" :music-info="selectedSortMusicInfo" :selected-num="selectedNum" @confirm="sortMusic" />
     <music-toggle-modal v-model:show="isShowMusicToggleModal" :music-info="selectedToggleMusicInfo" @toggle="toggleSource" />
-    <base-menu v-model="isShowItemMenu" :menus="menus" :xy="menuLocation" item-name="name" @menu-click="handleMenuClick" />
+    <TrackContextMenu
+      :show="isShowItemMenu"
+      :x="menuLocation.x"
+      :y="menuLocation.y"
+      :track="menuTargetTrack"
+      :liked="isMenuTrackLiked"
+      :show-like-action="true"
+      :show-add-to-playlist="true"
+      :show-move-to="true"
+      :show-download="menuCanDownload"
+      :show-toggle-source="menuCanToggleSource"
+      :show-copy-name="true"
+      :can-open-album="menuCanOpenAlbum"
+      :show-remove="true"
+      @update:show="handleMenuVisibleChange"
+      @play="handleMenuPlay"
+      @play-next="handleMenuPlayNext"
+      @add-to-queue="handleMenuAddToQueue"
+      @toggle-like="handleMenuToggleLike"
+      @add-to-playlist="handleMenuAddToPlaylist"
+      @move-to="handleMenuMoveTo"
+      @download="handleMenuDownload"
+      @toggle-source="handleMenuToggleSource"
+      @copy-name="handleMenuCopyName"
+      @open-album="handleMenuOpenAlbum"
+      @open-artist="handleMenuOpenArtist"
+      @remove="handleMenuRemove"
+    />
   </div>
 </template>
 
 <script>
-import { computed } from '@common/utils/vueTools'
+import { LIST_IDS } from '@common/constants'
+import { useRouter } from '@common/utils/vueRouter'
+import { computed, ref } from '@common/utils/vueTools'
 import { clipboardWriteText } from '@common/utils/electron'
 import { assertApiSupport } from '@renderer/store/utils'
+import { addTempPlayList } from '@renderer/store/player/action'
+import { addListMusics, removeListMusics, checkListExistMusic } from '@renderer/store/list/action'
+import { showToast } from '@renderer/utils/toast'
+import TrackContextMenu from '@renderer/components/common/TrackContextMenu.vue'
 import SearchList from './components/SearchList.vue'
-import MusicSortModal from './components/MusicSortModal.vue'
 import MusicToggleModal from './components/MusicToggleModal.vue'
 import useListInfo from './useListInfo'
 import useList from './useList'
-import useMenu from './useMenu'
 import usePlay from './usePlay'
 import useMusicDownload from './useMusicDownload'
 import useMusicAdd from './useMusicAdd'
-import useSort from './useSort'
 import useMusicActions from './useMusicActions'
 import useSearch from './useSearch'
 import useListScroll from './useListScroll'
@@ -143,7 +176,7 @@ export default {
   name: 'MusicList',
   components: {
     SearchList,
-    MusicSortModal,
+    TrackContextMenu,
     MusicToggleModal,
   },
   props: {
@@ -158,6 +191,26 @@ export default {
     // 用 computed 而不是直接取值，切换设置时行高与封面才能立即响应
     const isShowAlbumPic = computed(() => appSetting['list.isShowAlbumPic'])
     const { canOpenAlbum, toAlbum } = useAlbumLink()
+    const router = useRouter()
+    const isShowItemMenu = ref(false)
+    const menuLocation = ref({ x: 0, y: 0 })
+    const menuTargetTrack = ref(null)
+    const menuTargetIndex = ref(-1)
+    const isMenuTrackLiked = ref(false)
+    let menuLikeCheckToken = 0
+
+    const menuCanDownload = computed(() => {
+      const t = menuTargetTrack.value
+      return !!t && !!appSetting['download.enable'] && t.source !== 'local' && assertApiSupport(t.source)
+    })
+    const menuCanToggleSource = computed(() => {
+      const t = menuTargetTrack.value
+      return !!t && t.source !== 'local'
+    })
+    const menuCanOpenAlbum = computed(() => {
+      const t = menuTargetTrack.value
+      return !!t && canOpenAlbum(t)
+    })
 
     let scrollIndex = null
     let isAnimation = false
@@ -178,6 +231,7 @@ export default {
       dom_listContent,
       listRef,
       list,
+      listName,
       playerInfo,
       setSelectedIndex,
       isShowSource,
@@ -193,7 +247,6 @@ export default {
 
     const {
       handlePlayMusic,
-      handlePlayMusicLater,
       doubleClickPlay,
     } = usePlay({ props, selectedList, list, removeAllSelect })
 
@@ -215,14 +268,6 @@ export default {
     } = useMusicDownload({ selectedList, list })
 
     const {
-      isShowMusicSortModal,
-      selectedNum,
-      selectedSortMusicInfo,
-      handleShowSortModal,
-      sortMusic,
-    } = useSort({ props, list, selectedList, removeAllSelect })
-
-    const {
       handleShowMusicToggleModal,
       isShowMusicToggleModal,
       selectedToggleMusicInfo,
@@ -231,35 +276,9 @@ export default {
 
     const {
       handleSearch,
-      handleOpenMusicDetail,
       handleCopyName,
-      handleDislikeMusic,
       handleRemoveMusic,
     } = useMusicActions({ props, list, removeAllSelect, selectedList })
-
-    const {
-      menus,
-      menuLocation,
-      isShowItemMenu,
-      showMenu,
-      menuClick,
-    } = useMenu({
-      assertApiSupport,
-      emit,
-
-      handleShowDownloadModal,
-      handlePlayMusic,
-      handlePlayMusicLater,
-      handleShowMusicToggleModal,
-      handleSearch,
-      handleShowMusicAddModal,
-      handleShowMusicMoveModal,
-      handleShowSortModal,
-      handleOpenMusicDetail,
-      handleCopyName,
-      handleDislikeMusic,
-      handleRemoveMusic,
-    })
 
     const { handleMusicSearchAction } = useSearch({
       setSelectedIndex,
@@ -276,13 +295,85 @@ export default {
       doubleClickPlay(index)
     }
     const handleListItemRightClick = (event, index) => {
+      const track = list.value[index]
+      if (!track) return
       rightClickSelectedIndex.value = index
-      showMenu(event, list.value[index], index)
+      menuTargetIndex.value = index
+      menuTargetTrack.value = track
+      menuLocation.value = { x: event.clientX, y: event.clientY }
+      isMenuTrackLiked.value = false
+      isShowItemMenu.value = true
+      emit('show-menu')
+      const token = ++menuLikeCheckToken
+      void checkListExistMusic(LIST_IDS.LOVE, track.id).then(liked => {
+        if (token !== menuLikeCheckToken) return
+        isMenuTrackLiked.value = liked
+      })
     }
-    const handleMenuClick = (action) => {
-      let index = rightClickSelectedIndex.value
-      rightClickSelectedIndex.value = -1
-      menuClick(action, index)
+    const handleMenuVisibleChange = (val) => {
+      isShowItemMenu.value = val
+      if (!val) rightClickSelectedIndex.value = -1
+    }
+    const handleMenuPlay = () => {
+      if (menuTargetIndex.value >= 0) handlePlayMusic(menuTargetIndex.value)
+    }
+    const handleMenuPlayNext = () => {
+      const track = menuTargetTrack.value
+      if (!track) return
+      addTempPlayList([{ listId: props.listId, musicInfo: track, isTop: true }])
+      showToast('已添加到下一首播放')
+    }
+    const handleMenuAddToQueue = () => {
+      const track = menuTargetTrack.value
+      if (!track) return
+      addTempPlayList([{ listId: props.listId, musicInfo: track, isTop: false }])
+      showToast('已加入播放队列')
+    }
+    const handleMenuToggleLike = async() => {
+      const track = menuTargetTrack.value
+      if (!track) return
+      menuLikeCheckToken++
+      if (isMenuTrackLiked.value) {
+        await removeListMusics({ listId: LIST_IDS.LOVE, ids: [track.id] })
+        isMenuTrackLiked.value = false
+        showToast('已取消喜欢')
+      } else {
+        await addListMusics(LIST_IDS.LOVE, [track])
+        isMenuTrackLiked.value = true
+        showToast('已添加到我喜欢的音乐')
+      }
+    }
+    const handleMenuAddToPlaylist = () => {
+      if (menuTargetIndex.value >= 0) handleShowMusicAddModal(menuTargetIndex.value)
+    }
+    const handleMenuMoveTo = () => {
+      if (menuTargetIndex.value >= 0) handleShowMusicMoveModal(menuTargetIndex.value)
+    }
+    const handleMenuDownload = () => {
+      if (menuTargetIndex.value >= 0) handleShowDownloadModal(menuTargetIndex.value)
+    }
+    const handleMenuToggleSource = () => {
+      if (menuTargetIndex.value >= 0) handleShowMusicToggleModal(menuTargetIndex.value)
+    }
+    const handleMenuCopyName = () => {
+      if (menuTargetIndex.value < 0) return
+      handleCopyName(menuTargetIndex.value)
+      showToast('已复制歌曲名')
+    }
+    const handleMenuOpenAlbum = () => {
+      const track = menuTargetTrack.value
+      if (track) toAlbum(track)
+    }
+    const handleMenuOpenArtist = (artistName) => {
+      const track = menuTargetTrack.value
+      if (!track || track.source === 'local' || !artistName) return
+      void router.push({
+        path: '/singer/detail',
+        query: { source: track.source, name: artistName },
+      })
+    }
+    const handleMenuRemove = () => {
+      if (menuTargetIndex.value >= 0) void handleRemoveMusic(menuTargetIndex.value)
     }
     const handleListRightClick = (event) => {
       if (!event.target.classList.contains('select')) return
@@ -330,10 +421,26 @@ export default {
       listRef,
       excludeListIds,
 
-      menus,
       isShowItemMenu,
       menuLocation,
-      handleMenuClick,
+      menuTargetTrack,
+      isMenuTrackLiked,
+      menuCanDownload,
+      menuCanToggleSource,
+      menuCanOpenAlbum,
+      handleMenuVisibleChange,
+      handleMenuPlay,
+      handleMenuPlayNext,
+      handleMenuAddToQueue,
+      handleMenuToggleLike,
+      handleMenuAddToPlaylist,
+      handleMenuMoveTo,
+      handleMenuDownload,
+      handleMenuToggleSource,
+      handleMenuCopyName,
+      handleMenuOpenAlbum,
+      handleMenuOpenArtist,
+      handleMenuRemove,
 
       handleListRightClick,
       assertApiSupport,
@@ -344,11 +451,6 @@ export default {
       isMoveMultiple,
       selectedAddMusicInfo,
 
-      isShowMusicSortModal,
-      selectedNum,
-      selectedSortMusicInfo,
-      sortMusic,
-
       isShowDownload,
       isShowDownloadMultiple,
       selectedDownloadMusicInfo,
@@ -358,6 +460,7 @@ export default {
       handleMusicSearchAction,
 
       list,
+      listName,
       playerInfo,
 
       saveListPosition,
@@ -385,14 +488,15 @@ export default {
   overflow: hidden;
   height: 100%;
   flex: auto;
+  min-width: 0;
   display: flex;
   flex-flow: column nowrap;
-  padding-top: @height-toolbar * .85;
+  padding-top: 6px;
   box-sizing: border-box;
 
   :global(.list-item) {
     &.active {
-      color: var(--color-button-font);
+      color: var(--color-primary);
     }
   }
   :global {
@@ -405,6 +509,52 @@ export default {
       display: inline-block;
     }
   }
+}
+
+.listToolbar {
+  flex: none;
+  height: 38px;
+  padding: 0 calc(var(--ym-lib-switch-w, 248px) + 38px) 0 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  box-sizing: border-box;
+  position: relative;
+  z-index: 25;
+}
+
+.listHeading {
+  flex: 1 1 auto;
+  min-width: 80px;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.toolbarRight {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.listTitle {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--ym-ink);
+  .mixin-ellipsis-1();
+}
+
+.listCount {
+  flex: none;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ym-faint);
+  font-variant-numeric: tabular-nums;
 }
 .num {
   height: 100%;
@@ -423,8 +573,8 @@ export default {
   align-items: center;
   justify-content: center;
 
-  color: var(--color-button-font);
-  opacity: .7;
+  color: var(--color-primary);
+  opacity: 1;
 }
 .content {
   min-height: 0;

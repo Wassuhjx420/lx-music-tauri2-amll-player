@@ -1,44 +1,44 @@
 <template>
-  <teleport to="#view">
-    <div ref="dom_container" :class="$style.container">
-      <div :class="$style.search">
-        <div :class="$style.form">
-          <input
-            ref="dom_input" v-model.trim="text" class="ignore-esc" :placeholder="placeholder" @focus="handleFocus" @input="handleDelaySearch"
-            @keydown.arrow-down.arrow-up.prevent @keyup.arrow-down.prevent.exact="handleKeyDown" @keyup.arrow-up.prevent.exact="handleKeyUp"
-            @keyup.enter="handleTemplistClick(selectIndex)"
-            @keyup.escape.prevent.exact="handleKeyEsc" @keydown.control.prevent="handle_key_mod_down" @keydown.meta.prevent="handle_key_mod_down"
-            @keyup.control.prevent="handle_key_mod_up" @keyup.meta.prevent="handle_key_mod_up" @contextmenu="handleContextMenu"
-          >
-          <button type="button" aria-label="Search" @click="handleSearch(true)">
-            <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 30.239 30.239" space="preserve">
-              <use xlink:href="#icon-search" />
-            </svg>
-          </button>
-        </div>
-        <div v-if="resultList" ref="dom_scrollContainer" class="scroll" :class="$style.list" :style="listStyle">
-          <ul ref="dom_list">
-            <li v-for="(item, index) in resultList" :key="item.songmid" :class="selectIndex === index ? $style.select : null" @mouseenter="selectIndex = index" @click="handleTemplistClick(index)">
-              <div :class="$style.img" />
-              <div :class="$style.text">
-                <h3 :class="$style.text">{{ item.name }} - {{ item.singer }}</h3>
-                <h3 v-if="item.meta.albumName" :class="[$style.text, $style.albumName]">{{ item.meta.albumName }}</h3>
-              </div>
-              <div :class="$style.source">{{ item.source }}</div>
-            </li>
-          </ul>
-        </div>
-        </div>
+  <div ref="dom_container" :class="$style.container">
+    <div :class="$style.search">
+      <div :class="$style.form">
+        <input
+          ref="dom_input" v-model.trim="text" class="ignore-esc" :placeholder="placeholder" @focus="handleFocus" @input="handleDelaySearch"
+          @keydown.arrow-down.arrow-up.prevent @keyup.arrow-down.prevent.exact="handleKeyDown" @keyup.arrow-up.prevent.exact="handleKeyUp"
+          @keyup.enter="handleTemplistClick(selectIndex)"
+          @keyup.escape.prevent.exact="handleKeyEsc" @keydown.control.prevent="handle_key_mod_down" @keydown.meta.prevent="handle_key_mod_down"
+          @keyup.control.prevent="handle_key_mod_up" @keyup.meta.prevent="handle_key_mod_up" @contextmenu="handleContextMenu"
+        >
+        <button type="button" aria-label="Search" @click="handleSearch(true)">
+          <Search :size="14" :stroke-width="2.1" aria-hidden="true" />
+        </button>
+      </div>
+      <div v-if="resultList.length" ref="dom_scrollContainer" class="scroll" :class="$style.list" :style="listStyle">
+        <ul ref="dom_list">
+          <li v-for="(item, index) in resultList" :key="item.songmid" :class="selectIndex === index ? $style.select : null" @mouseenter="selectIndex = index" @click="handleTemplistClick(index)">
+            <div :class="$style.img" />
+            <div :class="$style.text">
+              <h3 :class="$style.text">{{ item.name }} - {{ item.singer }}</h3>
+              <h3 v-if="item.meta.albumName" :class="[$style.text, $style.albumName]">{{ item.meta.albumName }}</h3>
+            </div>
+            <div :class="$style.source">{{ item.source }}</div>
+          </li>
+        </ul>
+      </div>
     </div>
-  </teleport>
+  </div>
 </template>
 
 <script>
 import { debounce } from '@common/utils'
 import { clipboardReadText } from '@common/utils/electron'
 import { toRaw } from '@common/utils/vueTools'
+import { Search } from '@lucide/vue'
 
 export default {
+  components: {
+    Search,
+  },
   props: {
     placeholder: {
       type: String,
@@ -120,7 +120,9 @@ export default {
       this.handleSearch()
       this.$nextTick(() => {
         if (!this.listStyle.maxHeight) {
-          this.maxHeight = this.$refs.dom_container.offsetParent.clientHeight - this.$refs.dom_list.offsetTop - 70
+          const rect = this.$refs.dom_container?.getBoundingClientRect()
+          const viewBottom = document.getElementById('view')?.getBoundingClientRect().bottom ?? window.innerHeight
+          this.maxHeight = Math.max(160, Math.floor(viewBottom - (rect ? rect.bottom : 140) - 96))
           this.listStyle.maxHeight = this.maxHeight + 'px'
         }
       })
@@ -209,12 +211,10 @@ export default {
 @import '@renderer/assets/styles/layout.less';
 
 .container {
-  position: absolute;
-  top: 16px;
-  right: 14px;
-  width: min(31%, 330px);
-  max-width: calc(100% - 28px);
-  height: @height-toolbar * 0.52;
+  position: relative;
+  flex: 0 1 280px;
+  width: min(100%, 280px);
+  height: 32px;
   z-index: 99;
 }
 
@@ -223,10 +223,10 @@ export default {
   width: 100%;
   display: flex;
   flex-flow: column nowrap;
-  gap: 6px;
   .form {
     display: flex;
-    height: @height-toolbar * 0.52;
+    align-items: center;
+    height: 32px;
     gap: 6px;
     position: relative;
     input {
@@ -235,83 +235,77 @@ export default {
       min-width: 0;
       height: 100%;
       padding: 0 13px;
-      border: 1px solid var(--color-primary-light-500);
-      border-radius: 6px;
-      background-color: var(--color-primary-light-1000);
-      color: var(--color-font);
+      border: 1px solid var(--ym-line);
+      border-radius: @radius-pill;
+      background-color: var(--ym-surface);
+      color: var(--ym-ink);
       outline: none;
       overflow: hidden;
-      font-size: 13.5px;
-      line-height: @height-toolbar * 0.52;
-      box-shadow: 0 1px 2px rgba(0,0,0,0.08);
-      transition: border-color .2s ease, box-shadow .2s ease;
+      font-size: 13px;
+      line-height: 30px;
+      box-shadow: none;
+      transition: border-color .2s ease, box-shadow .2s ease, background-color .2s ease;
       &::placeholder {
-        color: var(--color-font-label);
+        color: var(--ym-faint);
       }
       &:focus {
+        background-color: var(--ym-raised);
         border-color: var(--color-primary);
-        box-shadow: 0 0 0 2px var(--color-primary-alpha-800);
+        box-shadow: 0 0 0 2.5px var(--color-primary-alpha-800);
       }
     }
     button {
       flex: none;
-      width: @height-toolbar * 0.52;
-      height: 100%;
+      width: 32px;
+      height: 32px;
       padding: 0;
       border: none;
-      border-radius: 6px;
+      border-radius: @radius-pill;
       background-color: var(--color-primary);
-      color: var(--color-primary-light-1000);
+      color: var(--ym-accent-ink, #fff);
       cursor: pointer;
       outline: none;
       display: flex;
       align-items: center;
       justify-content: center;
-      transition: background-color .2s ease, transform .1s ease;
-
-      svg {
-        width: 52%;
-        height: 52%;
-      }
+      transition: background-color .2s ease;
 
       &:hover {
         background-color: var(--color-primary-dark-100);
       }
       &:active {
-        transform: scale(.96);
         background-color: var(--color-primary-dark-200);
       }
     }
   }
   .list {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    right: 0;
     font-size: 13px;
     transition: .3s ease;
     height: 0;
     transition-property: height;
-    position: relative;
     scroll-behavior: smooth;
-    border-radius: 6px;
-    background-color: var(--color-primary-light-1000);
-    box-shadow: 0 4px 16px rgba(0,0,0,0.12);
+    border-radius: @radius-lg;
+    border: 1px solid var(--ui-card-border);
+    background-color: var(--ui-popover-bg);
+    box-shadow: @shadow-popover;
 
     li {
       position: relative;
       cursor: pointer;
-      padding: 8px 5px;
+      padding: 8px 10px;
       transition: background-color .2s ease;
       line-height: 1.3;
-      // overflow: hidden;
       display: flex;
       flex-flow: row nowrap;
 
       &.select {
-        background-color: var(--color-primary-dark-100-alpha-700);
+        background-color: var(--color-primary-alpha-900);
       }
-      border-radius: 4px;
-      // &:last-child {
-      //   border-bottom-left-radius: 4px;
-      //   border-bottom-right-radius: 4px;
-      // }
+      border-radius: @radius-sm;
     }
   }
 }

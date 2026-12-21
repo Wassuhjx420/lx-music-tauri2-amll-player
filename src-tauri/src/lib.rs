@@ -1,7 +1,9 @@
 mod audio;
 mod audio_proxy;
+mod download;
 mod http_bridge;
 mod ipc_router;
+mod local_meta;
 mod lyric_decode;
 mod platform;
 mod queue;
@@ -9,28 +11,34 @@ mod storage;
 mod user_api;
 mod windows;
 
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 use audio::{
     audio_get_snapshot, audio_list_devices, audio_load, audio_pause, audio_play, audio_seek,
-    audio_set_convolution, audio_set_device, audio_set_eq, audio_set_max_channels, audio_set_mute,
-    audio_set_panner, audio_set_pitch_shifter, audio_set_playback_rate, audio_set_preserves_pitch,
-    audio_set_spectrum_mode, audio_set_volume, audio_stop,
+    audio_set_convolution, audio_set_device, audio_set_eq, audio_set_exclusive_mode,
+    audio_set_max_channels, audio_set_mute, audio_set_panner, audio_set_pitch_shifter,
+    audio_set_playback_rate, audio_set_preserves_pitch, audio_set_spectrum_mode, audio_set_volume,
+    audio_stop,
 };
 use audio::engine::AudioEngine;
 use audio_proxy::{audio_prefetch_source, audio_register_source, AudioProxy};
+use download::{
+    download_pause, download_remove, download_start, download_update_url, download_write_meta,
+    local_read_lyric, local_read_meta, local_read_pic, local_scan_dir,
+};
 use http_bridge::{deflate_raw, http_cancel, http_request, http_request_bin, HttpBridge};
 use ipc_router::{lx_ipc_invoke, lx_ipc_send, show_item_in_folder, HotkeyManager, WindowState};
 use lyric_decode::decode_krc;
 use platform::smtc::SmtcController;
 use queue::{player_get_full_state, player_sync_queue, BackgroundQueueController};
-use storage::db::SqliteDb;
+use storage::db::{LegacyLxDetectResult, LegacyLxImportReport, SqliteDb};
 use storage::{
     fs_check_and_create_dir, fs_check_path, fs_copy_file, fs_create_dir, fs_get_file_stats,
     fs_gunzip, fs_gzip, fs_move_file, fs_read_file, fs_read_lx_config, fs_remove_file,
@@ -56,12 +64,19 @@ pub fn run() {
     let (audio_evt_tx, audio_evt_rx) = tokio::sync::mpsc::unbounded_channel();
     let (smtc_evt_tx, smtc_evt_rx) = tokio::sync::mpsc::unbounded_channel();
     let audio_engine = AudioEngine::new(Arc::clone(&audio_proxy), audio_evt_tx);
+    if storage.get_setting_bool("player.wasapiExclusive", false) {
+        if let Err(err) = audio_engine.set_exclusive_mode(true) {
+            eprintln!("[lx-audio] failed to preset WASAPI exclusive mode on startup: {err}");
+        }
+    }
     let smtc = Arc::new(SmtcController::new(smtc_evt_tx));
     let queue_ctrl =
         BackgroundQueueController::new(Arc::clone(&audio_engine), Arc::clone(&smtc));
     let tray_lifecycle = Arc::new(TrayLifecycleManager::new());
+    let taskbar_controller = Arc::new(platform::taskbar::TaskbarController::new());
 
     let storage_setup = Arc::clone(&storage);
+    let taskbar_setup = Arc::clone(&taskbar_controller);
     let user_api_setup = Arc::clone(&user_api);
     let win_state_setup = Arc::clone(&win_state);
     let queue_setup = Arc::clone(&queue_ctrl);
@@ -95,6 +110,8 @@ pub fn run() {
         .manage(smtc)
         .manage(queue_ctrl)
         .manage(tray_lifecycle)
+        .manage(Arc::clone(&taskbar_controller))
+        .manage(Arc::new(download::DownloadManager::new()))
         .register_asynchronous_uri_scheme_protocol("lxaudio", move |_ctx, req, responder| {
             let proxy = Arc::clone(&audio_proxy);
             tauri::async_runtime::spawn(async move {
@@ -125,6 +142,7 @@ pub fn run() {
             audio_set_convolution,
             audio_list_devices,
             audio_set_device,
+            audio_set_exclusive_mode,
             audio_set_max_channels,
             audio_set_spectrum_mode,
             audio_get_snapshot,
@@ -148,6 +166,21 @@ pub fn run() {
             fs_gunzip,
             fs_save_lx_config,
             fs_read_lx_config,
+            window_set_dwm_dark,
+            window_set_memory_target_low,
+            lyric_offset_get,
+            lyric_offset_set,
+            detect_legacy_lx_data,
+            import_legacy_lx_data,
+            download_start,
+            download_pause,
+            download_remove,
+            download_update_url,
+            download_write_meta,
+            local_read_meta,
+            local_scan_dir,
+            local_read_pic,
+            local_read_lyric,
         ])
         .setup(move |app| {
             user_api_setup.attach_app(app.handle().clone());
@@ -160,9 +193,11 @@ pub fn run() {
             if let Some(existing) = app.get_webview_window("main") {
                 apply_initial_window_geometry(&existing, &storage_setup, &win_state_setup);
                 apply_win11_dwm_style(&existing);
+                taskbar_setup.attach_window(app.handle(), &existing);
             } else {
                 let _win = ensure_main_window(app.handle()).map_err(std::io::Error::other)?;
             };
+            platform::theme_watcher::spawn_system_theme_watcher(app.handle().clone());
 
             if let Ok(tray) = build_tray_icon(app.handle()) {
                 *win_state_setup.tray_icon.lock() = Some(tray);
@@ -208,6 +243,12 @@ pub fn run() {
                         if visible {
                             tray_lifecycle_events.cancel_destroy();
                         }
+                        if minimized {
+                            set_main_webview_memory_target_low(window, true);
+                            std::thread::spawn(storage::trim_backend_memory_sync);
+                        } else if visible {
+                            set_main_webview_memory_target_low(window, false);
+                        }
                         let _ = window.emit(
                             "winMain_window_visibility_change",
                             json!({ "visible": visible, "minimized": minimized }),
@@ -216,6 +257,7 @@ pub fn run() {
                 }
                 WindowEvent::Focused(focused) => {
                     if *focused {
+                        set_main_webview_memory_target_low(window, false);
                         tray_lifecycle_events.cancel_destroy();
                         let _ = window.emit("winMain_focus", Value::Null);
                         let minimized = window.is_minimized().unwrap_or(false);
@@ -237,6 +279,7 @@ pub fn run() {
                             "winMain_window_visibility_change",
                             json!({ "visible": false, "minimized": false }),
                         );
+                        set_main_webview_memory_target_low(window, true);
                         let _ = window.hide();
                         tray_lifecycle_events.schedule_destroy(window.app_handle().clone(), 5000);
                     }
@@ -259,6 +302,95 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[tauri::command]
+fn window_set_dwm_dark(app: AppHandle, dark: bool) {
+    if let Some(win) = app.get_webview_window("main") {
+        windows::apply_win11_dwm_dark_mode(&win, dark);
+    }
+}
+
+fn set_main_webview_memory_target_low(window: &tauri::Window, low: bool) {
+    if let Some(win) = window.app_handle().get_webview_window("main") {
+        windows::set_webview_memory_target_low(&win, low);
+    }
+}
+
+#[tauri::command]
+fn window_set_memory_target_low(app: AppHandle, low: bool) {
+    if let Some(win) = app.get_webview_window("main") {
+        windows::set_webview_memory_target_low(&win, low);
+    }
+}
+
+fn resolve_legacy_lx_db_path(custom_path: Option<String>) -> Option<PathBuf> {
+    if let Some(p) = custom_path {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            return Some(if path.is_dir() {
+                path.join("lx.data.db")
+            } else {
+                path
+            });
+        }
+    }
+    dirs::config_dir().map(|d| {
+        d.join("lx-music-desktop")
+            .join("LxDatas")
+            .join("lx.data.db")
+    })
+}
+
+#[tauri::command]
+fn lyric_offset_get(
+    id: String,
+    db: tauri::State<'_, Arc<SqliteDb>>,
+) -> Result<i64, String> {
+    db.get_lyric_offset(&id)
+}
+
+#[tauri::command]
+fn lyric_offset_set(
+    id: String,
+    offset_ms: i64,
+    db: tauri::State<'_, Arc<SqliteDb>>,
+) -> Result<(), String> {
+    db.set_lyric_offset(&id, offset_ms)
+}
+
+#[tauri::command]
+fn detect_legacy_lx_data(
+    custom_path: Option<String>,
+) -> Result<LegacyLxDetectResult, String> {
+    let Some(path) = resolve_legacy_lx_db_path(custom_path) else {
+        return Ok(LegacyLxDetectResult {
+            found: false,
+            db_path: None,
+            love_count: 0,
+            user_list_count: 0,
+            total_tracks: 0,
+        });
+    };
+    SqliteDb::detect_legacy_lx_db(&path)
+}
+
+#[tauri::command]
+fn import_legacy_lx_data(
+    custom_path: Option<String>,
+    db: tauri::State<'_, Arc<SqliteDb>>,
+) -> Result<LegacyLxImportReport, String> {
+    let Some(path) = resolve_legacy_lx_db_path(custom_path) else {
+        return Err("无法确定旧版 LX Music 数据库路径（legacy lx.data.db path not found）".to_string());
+    };
+    if !path.is_file() {
+        return Err(format!(
+            "未找到旧版 LX Music 数据库文件（legacy database file not found）: {}",
+            path.display()
+        ));
+    }
+    db.import_legacy_lx_db(&path)
 }
 
 fn build_tray_icon(app: &tauri::AppHandle) -> tauri::Result<tauri::tray::TrayIcon> {

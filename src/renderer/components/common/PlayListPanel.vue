@@ -106,10 +106,15 @@ import {
   setPlayMusicInfo,
 } from '@renderer/store/player/action'
 import { getPlayerList, playFromPlayerList, stop } from '@renderer/core/player'
-import { appSetting } from '@renderer/store/setting'
 
 const ITEM_HEIGHT = 54
 const BUFFER_SIZE = 10
+
+const getRemScale = () => {
+  if (typeof document === 'undefined') return 1
+  const rootFontSize = parseFloat(getComputedStyle(document.documentElement).fontSize)
+  return Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize / 16 : 1
+}
 
 const panelRef = ref(null)
 const listRef = ref(null)
@@ -144,25 +149,15 @@ const getRowKey = (rawItem, fallbackIdx = 0) => {
   return key
 }
 
-// Font settings reactivity
-const currentFont = computed(() => appSetting['common.font'] || 'inherit')
-const currentFontWeight = computed(() => {
-  const w = Number(appSetting['common.fontWeight'])
-  return isNaN(w) || w <= 0 ? 400 : w
-})
-
+// Font settings are scoped to PlayDetail lyrics only; queue panel keeps system UI typography
 const panelStyle = computed(() => {
-  const weight = currentFontWeight.value
-  const boldWeight = Math.min(900, Math.max(weight + 200, 600))
-  const subWeight = Math.max(100, Math.min(weight, 400))
   return {
-    fontFamily: currentFont.value,
-    fontWeight: weight,
-    '--playlist-font-family': currentFont.value,
-    '--playlist-font-weight': weight,
-    '--playlist-font-weight-title': boldWeight,
-    '--playlist-font-weight-bold': boldWeight,
-    '--playlist-font-weight-sub': subWeight,
+    fontFamily: 'inherit',
+    '--playlist-font-family': 'inherit',
+    '--playlist-font-weight': '400',
+    '--playlist-font-weight-title': '700',
+    '--playlist-font-weight-bold': '600',
+    '--playlist-font-weight-sub': '400',
   }
 })
 
@@ -603,21 +598,18 @@ watch([() => playerListRevision.value, () => playerList.length], () => {
 
 watch(isShowPlayList, (visible) => {
   if (visible) {
-    containerHeight.value = Math.max(200, Math.min(480, window.innerHeight - 160) - 49)
+    const scale = getRemScale()
+    containerHeight.value = Math.max(200, Math.min(480 * scale, window.innerHeight - 156 * scale) - 49 * scale)
     loadList(false)
     scrollTop.value = calculateTargetScrollTop()
     void nextTick(() => {
-      if (listRef.value) {
-        listRef.value.scrollTop = scrollTop.value
+      if (!isShowPlayList.value || !listRef.value) return
+      const measured = listRef.value.clientHeight
+      if (measured > 0 && Math.abs(measured - containerHeight.value) > 2) {
+        containerHeight.value = measured
+        scrollTop.value = calculateTargetScrollTop()
       }
-      requestAnimationFrame(() => {
-        if (!isShowPlayList.value || !listRef.value) return
-        const measured = listRef.value.clientHeight
-        if (measured && Math.abs(measured - containerHeight.value) > 4) {
-          containerHeight.value = measured
-          scrollToActive()
-        }
-      })
+      listRef.value.scrollTop = scrollTop.value
     })
   }
 })
@@ -677,24 +669,28 @@ onBeforeUnmount(() => {
 
 .panel {
   position: fixed;
-  right: 24px;
-  bottom: 74px;
-  width: 340px;
-  max-height: min(480px, calc(100vh - 160px));
-  background: rgba(28, 28, 32, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 14px;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+  right: 16px;
+  bottom: 92px;
+  width: 344px;
+  max-height: min(480px, calc(100vh - 156px));
+  background: var(--ui-popover-bg);
+  border: 1px solid var(--ui-card-border);
+  border-radius: 22px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.48);
   display: flex;
   flex-direction: column;
   z-index: 1000;
   overflow: hidden;
   user-select: none;
   box-sizing: border-box;
-  color: #fff;
+  color: var(--ym-ink);
   font-family: var(--playlist-font-family, inherit);
   font-weight: var(--playlist-font-weight, 400);
-  transition: bottom @transition-fast;
+  transform-origin: bottom right;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  transform: translate3d(0, 0, 0);
+  transition: bottom var(--motion-dur-fast) var(--motion-ease-snappy);
 
   &.inPlayDetail {
     bottom: 118px;
@@ -711,14 +707,14 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   padding: 14px 20px 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid var(--ui-divider);
 }
 
 .countText {
   font-family: inherit;
   font-size: 16px;
   font-weight: var(--playlist-font-weight-title, 700);
-  color: #fff;
+  color: var(--ym-ink);
   letter-spacing: 0.5px;
 }
 
@@ -729,14 +725,14 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: rgba(255, 255, 255, 0.75);
+  color: var(--ym-muted);
   cursor: pointer;
   border-radius: 6px;
   transition: color @transition-fast, background-color @transition-fast, opacity @transition-fast;
 
   &:hover:not(:disabled) {
-    color: #fff;
-    background: rgba(255, 255, 255, 0.1);
+    color: var(--ym-ink);
+    background: var(--ym-glass-surface);
   }
 
   &:disabled {
@@ -763,11 +759,11 @@ onBeforeUnmount(() => {
     background: transparent;
   }
   &::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.22);
+    background: var(--ym-glass-hover);
     border-radius: 3px;
   }
   &::-webkit-scrollbar-thumb:hover {
-    background: rgba(255, 255, 255, 0.38);
+    background: var(--ym-muted);
   }
   &::-webkit-scrollbar-corner {
     background: transparent;
@@ -779,7 +775,7 @@ onBeforeUnmount(() => {
   font-family: inherit;
   padding: 40px 20px;
   text-align: center;
-  color: rgba(255, 255, 255, 0.4);
+  color: var(--ym-muted);
   font-size: 13px;
   font-weight: var(--playlist-font-weight, 400);
 }
@@ -797,34 +793,34 @@ onBeforeUnmount(() => {
   user-select: none;
 
   &:hover:not(.draggingCard):not(.droppingCard) {
-    background-color: rgba(255, 255, 255, 0.07);
+    background-color: var(--ym-glass-surface);
   }
 
   &.activeSong {
     .songName {
-      color: var(--play-detail-accent, #2ac5f4);
+      color: var(--color-primary);
       font-weight: var(--playlist-font-weight-bold, 600);
     }
     .songSinger {
-      color: var(--play-detail-accent, #2ac5f4);
+      color: var(--color-primary);
       opacity: 0.9;
     }
   }
 
   &.draggingCard {
     z-index: 50 !important;
-    background: rgba(48, 48, 50, 0.98) !important;
-    box-shadow: 0 16px 36px rgba(0, 0, 0, 0.6), 0 2px 6px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.2) !important;
-    border-radius: 10px;
+    background: var(--ym-raised) !important;
+    box-shadow: 0 16px 36px rgba(0, 0, 0, 0.35), 0 2px 6px rgba(0, 0, 0, 0.16) !important;
+    border-radius: 12px;
     cursor: grabbing !important;
     will-change: transform;
   }
 
   &.droppingCard {
     z-index: 50 !important;
-    background: rgba(42, 42, 44, 0.96) !important;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
-    border-radius: 10px;
+    background: var(--ym-surface) !important;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.2) !important;
+    border-radius: 12px;
     cursor: grabbing !important;
     will-change: transform;
   }
@@ -843,7 +839,7 @@ onBeforeUnmount(() => {
   font-family: inherit;
   font-size: 14px;
   font-weight: var(--playlist-font-weight, 500);
-  color: #fff;
+  color: var(--ym-ink);
   line-height: 1.3;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -854,7 +850,7 @@ onBeforeUnmount(() => {
   font-family: inherit;
   font-size: 12px;
   font-weight: var(--playlist-font-weight-sub, 400);
-  color: rgba(255, 255, 255, 0.55);
+  color: var(--ym-muted);
   line-height: 1.2;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -876,15 +872,11 @@ onBeforeUnmount(() => {
   transition: background-color @transition-fast;
 
   &:hover {
-    background-color: rgba(255, 255, 255, 0.12);
+    background-color: var(--ym-glass-raised);
 
     .removeDash {
       background-color: #ff5c5c;
     }
-  }
-
-  &:active {
-    transform: scale(0.92);
   }
 }
 
@@ -893,26 +885,35 @@ onBeforeUnmount(() => {
   width: 13px;
   height: 2px;
   border-radius: 1px;
-  background-color: rgba(255, 255, 255, 0.65);
+  background-color: var(--ym-muted);
   transition: background-color @transition-fast;
 }
 
 .transitionActive {
-  transition: opacity 0.2s cubic-bezier(0.2, 0.9, 0.3, 1), transform 0.2s cubic-bezier(0.2, 0.9, 0.3, 1) !important;
+  will-change: opacity, transform;
+  transition:
+    opacity var(--motion-dur-fast) var(--motion-ease-out),
+    transform var(--motion-dur-fast) var(--motion-ease-out),
+    bottom var(--motion-dur-fast) var(--motion-ease-snappy) !important;
 }
 
 .transitionLeaveActive {
-  transition: opacity 0.16s cubic-bezier(0.4, 0, 0.8, 1), transform 0.16s cubic-bezier(0.4, 0, 0.8, 1) !important;
+  will-change: opacity, transform;
+  pointer-events: none;
+  transition:
+    opacity var(--motion-dur-quick) var(--motion-ease-exit),
+    transform var(--motion-dur-quick) var(--motion-ease-exit),
+    bottom var(--motion-dur-fast) var(--motion-ease-snappy) !important;
 }
 
 .transitionFrom {
   opacity: 0 !important;
-  transform: translateY(12px) scale(0.97) !important;
+  transform: translate3d(0, 10px, 0) scale(0.96) !important;
 }
 
 .transitionTo {
   opacity: 1 !important;
-  transform: translateY(0) scale(1) !important;
+  transform: translate3d(0, 0, 0) scale(1) !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -45,6 +45,7 @@ declare namespace LX {
       source: S // 源
       interval: string | null // 格式化后的歌曲时长，例：03:55
       meta: MusicInfoMetaBase
+      addedAt?: number | null // 加入列表的时间戳（ms）
     }
 
     interface MusicInfoLocal extends MusicInfoBase<'local'> {

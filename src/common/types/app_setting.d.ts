@@ -64,6 +64,26 @@ declare global {
       'common.fontWeight': number
 
       /**
+       * 歌词西文字体族
+       */
+      'common.fontLatin': string
+
+      /**
+       * 歌词中文字体族
+       */
+      'common.fontCjk': string
+
+      /**
+       * 歌词西文字体粗细
+       */
+      'common.fontWeightLatin': number
+
+      /**
+       * 歌词中文字体粗细
+       */
+      'common.fontWeightCjk': number
+
+      /**
        * 是否启用动画
        */
       'common.isShowAnimation': boolean
@@ -168,6 +188,11 @@ declare global {
        * 音频输出设备id
        */
       'player.mediaDeviceId': string
+
+      /**
+       * 是否使用 WASAPI 独占模式输出音频
+       */
+      'player.wasapiExclusive': boolean
 
       /**
        * 是否在音频输出设备更改时暂停播放
@@ -355,7 +380,7 @@ declare global {
       /**
        * 播放详情页-歌词背景流体着色模式
        */
-      'playDetail.bgMode': 'dynamic' | 'static'
+      'playDetail.bgMode': 'dynamic' | 'titanium' | 'static'
 
       /**
        * 播放详情页-是否延迟桌面歌词滚动

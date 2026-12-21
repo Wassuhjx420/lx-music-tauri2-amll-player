@@ -4,6 +4,7 @@ import music from '@renderer/utils/musicSdk'
 // import { deduplicationList } from '@common/utils/renderer'
 
 import { type ListInfo } from '@renderer/store/songList/state'
+import { onWindowDeepSleep } from '@renderer/core/windowLifecycle'
 
 export type { ListInfoItem } from '@renderer/store/songList/state'
 
@@ -46,3 +47,19 @@ for (const source of music.sources) {
   maxPages[source.id as LX.OnlineSource] = 0
 }
 sources.push('all')
+
+onWindowDeepSleep(() => {
+  for (const source of sources) {
+    if (source === 'all') continue
+    const info = listInfos[source]
+    if (!info) continue
+    info.list = []
+    info.page = 1
+    info.total = 0
+    if (source in maxPages) maxPages[source] = 0
+  }
+  const allInfo = listInfos.all
+  allInfo.list = []
+  allInfo.page = 1
+  allInfo.total = 0
+})

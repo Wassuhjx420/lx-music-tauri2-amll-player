@@ -11,7 +11,11 @@
         :key="index"
         :class="$style.line"
       >
-        {{ line }}
+        <span
+          v-for="(segment, segIdx) in splitLyricFontRuns(line)"
+          :key="segIdx"
+          :style="segment.isCjk ? scriptFontStyles.cjk : scriptFontStyles.latin"
+        >{{ segment.text }}</span>
       </p>
     </div>
   </div>
@@ -19,6 +23,13 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from '@common/utils/vueTools'
+import { appSetting } from '@renderer/store/setting'
+import {
+  getScriptFontStyles,
+  loadSystemFontFamilies,
+  splitLyricFontRuns,
+  systemFontFamilies,
+} from '@renderer/utils/lyricFont'
 
 interface Props {
   lines: string[]
@@ -37,6 +48,9 @@ const emit = defineEmits<{
 }>()
 
 const containerRef = ref<HTMLElement | null>(null)
+void loadSystemFontFamilies()
+
+const scriptFontStyles = computed(() => getScriptFontStyles(appSetting, systemFontFamilies.value))
 
 const rootStyle = computed(() => ({
   '--untimed-font-size': `${props.fontSize}rem`,
@@ -117,8 +131,8 @@ const handleContextMenu = (event: Event) => {
   margin: 0;
   padding: 0.15em 0;
   font-size: var(--untimed-font-size, 2.4rem);
-  font-family: inherit;
-  font-weight: var(--font-weight, inherit);
+  font-family: var(--playDetail-lrc-font-family, inherit);
+  font-weight: var(--playDetail-lrc-font-weight, 400);
   line-height: 1.35;
   letter-spacing: -0.015em;
   color: var(--play-detail-text, #f4f7f8);

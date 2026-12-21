@@ -12,12 +12,10 @@ import {
   setFullScreen,
   showHideWindowToggle,
   startWindowDragging,
-  toggleTopmost,
 } from '@renderer/utils/ipc'
 import {
   appWindowWidth,
   isFullscreen,
-  themeId,
   themeShouldUseDarkColors,
 } from '@renderer/store'
 import {
@@ -39,7 +37,8 @@ import {
 // import { isLinux, isProd } from '@common/utils'
 import { openUrl } from '@common/utils/electron'
 import { HOTKEY_COMMON } from '@common/hotKey'
-import { applyTheme, getThemes } from '@renderer/store/utils'
+import { useRouter } from '@common/utils/vueRouter'
+import { applyYmTheme } from '@renderer/utils/ymTheme'
 import { clearDownKeys } from '@renderer/event'
 
 const handle_key_down = ({ event, type, key }: LX.KeyDownEevent) => {
@@ -80,14 +79,13 @@ const handle_fullscreen = (event: LX.KeyDownEevent) => {
     isFullscreen.value = fullscreen
   })
 }
-const handle_topmost = (event: LX.KeyDownEevent) => {
-  if (event.event?.repeat) return
-  void toggleTopmost().then(isTop => {
-    window.app_event.topmostChange(isTop)
-  })
-}
 const handle_selection = (event: LX.KeyDownEevent) => {
   event.event?.preventDefault()
+}
+
+const handleGlobalContextMenu = (event: MouseEvent) => {
+  // Suppress WebView2's native browser menu while keeping capture/bubble propagation for custom Vue menus.
+  event.preventDefault()
 }
 
 const DRAG_CLICKABLE_TAGS = new Set([
@@ -180,9 +178,23 @@ const handleWindowDragMouseDown = (event: MouseEvent) => {
 }
 
 export default () => {
+  const router = useRouter()
   let lastWindowWidth = 0
   let lastFontSizeStr = ''
   let fontSizeRaf = 0
+
+  const handleFocusSearch = () => {
+    const focusInput = () => {
+      document.querySelector<HTMLInputElement>('[data-ym-search-input]')?.focus()
+    }
+    if (router.currentRoute.value.path !== '/search') {
+      void router.push('/search').then(() => {
+        setTimeout(focusInput, 80)
+      })
+    } else {
+      focusInput()
+    }
+  }
 
   const applyFontSize = () => {
     const winW = window.innerWidth
@@ -253,30 +265,25 @@ export default () => {
     clearDownKeys()
   })
 
+  applyYmTheme()
+
   const rThemeChange = onThemeChange(({ params: setting }) => {
-    // console.log(setting)
-    if (themeShouldUseDarkColors.value == setting.shouldUseDarkColors) {
-      if (themeId.value == setting.theme.id) return
-      themeId.value = setting.theme.id
-    } else {
-      themeShouldUseDarkColors.value = setting.shouldUseDarkColors
-      if (themeId.value != 'auto') return
-    }
-    getThemes(({ dataPath }) => {
-      applyTheme('auto', appSetting['theme.lightId'], appSetting['theme.darkId'], dataPath)
-    })
+    themeShouldUseDarkColors.value = setting.shouldUseDarkColors
+    window.shouldUseDarkColors = setting.shouldUseDarkColors
+    applyYmTheme()
   })
 
   window.key_event.on(HOTKEY_COMMON.min.action, minWindow)
   window.key_event.on(HOTKEY_COMMON.hide_toggle.action, showHideWindowToggle)
   window.key_event.on(HOTKEY_COMMON.close.action, quitApp)
+  window.key_event.on(HOTKEY_COMMON.focusSearchInput.action, handleFocusSearch)
 
   window.app_event.on('keyDown', handle_key_down)
   window.key_event.on('key_mod+f12_down', handle_open_devtools)
   window.key_event.on('key_f11_down', handle_fullscreen)
-  window.key_event.on('key_mod+t_down', handle_topmost)
   window.key_event.on('key_mod+a_down', handle_selection)
   document.body.addEventListener('click', handleBodyClick, true)
+  window.addEventListener('contextmenu', handleGlobalContextMenu, true)
   window.addEventListener('mousedown', handleWindowDragMouseDown, true)
   window.addEventListener('resize', scheduleFontSize)
 
@@ -288,13 +295,14 @@ export default () => {
     window.key_event.off(HOTKEY_COMMON.min.action, minWindow)
     window.key_event.off(HOTKEY_COMMON.hide_toggle.action, showHideWindowToggle)
     window.key_event.off(HOTKEY_COMMON.close.action, quitApp)
+    window.key_event.off(HOTKEY_COMMON.focusSearchInput.action, handleFocusSearch)
 
     window.app_event.off('keyDown', handle_key_down)
     window.key_event.off('key_mod+f12_down', handle_open_devtools)
     window.key_event.off('key_f11_down', handle_fullscreen)
-    window.key_event.off('key_mod+t_down', handle_topmost)
     window.key_event.off('key_mod+a_down', handle_selection)
-    document.body.removeEventListener('click', handleBodyClick)
+    document.body.removeEventListener('click', handleBodyClick, true)
+    window.removeEventListener('contextmenu', handleGlobalContextMenu, true)
     window.removeEventListener('mousedown', handleWindowDragMouseDown, true)
     window.removeEventListener('resize', scheduleFontSize)
     rFullscreen()

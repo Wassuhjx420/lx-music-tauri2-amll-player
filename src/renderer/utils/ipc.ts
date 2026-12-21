@@ -296,8 +296,28 @@ export const getViewPrevState = async() => {
 }
 
 
+export interface SystemFontFaceInfo {
+  weight: number
+  names: string[]
+}
+
+export interface SystemFontFamilyInfo {
+  family: string
+  labelZh: string
+  labelTw: string
+  supportsLatin: boolean
+  supportsCjk: boolean
+  faces: SystemFontFaceInfo[]
+}
+
 export const getSystemFonts = async() => {
   return rendererInvoke<string[]>(CMMON_EVENT_NAME.get_system_fonts).catch(() => {
+    return []
+  })
+}
+
+export const getSystemFontFamilies = async() => {
+  return rendererInvoke<SystemFontFamilyInfo[]>(CMMON_EVENT_NAME.get_system_font_families).catch(() => {
     return []
   })
 }
@@ -603,23 +623,33 @@ export const saveLyric = async(musicInfo: LX.Music.MusicInfo, lyricInfo: LX.Musi
     })
   }
 }
+type LyricRamCacheInvalidator = (musicInfo?: { source: string, id: string }) => void
+let lyricRamCacheInvalidator: LyricRamCacheInvalidator | null = null
+export const registerLyricRamCacheInvalidator = (fn: LyricRamCacheInvalidator) => {
+  lyricRamCacheInvalidator = fn
+}
+
 export const saveLyricEdited = async(musicInfo: LX.Music.MusicInfo, lyricInfo: LX.Music.LyricInfo) => {
   await rendererInvoke<LX.Music.LyricInfoSave>(WIN_MAIN_RENDERER_EVENT_NAME.save_lyric_edited, {
     id: musicInfo.id,
     lyrics: lyricInfo,
     provider: lyricInfo.provider,
   })
+  lyricRamCacheInvalidator?.(musicInfo)
 }
 export const removeLyricEdited = async(musicInfo: LX.Music.MusicInfo) => {
   await rendererInvoke(WIN_MAIN_RENDERER_EVENT_NAME.remove_lyric_edited, musicInfo.id)
+  lyricRamCacheInvalidator?.(musicInfo)
 }
 
 export const clearLyric = async() => {
   await rendererInvoke(WIN_MAIN_RENDERER_EVENT_NAME.clear_lyric_raw)
+  lyricRamCacheInvalidator?.()
 }
 
 export const clearLyricEdited = async() => {
   await rendererInvoke(WIN_MAIN_RENDERER_EVENT_NAME.clear_lyric_edited)
+  lyricRamCacheInvalidator?.()
 }
 
 export const getLyricEditedCount = async() => {
@@ -773,20 +803,6 @@ export const onUpdateHotkey = (listener: LX.IpcRendererEventListenerParams<LX.Ho
  */
 export const setFullScreen = async(isFullscreen: boolean): Promise<boolean> => {
   return rendererInvoke<boolean, boolean>(WIN_MAIN_RENDERER_EVENT_NAME.fullscreen, isFullscreen)
-}
-
-/**
- * 切换窗口置顶
- */
-export const toggleTopmost = async(): Promise<boolean> => {
-  return rendererInvoke<boolean>(WIN_MAIN_RENDERER_EVENT_NAME.toggle_topmost)
-}
-
-/**
- * 获取窗口置顶状态
- */
-export const getTopmostState = async(): Promise<boolean> => {
-  return rendererInvoke<boolean>(WIN_MAIN_RENDERER_EVENT_NAME.get_topmost_state)
 }
 
 /**

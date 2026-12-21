@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { hydrateAudioSnapshot, isEmpty, setPause, setPlay as setPlayerPlay, setResource, setStop, type RustAudioSnapshot } from '@renderer/plugins/player'
-import { isPlay, playedList, playInfo, playMusicInfo, tempPlayList, playerList, playerListRevision, musicInfo as _musicInfo } from '@renderer/store/player/state'
+import { isPlay, lastTrackSwitchDir, playedList, playInfo, playMusicInfo, tempPlayList, playerList, playerListRevision, musicInfo as _musicInfo } from '@renderer/store/player/state'
 import { qualityList } from '@renderer/store'
 import {
   getList,
@@ -845,6 +845,7 @@ const handlePlayNext = (playMusicInfo: LX.Player.PlayMusicInfo) => {
  * @returns
  */
 export const playNext = async(isAutoToggle = false): Promise<void> => {
+  lastTrackSwitchDir.value = 'next'
   console.log('skip next', isAutoToggle)
   if (tempPlayList.length) { // 如果稍后播放列表存在歌曲则直接播放改列表的歌曲
     const playMusicInfo = tempPlayList[0]
@@ -933,6 +934,7 @@ export const playNext = async(isAutoToggle = false): Promise<void> => {
  * 上一曲
  */
 export const playPrev = async(isAutoToggle = false): Promise<void> => {
+  lastTrackSwitchDir.value = 'prev'
   if (playMusicInfo.musicInfo == null) {
     handleToggleStop()
     return

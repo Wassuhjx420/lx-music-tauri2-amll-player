@@ -12,12 +12,21 @@ import {
   releasePooledBackground,
   type AmllIsolationBackground,
 } from './amllIsolationBg'
+import {
+  acquirePooledTitaniumBackground,
+  disposePooledTitaniumBackground,
+  isTitaniumBackgroundSupported,
+  releasePooledTitaniumBackground,
+  type AmllTitaniumBackground,
+} from './amllTitaniumBg'
+
+type BgEngineKind = 'isolation' | 'titanium'
 
 interface Props {
   album: string
   isPlaying: boolean
   hasLyric: boolean
-  bgMode?: 'dynamic' | 'static'
+  bgMode?: 'dynamic' | 'titanium' | 'static'
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -30,7 +39,9 @@ const emit = defineEmits<{
 
 const root = ref<HTMLElement | null>(null)
 const canvasVisible = ref(false)
-let background: AmllIsolationBackground | null = null
+let activeEngine: BgEngineKind | null = null
+let isolationBg: AmllIsolationBackground | null = null
+let titaniumBg: AmllTitaniumBackground | null = null
 let hasFailed = false
 let albumLoadId = 0
 let albumAbortController: AbortController | null = null
@@ -44,11 +55,16 @@ const fail = (error: unknown) => {
   hasFailed = true
   setAudioSpectrumSubscription('amll_bg', { lowFreq: false })
   currentLowFreq = 0
+  titaniumBg?.setLowFreqVolume(0)
   emit('ready', false)
   emit('error', error)
 }
 
 const isStaticBgMode = () => props.bgMode === 'static'
+
+const resolveEngineKind = (): BgEngineKind => {
+  return props.bgMode === 'titanium' && isTitaniumBackgroundSupported() ? 'titanium' : 'isolation'
+}
 
 const sampleLowFreq = (): number => {
   if (!albumReady || !props.isPlaying || !isWindowVisible.value || isReducedMotion || isStaticBgMode()) {
@@ -57,15 +73,32 @@ const sampleLowFreq = (): number => {
   return currentLowFreq
 }
 
+const pauseActiveEngine = () => {
+  isolationBg?.pause()
+  titaniumBg?.pause()
+  titaniumBg?.setLowFreqVolume(0)
+}
+
 const setAlbum = async() => {
-  if (!background || !props.album || hasFailed) return
+  const engine = activeEngine
+  const currentIsolation = isolationBg
+  const currentTitanium = titaniumBg
+  if (engine === null || !props.album || hasFailed) return
+  const currentBackground = engine === 'isolation' ? currentIsolation : currentTitanium
+  if (!currentBackground) return
+
   albumAbortController?.abort()
   const controller = new AbortController()
   albumAbortController = controller
-  const currentBackground = background
   const currentAlbum = props.album
   const currentLoadId = ++albumLoadId
   albumReady = false
+
+  const isStale = () => {
+    if (currentLoadId !== albumLoadId || hasFailed || controller.signal.aborted) return true
+    if (activeEngine !== engine) return true
+    return (engine === 'isolation' ? isolationBg : titaniumBg) !== currentBackground
+  }
 
   let image: HTMLImageElement | null = null
   let blobUrl: string | null = null
@@ -73,18 +106,18 @@ const setAlbum = async() => {
     const loaded = await loadAmllCover(currentAlbum, controller.signal)
     image = loaded.image
     blobUrl = loaded.blobUrl
-    if (background !== currentBackground || currentLoadId !== albumLoadId || hasFailed || controller.signal.aborted) return
+    if (isStale()) return
     await currentBackground.setAlbum(image, currentAlbum)
-    if (background !== currentBackground || currentLoadId !== albumLoadId || hasFailed || controller.signal.aborted) return
+    if (isStale()) return
     albumReady = true
     syncPlayingState()
     canvasVisible.value = true
     emit('ready', true)
   } catch (error) {
-    if (controller.signal.aborted || background !== currentBackground || currentLoadId !== albumLoadId || hasFailed) return
+    if (isStale()) return
     albumReady = false
     canvasVisible.value = false
-    currentBackground.pause()
+    pauseActiveEngine()
     console.warn('[PlayDetail] AMLL cover load failed, using fallback background', error)
     emit('ready', false)
   } finally {
@@ -98,15 +131,16 @@ const setAlbum = async() => {
 }
 
 const syncPlayingState = () => {
-  if (!background || hasFailed) {
+  if (activeEngine === null || hasFailed) {
     setAudioSpectrumSubscription('amll_bg', { lowFreq: false })
     currentLowFreq = 0
+    titaniumBg?.setLowFreqVolume(0)
     return
   }
   if (!albumReady || !isWindowVisible.value) {
     setAudioSpectrumSubscription('amll_bg', { lowFreq: false })
     currentLowFreq = 0
-    background.pause()
+    pauseActiveEngine()
     return
   }
 
@@ -115,9 +149,15 @@ const syncPlayingState = () => {
     const isStatic = isReducedMotion || !props.isPlaying || lowPower
     if (isStatic) currentLowFreq = 0
     setAudioSpectrumSubscription('amll_bg', { lowFreq: !isStatic })
-    background.setLowPowerStatic(lowPower)
-    background.setStaticMode(isStatic)
-    background.resume()
+    if (isolationBg) {
+      isolationBg.setLowPowerStatic(lowPower)
+      isolationBg.setStaticMode(isStatic)
+      isolationBg.resume()
+    } else if (titaniumBg) {
+      titaniumBg.setStaticMode(isStatic)
+      titaniumBg.setLowFreqVolume(isStatic ? 0 : currentLowFreq)
+      titaniumBg.resume()
+    }
   } catch (error) {
     fail(error)
   }
@@ -131,24 +171,52 @@ const disposeBackground = (forceDispose = false) => {
   canvasVisible.value = false
   currentLowFreq = 0
   setAudioSpectrumSubscription('amll_bg', { lowFreq: false })
-  const bg = background
-  background = null
-  releasePooledBackground(bg, forceDispose)
+  const iso = isolationBg
+  const ti = titaniumBg
+  isolationBg = null
+  titaniumBg = null
+  activeEngine = null
+  if (iso) releasePooledBackground(iso, forceDispose)
+  if (ti) releasePooledTitaniumBackground(ti, forceDispose)
+  if (forceDispose) disposePooledTitaniumBackground()
   emit('ready', false)
 }
 
 const mountBackground = () => {
-  if (background != null || hasFailed || !root.value) return
+  if (activeEngine !== null || hasFailed || !root.value) return
   try {
     isReducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
-    background = acquirePooledBackground({
+    if (resolveEngineKind() === 'titanium') {
+      let acquiredTi: AmllTitaniumBackground | null = null
+      try {
+        const bg = acquirePooledTitaniumBackground()
+        acquiredTi = bg
+        titaniumBg = bg
+        activeEngine = 'titanium'
+        bg.pause()
+        bg.setLowFreqVolume(0)
+        bg.setStaticMode(true)
+        bg.setHasLyric(props.hasLyric)
+        root.value.appendChild(bg.canvas)
+        void setAlbum()
+        return
+      } catch (error) {
+        console.warn('[PlayDetail] Titanium background unavailable, falling back to isolation background', error)
+        if (acquiredTi) releasePooledTitaniumBackground(acquiredTi, true)
+        titaniumBg = null
+        activeEngine = null
+      }
+    }
+    const bg = acquirePooledBackground({
       sampleLowFreq,
       onError: fail,
     })
-    background.setLowPowerStatic(isStaticBgMode())
-    background.setStaticMode(true)
-    background.setHasLyric(props.hasLyric)
-    root.value.appendChild(background.canvas)
+    isolationBg = bg
+    activeEngine = 'isolation'
+    bg.setLowPowerStatic(isStaticBgMode())
+    bg.setStaticMode(true)
+    bg.setHasLyric(props.hasLyric)
+    root.value.appendChild(bg.canvas)
     void setAlbum()
   } catch (error) {
     fail(error)
@@ -174,12 +242,15 @@ onMounted(() => {
     if (!root.value) throw new Error('AMLL background root is unavailable')
     removeLowFreqListener = onAudioLowFreq((value) => {
       currentLowFreq = value
+      if (titaniumBg && albumReady && props.isPlaying && isWindowVisible.value && !isReducedMotion) {
+        titaniumBg.setLowFreqVolume(value)
+      }
     })
     removeWindowSleepListener = onWindowSleep(() => {
       cancelPendingMount()
       currentLowFreq = 0
       setAudioSpectrumSubscription('amll_bg', { lowFreq: false })
-      background?.pause()
+      pauseActiveEngine()
     })
     removeWindowDeepSleepListener = onWindowDeepSleep(() => {
       cancelPendingMount()
@@ -187,15 +258,16 @@ onMounted(() => {
     })
     removeWindowWakeListener = onWindowWake(() => {
       if (hasFailed) return
-      if (!background) {
+      if (activeEngine === null) {
         mountBackground()
       } else {
         syncPlayingState()
       }
     })
     removeHeavyPauseListener = onHeavyRenderPause(durationMs => {
-      if (isStaticBgMode() || !background || hasFailed) return
-      background.pause()
+      if (isStaticBgMode() || activeEngine === null || hasFailed) return
+      currentLowFreq = 0
+      pauseActiveEngine()
       if (heavyResumeTimer) clearTimeout(heavyResumeTimer)
       heavyResumeTimer = setTimeout(() => {
         heavyResumeTimer = null
@@ -216,10 +288,23 @@ watch(() => props.album, () => {
   void setAlbum()
 })
 
-watch(() => [props.isPlaying, props.bgMode], syncPlayingState)
+watch(() => props.isPlaying, syncPlayingState)
+watch(() => props.bgMode, () => {
+  const nextEngine = resolveEngineKind()
+  if (nextEngine === activeEngine && !hasFailed) {
+    if (activeEngine !== null) syncPlayingState()
+    return
+  }
+  if (activeEngine === null && !hasFailed) return
+  // Switching renderer kinds: fully dispose the old engine so we never hold 2 WebGL contexts.
+  disposeBackground(true)
+  hasFailed = false
+  mountBackground()
+})
 watch(() => props.hasLyric, hasLyric => {
-  if (!background || hasFailed) return
-  background.setHasLyric(hasLyric)
+  if (hasFailed) return
+  if (isolationBg) isolationBg.setHasLyric(hasLyric)
+  else titaniumBg?.setHasLyric(hasLyric)
 })
 
 onBeforeUnmount(() => {

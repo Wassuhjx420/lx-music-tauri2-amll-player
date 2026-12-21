@@ -107,7 +107,10 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
 
     let mut win_builder =
         tauri::WebviewWindowBuilder::from_config(app, &main_cfg).map_err(|e| e.to_string())?;
-    if cfg!(debug_assertions) || std::env::var_os("LX_DATA_DIR").is_some() {
+    if cfg!(debug_assertions)
+        || std::env::var_os("LX_DATA_DIR").is_some()
+        || storage.is_portable_mode()
+    {
         let webview_dir = storage.data_dir().join(".webview2");
         let _ = std::fs::create_dir_all(&webview_dir);
         win_builder = win_builder.data_directory(webview_dir);
@@ -129,6 +132,9 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     let win = win_builder.build().map_err(|e| e.to_string())?;
     apply_initial_window_geometry(&win, &storage, &win_state);
     apply_win11_dwm_style(&win);
+    disable_default_context_menu(&win);
+    app.state::<Arc<crate::platform::taskbar::TaskbarController>>()
+        .attach_window(app, &win);
     let _ = win.show();
     let _ = win.set_focus();
     Ok(win)
@@ -153,11 +159,12 @@ pub fn apply_initial_window_geometry(
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u32;
 
-    let (w, h) = if saved_w >= 828 && saved_h >= 540 {
+    let (raw_w, raw_h) = if saved_w >= 828 && saved_h >= 540 {
         (saved_w, saved_h)
     } else {
         size_for_id(size_id)
     };
+    let (w, h) = clamp_to_monitor_work_area(win, raw_w, raw_h);
     let _ = win.set_size(LogicalSize::new(w as f64, h as f64));
     let _ = win.center();
 
@@ -180,6 +187,27 @@ pub fn apply_initial_window_geometry(
     }
 }
 
+pub fn apply_win11_dwm_dark_mode(win: &WebviewWindow, dark: bool) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        };
+        if let Ok(hwnd) = win.hwnd() {
+            // BOOL = i32，1 表示深色标题栏/边框，0 表示浅色。
+            let value: i32 = if dark { 1 } else { 0 };
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as _,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                (&value as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (win, dark);
+}
+
 pub fn apply_win11_dwm_style(_win: &WebviewWindow) {
     #[cfg(target_os = "windows")]
     unsafe {
@@ -195,4 +223,61 @@ pub fn apply_win11_dwm_style(_win: &WebviewWindow) {
             );
         }
     }
+    let initial_dark = crate::platform::theme_watcher::read_system_dark_mode().unwrap_or(true);
+    apply_win11_dwm_dark_mode(_win, initial_dark);
+}
+
+pub fn clamp_to_monitor_work_area(win: &WebviewWindow, raw_w: u32, raw_h: u32) -> (u32, u32) {
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten());
+    if let Some(m) = monitor {
+        let work = m.work_area();
+        let scale = m.scale_factor().max(1.0);
+        let max_w = ((work.size.width as f64 / scale) - 24.0)
+            .floor()
+            .max(828.0) as u32;
+        let max_h = ((work.size.height as f64 / scale) - 24.0)
+            .floor()
+            .max(540.0) as u32;
+        return (raw_w.min(max_w), raw_h.min(max_h));
+    }
+    (raw_w, raw_h)
+}
+
+/// Ask WebView2 to lower (or restore) its renderer memory usage target level.
+/// Older WebView2 runtimes that lack `ICoreWebView2_19` are silently ignored.
+pub fn set_webview_memory_target_low(_win: &WebviewWindow, low: bool) {
+    #[cfg(target_os = "windows")]
+    let _ = _win.with_webview(move |webview| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        if let Ok(core) = webview.controller().CoreWebView2() {
+            if let Ok(core19) = windows_core::Interface::cast::<ICoreWebView2_19>(&core) {
+                let level = if low {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                };
+                let _ = core19.SetMemoryUsageTargetLevel(level);
+            }
+        }
+    });
+    #[cfg(not(target_os = "windows"))]
+    let _ = low;
+}
+
+pub fn disable_default_context_menu(_win: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    let _ = _win.with_webview(|webview| unsafe {
+        if let Ok(core) = webview.controller().CoreWebView2() {
+            if let Ok(settings) = core.Settings() {
+                let _ = settings.SetAreDefaultContextMenusEnabled(false);
+            }
+        }
+    });
 }

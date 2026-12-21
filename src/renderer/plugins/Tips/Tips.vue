@@ -35,10 +35,10 @@ export default {
   watch: {
     message() {
       this.$nextTick(() => {
+        if (!this.$refs.dom_tips) return
         this.maxWidth = this.handleGetMaxWidth(this.position.left) + 'px'
-        this.$nextTick(() => {
-          this.transform = `translate(${this.handleGetOffsetXY(this.position.left, this.position.top)})`
-        })
+        void this.$refs.dom_tips.offsetWidth
+        this.transform = `translate3d(${this.handleGetOffsetXY(this.position.left, this.position.top)}, 0)`
       })
     },
   },
@@ -85,7 +85,7 @@ export default {
   z-index: 10001;
   font-size: 12px;
   font-family: inherit;
-  font-weight: var(--font-weight, inherit);
+  font-weight: 500;
   color: var(--color-font);
   border-radius: 9px;
   background-color: var(--color-content-background);
@@ -98,14 +98,15 @@ export default {
   box-sizing: border-box;
   letter-spacing: -0.01em;
   -webkit-font-smoothing: antialiased;
+  .mixin-motion-overlay();
 }
 
 :global(.tips-fade-enter-active) {
-  transition: opacity .18s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: opacity var(--motion-dur-quick) var(--motion-ease-out);
 }
 
 :global(.tips-fade-leave-active) {
-  transition: opacity .12s ease-out;
+  transition: opacity var(--motion-dur-instant) var(--motion-ease-exit);
 }
 
 :global(.tips-fade-enter), :global(.tips-fade-enter-from), :global(.tips-fade-leave-to) {

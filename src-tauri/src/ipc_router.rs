@@ -11,26 +11,28 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 use tokio::sync::oneshot;
 
 use crate::lyric_decode::{decode_kw_lyric_internal, decode_qrc_internal};
-use crate::storage::db::{DislikeMusicInfo, LyricInfo, SqliteDb, UserListInfo};
+use crate::storage::db::{
+    ArtistAvatarCacheEntry, DislikeMusicInfo, LibraryAlbumInfo, LibraryArtistInfo, LyricInfo,
+    SqliteDb, UserListInfo,
+};
 use crate::storage::AppStorage;
 use crate::user_api::UserApiManager;
 
 pub const WINDOW_SIZES: &[(u32, u32)] = &[
     (828, 540),
-    (920, 592),
-    (1024, 658),
-    (1114, 718),
-    (1207, 778),
-    (1320, 850),
-    (1440, 928),
+    (960, 620),
+    (1140, 736),
+    (1360, 860),
+    (1460, 920),
+    (1580, 990),
+    (1700, 1070),
 ];
 
 pub fn size_for_id(id: usize) -> (u32, u32) {
-    WINDOW_SIZES.get(id).copied().unwrap_or((1114, 718))
+    WINDOW_SIZES.get(id).copied().unwrap_or((1360, 860))
 }
 
 pub struct WindowState {
-    pub topmost: AtomicBool,
     pub inited_sent: AtomicBool,
     pub is_playing: AtomicBool,
     pub last_maximized: AtomicBool,
@@ -43,7 +45,6 @@ pub struct WindowState {
 impl WindowState {
     pub fn new() -> Self {
         Self {
-            topmost: AtomicBool::new(false),
             inited_sent: AtomicBool::new(false),
             is_playing: AtomicBool::new(false),
             last_maximized: AtomicBool::new(false),
@@ -339,7 +340,8 @@ pub async fn lx_ipc_invoke(
             storage.save_setting(payload.clone())?;
             if let Some(size_id) = payload.get("common.windowSizeId").and_then(|v| v.as_u64()) {
                 if let Some(win) = app.get_webview_window("main") {
-                    let (w, h) = size_for_id(size_id as usize);
+                    let (raw_w, raw_h) = size_for_id(size_id as usize);
+                    let (w, h) = crate::windows::clamp_to_monitor_work_area(&win, raw_w, raw_h);
                     let _ = win.set_size(LogicalSize::new(w as f64, h as f64));
                 }
             }
@@ -348,6 +350,7 @@ pub async fn lx_ipc_invoke(
         }
         "common_get_env_params" => Ok(build_env_params(&app)),
         "common_get_system_fonts" => Ok(json!(storage.get_system_fonts())),
+        "common_get_system_font_families" => Ok(json!(storage.get_system_font_families())),
 
         // ===== List CRUD (all mutations emit back to renderer!) =====
         "player_list_get" => {
@@ -512,6 +515,104 @@ pub async fn lx_ipc_invoke(
             let music_id = payload.as_str().unwrap_or_default();
             let ids = db.get_music_exist_list_ids(music_id)?;
             serde_json::to_value(ids).map_err(|e| e.to_string())
+        }
+
+        // ===== Library Entities (albums / artists / avatar cache / legacy migration) =====
+        "library_album_get_all" => {
+            let albums = db.get_all_library_albums()?;
+            serde_json::to_value(albums).map_err(|e| e.to_string())
+        }
+        "library_album_save" => {
+            let info: LibraryAlbumInfo =
+                serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+            db.save_library_album(&info)?;
+            let _ = app.emit("library_album_save", &payload);
+            Ok(Value::Null)
+        }
+        "library_album_remove" => {
+            let id = extract_library_id(&payload)
+                .ok_or_else(|| "missing library album id".to_string())?;
+            db.remove_library_album(&id)?;
+            let _ = app.emit("library_album_remove", &payload);
+            Ok(Value::Null)
+        }
+        "library_album_overwrite" => {
+            let raw = if payload.is_array() {
+                payload.clone()
+            } else {
+                payload
+                    .get("albums")
+                    .or_else(|| payload.get("list"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([]))
+            };
+            let list: Vec<LibraryAlbumInfo> =
+                serde_json::from_value(raw).map_err(|e| e.to_string())?;
+            db.overwrite_library_albums(&list)?;
+            let _ = app.emit("library_album_overwrite", &payload);
+            Ok(Value::Null)
+        }
+        "library_artist_get_all" => {
+            let artists = db.get_all_library_artists()?;
+            serde_json::to_value(artists).map_err(|e| e.to_string())
+        }
+        "library_artist_save" => {
+            let info: LibraryArtistInfo =
+                serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+            db.save_library_artist(&info)?;
+            let _ = app.emit("library_artist_save", &payload);
+            Ok(Value::Null)
+        }
+        "library_artist_remove" => {
+            let id = extract_library_id(&payload)
+                .ok_or_else(|| "missing library artist id".to_string())?;
+            db.remove_library_artist(&id)?;
+            let _ = app.emit("library_artist_remove", &payload);
+            Ok(Value::Null)
+        }
+        "library_artist_overwrite" => {
+            let raw = if payload.is_array() {
+                payload.clone()
+            } else {
+                payload
+                    .get("artists")
+                    .or_else(|| payload.get("list"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([]))
+            };
+            let list: Vec<LibraryArtistInfo> =
+                serde_json::from_value(raw).map_err(|e| e.to_string())?;
+            db.overwrite_library_artists(&list)?;
+            let _ = app.emit("library_artist_overwrite", &payload);
+            Ok(Value::Null)
+        }
+        "library_avatar_cache_get_all" => {
+            let entries = db.get_all_artist_avatar_cache()?;
+            serde_json::to_value(entries).map_err(|e| e.to_string())
+        }
+        "library_avatar_cache_set" => {
+            let raw = if payload.is_array() {
+                payload.clone()
+            } else {
+                payload
+                    .get("entries")
+                    .or_else(|| payload.get("list"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([]))
+            };
+            let entries: Vec<ArtistAvatarCacheEntry> =
+                serde_json::from_value(raw).map_err(|e| e.to_string())?;
+            db.upsert_artist_avatar_cache(&entries)?;
+            let _ = app.emit("library_avatar_cache_set", &payload);
+            Ok(Value::Null)
+        }
+        "library_migrate_legacy" => {
+            let force = payload
+                .as_bool()
+                .or_else(|| payload.get("force").and_then(|v| v.as_bool()))
+                .unwrap_or(false);
+            let report = db.migrate_legacy_library(force)?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
         }
 
         // ===== Dislike =====
@@ -760,15 +861,6 @@ pub async fn lx_ipc_invoke(
                 Ok(Value::Bool(false))
             }
         }
-        "winMain_toggle_topmost" => {
-            let next = !win_state.topmost.load(Ordering::Relaxed);
-            win_state.topmost.store(next, Ordering::Relaxed);
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.set_always_on_top(next);
-            }
-            Ok(Value::Bool(next))
-        }
-        "winMain_get_topmost_state" => Ok(Value::Bool(win_state.topmost.load(Ordering::Relaxed))),
         "winMain_is_maximized" => {
             let max = app
                 .get_webview_window("main")
@@ -783,8 +875,12 @@ pub async fn lx_ipc_invoke(
                 .unwrap_or(false);
             Ok(Value::Bool(full))
         }
-        "winMain_get_cache_size" => Ok(json!(0)),
-        "winMain_clear_cache" => Ok(Value::Null),
+        "winMain_get_cache_size" => Ok(json!(db.estimate_cache_bytes()?)),
+        "winMain_clear_cache" => {
+            db.clear_runtime_cache()?;
+            crate::storage::trim_backend_memory_sync();
+            Ok(Value::Null)
+        }
 
         // ===== HotKeys =====
         "hotKey_status" => Ok(hotkeys.status_value()),
@@ -987,23 +1083,38 @@ pub async fn lx_ipc_send(
             }
         }
         "winMain_player_status" => {
-            if let Some(status) = payload.get("status").and_then(|v| v.as_str()) {
+            let status_opt = payload.get("status").and_then(|v| v.as_str());
+            let collect_opt = payload.get("collect").and_then(|v| v.as_bool());
+            let name_opt = payload.get("name").and_then(|v| v.as_str());
+            if let Some(status) = status_opt {
                 win_state
                     .is_playing
                     .store(status == "playing", Ordering::Relaxed);
             }
-            let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let singer = payload.get("singer").and_then(|v| v.as_str()).unwrap_or("");
-            let tip = if !name.is_empty() && !singer.is_empty() {
-                format!("{name} - {singer}")
-            } else if !name.is_empty() {
-                name.to_string()
-            } else if cfg!(debug_assertions) {
-                "LX Music [Dev Preview]".to_string()
+            if name_opt.is_some() || status_opt == Some("stoped") {
+                let name = name_opt.unwrap_or("");
+                let singer = payload.get("singer").and_then(|v| v.as_str()).unwrap_or("");
+                let tip = if !name.is_empty() && !singer.is_empty() {
+                    format!("{name} - {singer}")
+                } else if !name.is_empty() {
+                    name.to_string()
+                } else if cfg!(debug_assertions) {
+                    "LX Music [Dev Preview]".to_string()
+                } else {
+                    "LX Music".to_string()
+                };
+                win_state.set_tray_tooltip(tip);
+            }
+            let active_opt = if status_opt == Some("stoped") {
+                Some(false)
+            } else if let Some(name) = name_opt {
+                Some(!name.is_empty())
             } else {
-                "LX Music".to_string()
+                None
             };
-            win_state.set_tray_tooltip(tip);
+            let playing_opt = status_opt.map(|s| s == "playing");
+            app.state::<Arc<crate::platform::taskbar::TaskbarController>>()
+                .update_state(&app, active_opt, playing_opt, collect_opt);
         }
         _ => {}
     }
@@ -1045,6 +1156,13 @@ fn open_devtools_if_enabled(win: &WebviewWindow) {
             win.open_devtools();
         }
     }
+}
+
+fn extract_library_id(payload: &Value) -> Option<String> {
+    payload
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| payload.get("id").and_then(|v| v.as_str()).map(str::to_string))
 }
 
 fn handle_save_lyric(db: &SqliteDb, source: &str, payload: &Value) -> Result<Value, String> {

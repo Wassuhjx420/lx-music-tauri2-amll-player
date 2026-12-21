@@ -44,6 +44,7 @@ import useLyric from '@renderer/utils/compositions/useLyric'
 import LyricMenu from './components/LyricMenu.vue'
 import { appSetting } from '@renderer/store/setting'
 import { setLyricOffset } from '@renderer/core/lyric'
+import { useLyricFontPresentation } from '@renderer/utils/lyricFont'
 import useSelectAllLrc from './useSelectAllLrc'
 
 const PLAY_DETAIL_FULLSCREEN_LYRIC_SCALE = 1.1
@@ -125,11 +126,14 @@ export default {
         textAlign: appSetting['playDetail.style.align'],
       }
     })
+    const lyricFontPresentation = useLyricFontPresentation(appSetting)
     const lrcFontSize = computed(() => {
       let size = appSetting['playDetail.style.fontSize'] / 100
       if (isFullscreen.value) size *= PLAY_DETAIL_FULLSCREEN_LYRIC_SCALE
       return {
         '--playDetail-lrc-font-size': size + 'rem',
+        '--playDetail-lrc-font-weight': String(lyricFontPresentation.value.fontWeight),
+        '--playDetail-lrc-font-family': lyricFontPresentation.value.fontFamily || 'inherit',
       }
     })
 
@@ -195,6 +199,8 @@ export default {
   height: 100%;
   overflow: hidden;
   font-size: var(--playDetail-lrc-font-size, 16px);
+  font-family: var(--playDetail-lrc-font-family, inherit);
+  font-weight: var(--playDetail-lrc-font-weight, 400);
   -webkit-mask-image: linear-gradient(transparent 0%, #fff 20%,  #fff 80%, transparent 100%);
   cursor: grab;
   &.draging {

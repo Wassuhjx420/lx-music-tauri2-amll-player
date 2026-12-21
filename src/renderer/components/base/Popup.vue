@@ -110,14 +110,16 @@ onBeforeUnmount(() => {
   position: absolute;
   max-width: 98%;
   border-radius: @radius-lg;
-  background-color: var(--color-content-background);
-  .mixin-glass-thick();
-  .mixin-specular-border();
+  background-color: var(--ui-popover-bg);
+  border: 1px solid var(--ui-card-border);
   box-shadow: @shadow-popover;
   opacity: 0;
-  transform: scale(.92);
-  transform-origin: 50% 0 0;
-  transition: transform @spring-snappy, opacity @transition-fast;
+  transform: scale(var(--motion-scale-popover));
+  transform-origin: calc(var(--arrow-left, 50%) + 8px) 0 0;
+  transition:
+    transform var(--motion-dur-quick) var(--motion-ease-exit),
+    opacity var(--motion-dur-quick) var(--motion-ease-exit);
+  .mixin-motion-overlay();
   max-height: 250px;
   z-index: 1000;
   pointer-events: none;
@@ -132,22 +134,25 @@ onBeforeUnmount(() => {
     height: 0;
     border-left: 8px solid transparent;
     border-right: 8px solid transparent;
-    border-bottom: 8px solid var(--color-content-background);
+    border-bottom: 8px solid var(--ui-popover-bg);
   }
 
   &.active {
     opacity: 1;
     transform: scale(1);
-    pointer-events: initial;
+    pointer-events: auto;
+    transition:
+      transform var(--motion-dur-fast) var(--motion-ease-snappy),
+      opacity var(--motion-dur-fast) var(--motion-ease-out);
   }
 
   &.top {
-    transform-origin: 50% 100% 0;
+    transform-origin: calc(var(--arrow-left, 50%) + 8px) 100% 0;
 
     &:before {
       top: 100%;
       border-bottom: none;
-      border-top: 8px solid var(--color-content-background);
+      border-top: 8px solid var(--ui-popover-bg);
     }
   }
 }

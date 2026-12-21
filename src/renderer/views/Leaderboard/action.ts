@@ -32,6 +32,8 @@ export const addSongListDetail = async(id: string, name: string, source: LX.Onli
     list,
     source,
     sourceListId: listId,
+    kind: 'collected',
+    coverUrl: list[0]?.meta?.picUrl ?? null,
   })
 }
 

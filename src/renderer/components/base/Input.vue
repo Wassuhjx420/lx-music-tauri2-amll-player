@@ -1,7 +1,7 @@
 <template>
   <input
     ref="dom_input"
-    :class="$style.input"
+    :class="[$style.input, { [$style.min]: min }]"
     :type="type"
     :placeholder="placeholder"
     :value="modelValue"
@@ -24,6 +24,10 @@ export default {
       default: '',
     },
     disabled: {
+      type: Boolean,
+      default: false,
+    },
+    min: {
       type: Boolean,
       default: false,
     },
@@ -86,16 +90,21 @@ export default {
 
 .input {
   display: inline-block;
-  border: 1px solid transparent;
+  border: 1px solid var(--ui-card-border);
   border-radius: @radius-sm;
   padding: 6px 10px;
   color: var(--color-font);
   outline: none;
-  background-color: var(--color-primary-background);
-  font-size: 13.5px;
+  background-color: var(--ui-surface-muted);
+  font-size: 13px;
+  line-height: 1.4;
   box-sizing: border-box;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.04);
   transition: border-color @spring-snappy, box-shadow @spring-snappy, background-color @transition-fast;
+
+  &::placeholder {
+    color: var(--color-font-label);
+    opacity: .85;
+  }
 
   &::-webkit-outer-spin-button,
   &::-webkit-inner-spin-button {
@@ -109,18 +118,20 @@ export default {
   }
 
   &:hover:not([disabled]) {
-    background-color: var(--color-primary-background-hover);
+    border-color: var(--ui-card-border-strong);
+    background-color: var(--ui-hover-surface);
   }
 
+  &:focus-visible:not([disabled]),
   &:focus:not([disabled]) {
-    background-color: var(--color-content-background);
+    background-color: var(--ui-card-bg);
     border-color: var(--color-primary);
-    box-shadow: 0 0 0 3px var(--color-primary-alpha-700), inset 0 1px 1px rgba(0, 0, 0, 0.03);
+    box-shadow: 0 0 0 3px var(--color-primary-alpha-800);
   }
 }
 
 .min {
-  padding: 3px 8px;
+  padding: 4px 8px;
   font-size: 12px;
   border-radius: @radius-xs;
 }

@@ -1,9 +1,14 @@
 <template>
   <div :class="$style.view">
     <router-view v-slot="{ Component }">
-      <!-- <transition enter-active-class="animated-fast fadeIn" leave-active-class="animated-fast fadeOut"> -->
-      <component :is="Component" v-if="shouldRenderView" class="view-container" />
-      <!-- </transition> -->
+      <transition
+        :enter-active-class="$style.viewEnterActive"
+        :enter-from-class="$style.viewFadeHidden"
+        :leave-active-class="$style.viewLeaveActive"
+        :leave-to-class="$style.viewFadeHidden"
+      >
+        <component :is="Component" v-if="shouldRenderView" class="view-container" />
+      </transition>
     </router-view>
   </div>
 </template>
@@ -46,9 +51,24 @@ const shouldRenderView = computed(() => {
     top: 0;
     height: 100%;
     width: 100%;
+    padding-bottom: 90px;
+    box-sizing: border-box;
+    transform: translate3d(0, 0, 0);
   }
-  // background: #fff;
-  // overflow: hidden;
 }
 
+.view > .viewEnterActive {
+  z-index: 2;
+  transition: opacity var(--motion-dur-quick) var(--motion-ease-out-cubic);
+}
+
+.view > .viewLeaveActive {
+  z-index: 1;
+  pointer-events: none;
+  transition: opacity var(--motion-dur-micro) var(--motion-ease-exit);
+}
+
+.view > .viewFadeHidden {
+  opacity: 0;
+}
 </style>

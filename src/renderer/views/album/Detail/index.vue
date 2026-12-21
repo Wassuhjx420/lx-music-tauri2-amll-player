@@ -1,77 +1,132 @@
 <template>
   <div :class="$style.container">
-    <div :class="$style.albumHeader">
-      <div :class="$style.albumHeaderLeft" :style="{ backgroundImage: 'url('+(picUrl || albumDetailInfo.info.img)+')' }" />
-      <div :class="$style.albumHeaderMiddle">
-        <h3 :title="albumDetailInfo.info.name">
-          <span :class="$style.titleText">{{ albumDetailInfo.info.name }}</span>
-          <common-explicit-badge v-if="albumDetailInfo.info.explicit" />
-        </h3>
-        <div :class="$style.meta">
-          <span v-if="albumDetailInfo.info.author">
-            <common-singer-links :source="albumDetailInfo.source" :singer="albumDetailInfo.info.author" />
-          </span>
-          <span v-if="albumDetailInfo.info.publishTime" :title="$t('album__publish_time')">{{ albumDetailInfo.info.publishTime }}</span>
-          <span v-if="albumDetailInfo.info.songCount">{{ $t('album__song_count', { num: albumDetailInfo.info.songCount }) }}</span>
-          <span v-if="albumDetailInfo.info.company" :title="$t('album__company')">{{ albumDetailInfo.info.company }}</span>
-          <span v-if="albumDetailInfo.info.genre" :title="$t('album__genre')">{{ albumDetailInfo.info.genre }}</span>
-          <span v-if="albumDetailInfo.info.lan" :title="$t('album__lan')">{{ albumDetailInfo.info.lan }}</span>
+    <aside :class="$style.leftCol">
+      <div :class="$style.coverWrap">
+        <img
+          v-if="coverUrl"
+          :src="coverUrl"
+          loading="eager"
+          decoding="async"
+          alt=""
+        >
+        <div v-else :class="$style.emptyCover">
+          <Disc3 :size="48" :stroke-width="1.5" aria-hidden="true" />
         </div>
-        <p :title="albumDetailInfo.info.desc">{{ albumDetailInfo.info.desc }}</p>
       </div>
-      <div :class="$style.albumHeaderRight">
-        <base-btn
-          :class="$style.headerRightBtn"
+
+      <div :class="$style.metaLine">
+        <span>{{ labels.albumOverline }}</span>
+        <span v-if="albumDetailInfo.info.publishTime">{{ albumDetailInfo.info.publishTime }}</span>
+      </div>
+
+      <h2 :class="$style.albumTitle" :title="albumDetailInfo.info.name">
+        <span :class="$style.titleText">{{ albumDetailInfo.info.name || labels.albumOverline }}</span>
+        <common-explicit-badge v-if="albumDetailInfo.info.explicit" />
+      </h2>
+
+      <div v-if="albumDetailInfo.info.author" :class="$style.artistRow">
+        <span :class="$style.artistDot" aria-hidden="true">
+          <Disc3 :size="13" :stroke-width="2" />
+        </span>
+        <common-singer-links :source="albumDetailInfo.source" :singer="albumDetailInfo.info.author" />
+      </div>
+
+      <div :class="$style.ctaRow">
+        <button
+          type="button"
+          :class="$style.playPill"
           :disabled="!!albumDetailInfo.noItemLabel"
           @click="playAlbumDetail(albumDetailInfo.id, albumDetailInfo.source, albumDetailInfo.list)"
         >
-          {{ $t('list__play') }}
-        </base-btn>
-        <base-btn
-          :class="$style.headerRightBtn"
-          :disabled="!!albumDetailInfo.noItemLabel"
-          @click="addAlbumDetail(albumDetailInfo.id, albumDetailInfo.source, albumDetailInfo.info.name)"
+          <Play :size="15" :stroke-width="2.2" fill="currentColor" aria-hidden="true" />
+          <span>{{ $t('list__play') }}</span>
+        </button>
+
+        <button
+          type="button"
+          :class="$style.circleBtn"
+          :disabled="!!albumDetailInfo.noItemLabel || !albumDetailInfo.list.length"
+          :aria-label="labels.shufflePlay"
+          @click="handleShufflePlay"
         >
-          {{ $t('list__collect') }}
-        </base-btn>
-        <base-btn :class="$style.headerRightBtn" @click="handleBack">{{ $t('back') }}</base-btn>
+          <Shuffle :size="16" :stroke-width="2" aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          :class="[$style.circleBtn, { [$style.collected]: isCollected }]"
+          :disabled="!!albumDetailInfo.noItemLabel"
+          :aria-label="isCollected ? labels.uncollectAlbum : labels.collectAlbum"
+          :title="isCollected ? labels.uncollectAlbum : labels.collectAlbum"
+          @click="handleCollect"
+        >
+          <common-like-heart ref="heartRef" :loved="isCollected" :size="17" />
+        </button>
       </div>
-    </div>
-    <div :class="$style.list">
-      <material-online-list
-        ref="listRef"
-        :page="albumDetailInfo.page"
-        :limit="albumDetailInfo.limit"
-        :total="albumDetailInfo.total"
-        :list="albumDetailInfo.list"
-        :explicit-ids="albumDetailInfo.explicitIds"
-        :fallback-pic="picUrl || albumDetailInfo.info.img"
-        :no-item="albumDetailInfo.noItemLabel"
-        @play-list="handlePlayList"
-        @toggle-page="togglePage"
-      />
-    </div>
+
+      <div v-if="extraMeta.length" :class="$style.extraMeta">
+        <span v-for="(item, idx) in extraMeta" :key="idx">{{ item }}</span>
+      </div>
+
+      <p v-if="albumDetailInfo.info.desc" :class="$style.desc" :title="albumDetailInfo.info.desc">
+        {{ albumDetailInfo.info.desc }}
+      </p>
+    </aside>
+
+    <section :class="$style.rightCol">
+      <div :class="$style.tracksHeader">
+        <h3 :class="$style.tracksHeading">{{ labels.tracksHeading }}</h3>
+        <div :class="$style.tracksStats">
+          <span v-if="albumDetailInfo.info.songCount || albumDetailInfo.total">
+            {{ $t('album__song_count', { num: albumDetailInfo.info.songCount || albumDetailInfo.total }) }}
+          </span>
+        </div>
+      </div>
+
+      <div :class="$style.list">
+        <material-online-list
+          ref="listRef"
+          :page="albumDetailInfo.page"
+          :limit="albumDetailInfo.limit"
+          :total="albumDetailInfo.total"
+          :list="albumDetailInfo.list"
+          :explicit-ids="albumDetailInfo.explicitIds"
+          :fallback-pic="coverUrl"
+          :no-item="albumDetailInfo.noItemLabel"
+          @play-list="handlePlayList"
+          @toggle-page="togglePage"
+        />
+      </div>
+    </section>
   </div>
 </template>
 
 <script lang="ts">
-import { ref, watch } from '@common/utils/vueTools'
+import { computed, ref, watch } from '@common/utils/vueTools'
+import { Disc3, Play, Shuffle } from '@lucide/vue'
 import { albumDetailInfo } from '@renderer/store/album/state'
 import { setVisibleAlbumDetail } from '@renderer/store/album/action'
+import { isAlbumSaved } from '@renderer/store/library'
+import { showToast } from '@renderer/utils/toast'
 import { useRouter, useRoute } from '@common/utils/vueRouter'
-import { addAlbumDetail, playAlbumDetail } from './action'
+import { useI18n } from '@root/lang'
+import { useCoverTone } from '@renderer/utils/coverTone'
+import { playAlbumDetail, toggleAlbumCollect } from './action'
 import useList from './useList'
 import useKeyBack from '@renderer/views/songList/Detail/useKeyBack'
 
-
-// 必须声明在 setup 外：View.vue 没有 keep-alive，路由守卫又在 setup 之前跑，
-// 只有模块级 ref 才能把守卫读到的参数带进来。
 const source = ref<LX.OnlineSource>('kw')
 const id = ref<string>('')
 const page = ref<number>(1)
 const picUrl = ref<string>('')
 const refresh = ref<boolean>(false)
 
+const pickText = (...values: Array<string | null | undefined>): string | null => {
+  for (const value of values) {
+    if (value?.trim()) return value
+  }
+  return null
+}
 
 interface Query {
   source?: string
@@ -89,7 +144,6 @@ const verifyQueryParams = async function(this: any, to: { query: Query, path: st
   let _picUrl: string | undefined = to.query.picUrl
   let _refresh: 'true' | undefined = to.query.refresh
 
-  // 参数缺失（应用重启、无 query 的 back 等）时用 store 里的值自愈，都没有就退回搜索页
   if (_source == null || _id == null) {
     if (albumDetailInfo.key) {
       _source = albumDetailInfo.source
@@ -118,13 +172,21 @@ const verifyQueryParams = async function(this: any, to: { query: Query, path: st
   if (to.query.fromName) window.lx.songListInfo.fromName = to.query.fromName
 }
 
-
 export default {
+  components: {
+    Disc3,
+    Play,
+    Shuffle,
+  },
   beforeRouteEnter: verifyQueryParams,
   beforeRouteUpdate: verifyQueryParams,
+  beforeRouteLeave() {
+    setVisibleAlbumDetail(false)
+  },
   setup() {
     const router = useRouter()
     const route = useRoute()
+    const t = useI18n()
 
     const {
       listRef,
@@ -133,15 +195,85 @@ export default {
       handlePlayList,
     } = useList()
 
+    const coverUrl = computed(() => picUrl.value || (albumDetailInfo.info.img ?? ''))
+    useCoverTone(coverUrl, { syncAmbient: true })
 
-    const togglePage = (page: number) => {
-      void getListData(source.value, id.value, page, refresh.value)
+    const labels = computed(() => {
+      const marker = t('song_list')
+      if (marker === '歌单') {
+        return {
+          albumOverline: '专辑',
+          tracksHeading: '曲目',
+          shufflePlay: '随机播放',
+          collectAlbum: '收藏专辑',
+          uncollectAlbum: '取消收藏专辑',
+        }
+      }
+      if (marker === '歌單') {
+        return {
+          albumOverline: '專輯',
+          tracksHeading: '曲目',
+          shufflePlay: '隨機播放',
+          collectAlbum: '收藏專輯',
+          uncollectAlbum: '取消收藏專輯',
+        }
+      }
+      return {
+        albumOverline: 'Album',
+        tracksHeading: 'Tracks',
+        shufflePlay: 'Shuffle',
+        collectAlbum: 'Collect album',
+        uncollectAlbum: 'Remove album from library',
+      }
+    })
+
+    const heartRef = ref<{ playBurst: (liking: boolean) => void } | null>(null)
+    const isCollected = computed(() => Boolean(albumDetailInfo.id) && isAlbumSaved(albumDetailInfo.source, albumDetailInfo.id))
+
+    const handleCollect = () => {
+      if (!albumDetailInfo.id) return
+      const albumName = albumDetailInfo.info.name?.trim() ?? ''
+      void toggleAlbumCollect({
+        id: albumDetailInfo.id,
+        source: albumDetailInfo.source,
+        name: albumDetailInfo.info.name,
+        artist: pickText(albumDetailInfo.info.author, albumDetailInfo.list[0]?.singer) ?? '',
+        picUrl: pickText(albumDetailInfo.info.img, albumDetailInfo.list[0]?.meta?.picUrl),
+        publishTime: pickText(albumDetailInfo.info.publishTime),
+        songCount: Number(albumDetailInfo.info.songCount) || albumDetailInfo.total || albumDetailInfo.list.length || null,
+      }).then((added) => {
+        heartRef.value?.playBurst(added)
+        showToast(added ? (albumName ? `已收藏「${albumName}」` : '已收藏专辑') : '已取消收藏')
+      })
+    }
+
+    const extraMeta = computed(() => [
+      albumDetailInfo.info.company,
+      albumDetailInfo.info.genre,
+      albumDetailInfo.info.lan,
+    ].filter((v): v is string => Boolean(v)))
+
+    const handleShufflePlay = () => {
+      if (!albumDetailInfo.list.length) return
+      const idx = Math.floor(Math.random() * albumDetailInfo.list.length)
+      void playAlbumDetail(albumDetailInfo.id, albumDetailInfo.source, albumDetailInfo.list, idx)
+    }
+
+    const togglePage = (nextPage: number) => {
+      void getListData(source.value, id.value, nextPage, refresh.value)
     }
 
     const handleBack = () => {
       setVisibleAlbumDetail(false)
-      if (window.lx.songListInfo.fromName && window.lx.songListInfo.fromName != route.name) void router.replace({ name: window.lx.songListInfo.fromName })
-      else router.back()
+      if (window.history.state?.back != null) {
+        router.back()
+        return
+      }
+      if (window.lx.songListInfo.fromName && window.lx.songListInfo.fromName != route.name) {
+        void router.replace({ name: window.lx.songListInfo.fromName })
+      } else {
+        void router.replace('/search')
+      }
     }
 
     useKeyBack(handleBack)
@@ -154,17 +286,18 @@ export default {
     })
 
     return {
-      source,
-      id,
-      page,
-      picUrl,
+      coverUrl,
+      labels,
+      extraMeta,
       albumDetailInfo,
       listRef,
       togglePage,
-      addAlbumDetail,
+      heartRef,
+      isCollected,
+      handleCollect,
       playAlbumDetail,
+      handleShufflePlay,
       handlePlayList,
-      handleBack,
     }
   },
 }
@@ -175,101 +308,220 @@ export default {
 
 .container {
   display: flex;
-  flex-flow: column nowrap;
-}
-
-.albumHeader {
-  flex: none;
-  display: flex;
   flex-flow: row nowrap;
-  height: 100px;
-  padding: 8px 0;
+  gap: 28px;
+  padding: 6px 24px 0;
   box-sizing: border-box;
-}
-.albumHeaderLeft {
-  flex: none;
-  margin-left: 15px;
-  height: 100%;
-  aspect-ratio: 1 / 1;
-  position: relative;
   overflow: hidden;
-  border-radius: @radius-border;
-  background-position: center;
-  background-size: cover;
-  opacity: .9;
-  box-shadow: 0 0 2px 0 rgba(0, 0, 0, .2);
 }
 
-.albumHeaderMiddle {
-  flex: auto;
-  padding: 2px 7px;
+.leftCol {
+  flex: none;
+  width: clamp(238px, 23vw, 290px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 4px;
+  overflow-y: auto;
+
+  &::-webkit-scrollbar {
+    width: 0;
+  }
+}
+
+.coverWrap {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 20px;
+  overflow: hidden;
+  background-color: var(--ym-surface);
+  box-shadow: 0 20px 44px rgba(0, 0, 0, 0.42);
+  flex: none;
+
+  img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+}
+
+.emptyCover {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ym-muted);
+}
+
+.metaLine {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ym-muted);
+
+  > span + span::before {
+    content: '·';
+    padding: 0 6px;
+  }
+}
+
+.albumTitle {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: clamp(24px, 2.5vw, 34px);
+  font-weight: 800;
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+  color: var(--ym-ink);
+}
+
+.titleText {
+  .mixin-ellipsis-2();
+  min-width: 0;
+}
+
+.artistRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ym-ink);
+  min-width: 0;
+}
+
+.artistDot {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background-color: var(--ym-glass-raised);
+  color: var(--ym-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ctaRow {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.playPill {
+  height: 40px;
+  padding: 0 22px;
+  border: none;
+  border-radius: @radius-pill;
+  background-color: var(--ym-cta-bg);
+  color: var(--ym-cta-ink);
+  font-size: 13.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  cursor: pointer;
+  outline: none;
+  transition: opacity @transition-fast;
+
+  &:hover:not(:disabled) {
+    opacity: 0.92;
+  }
+
+  &:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+}
+
+.circleBtn {
+  width: 40px;
+  height: 40px;
+  border: none;
+  border-radius: 50%;
+  background-color: var(--ym-glass-raised);
+  color: var(--ym-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+  outline: none;
+  transition:
+    background-color var(--motion-dur-fast-xs) ease,
+    color var(--motion-dur-fast-xs) ease,
+    transform var(--motion-dur-press) var(--motion-spring-30);
+  .mixin-motion-crisp();
+  .mixin-press-active(0.92);
+
+  &:hover:not(:disabled) {
+    background-color: var(--ym-glass-hover);
+  }
+
+  &:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  &.collected {
+    color: var(--ym-heart, #ff5c7a);
+  }
+}
+
+.extraMeta {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 11.5px;
+  color: var(--ym-faint);
+}
+
+.desc {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ym-muted);
+  .mixin-ellipsis(4);
+}
+
+.rightCol {
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
-  flex-flow: column nowrap;
-
-  // 改成 flex：小标要固定在标题右边，不能跟着标题一起被省略号截掉
-  h3 {
-    display: flex;
-    align-items: center;
-    min-width: 0;
-    line-height: 1.2;
-    padding-bottom: 4px;
-    color: var(--color-font);
-  }
-  .titleText {
-    .mixin-ellipsis-1();
-    min-width: 0;
-  }
-  p {
-    .mixin-ellipsis(2);
-    font-size: 12px;
-    line-height: 1.3;
-    color: var(--color-font-label);
-  }
+  flex-direction: column;
+  min-height: 0;
 }
-.meta {
-  display: flex;
-  flex-flow: row nowrap;
-  align-items: center;
-  overflow: hidden;
-  font-size: 12px;
-  line-height: 1.2;
-  padding-bottom: 4px;
-  color: var(--color-font-label);
 
-  // 必须限定直接子元素：歌手名那一项里嵌着多个 span（多歌手各自可点），
-  // 用后代选择器的话每个内层 span 都会被塞一个分隔点
-  > span {
-    .mixin-ellipsis-1();
-    flex: none;
-    max-width: 40%;
-  }
-  // 用分隔点串起各项，源没给的字段整段不渲染，也就不会留下孤立的点
-  > span + span {
-    &::before {
-      content: '·';
-      padding: 0 6px;
-      opacity: .6;
-    }
-  }
-}
-.albumHeaderRight {
+.tracksHeader {
   flex: none;
+  padding: 4px 18px 8px;
   display: flex;
-  align-items: center;
-  padding-right: 15px;
+  align-items: baseline;
+  justify-content: space-between;
+}
 
-  .headerRightBtn {
-    border-radius: 0;
-    &:first-child {
-      border-top-left-radius: @radius-border;
-      border-bottom-left-radius: @radius-border;
-    }
-    &:last-child {
-      border-top-right-radius: @radius-border;
-      border-bottom-right-radius: @radius-border;
-    }
-  }
+.tracksHeading {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ym-ink);
+}
+
+.tracksStats {
+  font-size: 12.5px;
+  color: var(--ym-muted);
+  .mixin-tabular-nums();
 }
 
 .list {
@@ -278,5 +530,30 @@ export default {
   min-height: 0;
   flex: auto;
   height: 100%;
+}
+
+@media (max-width: 820px) {
+  .container {
+    flex-direction: column;
+    gap: 12px;
+    padding: 4px 16px 0;
+  }
+
+  .leftCol {
+    width: 100%;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .coverWrap {
+    width: 104px;
+    height: 104px;
+  }
+
+  .extraMeta,
+  .desc {
+    display: none;
+  }
 }
 </style>

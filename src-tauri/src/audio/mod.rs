@@ -2,6 +2,7 @@ pub mod dsp;
 pub mod engine;
 pub mod mf_decoder;
 pub mod source;
+pub mod wasapi_exclusive;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use tauri::State;
 
 use crate::http_bridge::ProxyConfig;
 use crate::storage::AppStorage;
-use engine::{AudioDeviceInfo, AudioEngine, AudioSnapshot};
+use engine::{AudioDeviceInfo, AudioEngine, AudioSnapshot, ExclusiveModeResult};
 
 #[tauri::command]
 pub async fn audio_load(
@@ -118,9 +119,21 @@ pub async fn audio_list_devices(
 #[tauri::command]
 pub async fn audio_set_device(
     device_id: String,
+    exclusive_mode: Option<bool>,
     engine: State<'_, Arc<AudioEngine>>,
 ) -> Result<(), String> {
+    if let Some(enabled) = exclusive_mode {
+        engine.set_exclusive_mode(enabled)?;
+    }
     engine.set_device(device_id)
+}
+
+#[tauri::command]
+pub async fn audio_set_exclusive_mode(
+    enabled: bool,
+    engine: State<'_, Arc<AudioEngine>>,
+) -> Result<ExclusiveModeResult, String> {
+    engine.set_exclusive_mode(enabled)
 }
 
 #[tauri::command]

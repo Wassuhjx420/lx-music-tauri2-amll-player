@@ -1,73 +1,153 @@
-<template lang="pug">
-dt#download {{ $t('setting__download') }}
-dd
-  .gap-top
-    base-checkbox(id="setting_download_enable" :model-value="appSetting['download.enable']" :label="$t('setting__download_enable')" @update:model-value="updateSetting({'download.enable': $event})")
-  .gap-top
-    base-checkbox(id="setting_download_skip_exist_file" :model-value="appSetting['download.skipExistFile']" :label="$t('setting__download_skip_exist_file')" @update:model-value="updateSetting({'download.skipExistFile': $event})")
-  .gap-top
-    base-checkbox(id="setting_download_save_group_list_name" :model-value="appSetting['download.isSavePathGroupByListName']" :label="$t('setting_download_save_group_list_name')" @update:model-value="updateSetting({'download.isSavePathGroupByListName': $event})")
-dd(:aria-label="$t('setting__download_path_title')")
-  h3#download_path {{ $t('setting__download_path') }}
-  div
-    .p
-      | {{ $t('setting__download_path_label') }}
-      span.auto-hidden.hover(:class="$style.savePath" :aria-label="$t('setting__download_path_open_label')" @click="openDirInExplorer(appSetting['download.savePath'])") {{ appSetting['download.savePath'] }}
-    .p
-      base-btn.btn(min @click="handleChangeSavePath") {{ $t('setting__download_path_change_btn') }}
+<template>
+  <div>
+    <SettingSection>
+      <SettingRow :label="$t('setting__download_enable')">
+        <base-switch
+          id="setting_download_enable"
+          :model-value="appSetting['download.enable']"
+          @update:model-value="updateSetting({ 'download.enable': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__download_skip_exist_file')">
+        <base-switch
+          id="setting_download_skip_exist_file"
+          :model-value="appSetting['download.skipExistFile']"
+          @update:model-value="updateSetting({ 'download.skipExistFile': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting_download_save_group_list_name')">
+        <base-switch
+          id="setting_download_save_group_list_name"
+          :model-value="appSetting['download.isSavePathGroupByListName']"
+          @update:model-value="updateSetting({ 'download.isSavePathGroupByListName': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__download_use_other_source')" :tip="$t('setting__download_use_other_source_tip')">
+        <base-switch
+          id="setting_download_isUseOtherSource"
+          :model-value="appSetting['download.isUseOtherSource']"
+          @update:model-value="updateSetting({ 'download.isUseOtherSource': $event })"
+        />
+      </SettingRow>
+      <SettingRow id="download_max_num" :label="$t('setting__download_max_num')" :tip="$t('setting__download_max_num_tooltip')">
+        <base-selection
+          :class="$style.selectWidth"
+          :model-value="appSetting['download.maxDownloadNum']"
+          :list="maxNums"
+          item-key="id"
+          item-name="id"
+          @change="handleUpdateMaxNum"
+        />
+      </SettingRow>
+    </SettingSection>
 
-dd
-  h3#download_max_num
-    | {{ $t('setting__download_max_num') }}
-    svg-icon(class="help-icon" name="help-circle-outline" :aria-label="$t('setting__download_max_num_tooltip')")
-  div
-    p
-      base-selection.gap-left(:class="$style.selectWidth" :model-value="appSetting['download.maxDownloadNum']" :list="maxNums" item-key="id" item-name="id" @change="handleUpdateMaxNum")
+    <SettingSection id="download_path" :title="$t('setting__download_path')" :aria-label="$t('setting__download_path_title')">
+      <SettingRow :label="$t('setting__download_path_label')">
+        <template #description>
+          <span
+            class="auto-hidden hover"
+            :class="$style.savePath"
+            :aria-label="$t('setting__download_path_open_label')"
+            @click="openDirInExplorer(appSetting['download.savePath'])"
+          >{{ appSetting['download.savePath'] }}</span>
+        </template>
+        <base-btn min @click="handleChangeSavePath">{{ $t('setting__download_path_change_btn') }}</base-btn>
+      </SettingRow>
+      <SettingRow id="download_name" :label="$t('setting__download_name')" :aria-label="$t('setting__download_name_title')">
+        <base-segmented
+          :model-value="appSetting['download.fileName']"
+          :list="musicNames"
+          item-key="value"
+          item-label="name"
+          @update:model-value="updateSetting({ 'download.fileName': $event })"
+        />
+      </SettingRow>
+    </SettingSection>
 
-dd
-  h3#download_use_other_source
-    | {{ $t('setting__download_use_other_source') }}
-    svg-icon(class="help-icon" name="help-circle-outline" :aria-label="$t('setting__download_use_other_source_tip')")
-  div
-    base-checkbox(id="setting_download_isUseOtherSource" :model-value="appSetting['download.isUseOtherSource']" :label="$t('setting__is_enable')" @update:model-value="updateSetting({'download.isUseOtherSource': $event})")
-  div
-dd(:aria-label="$t('setting__download_name_title')")
-  h3#download_name {{ $t('setting__download_name') }}
-  div
-    base-checkbox.gap-left(
-        v-for="item in musicNames" :id="`setting_download_musicName_${item.value}`" :key="item.value" name="setting_download_musicName" :value="item.value"
-        need :model-value="appSetting['download.fileName']" :label="item.name" @update:model-value="updateSetting({'download.fileName': $event})")
-dd
-  h3#download_data_embed {{ $t('setting__download_data_embed') }}
-  .gap-top
-    base-checkbox(id="setting_download_isEmbedPic" :model-value="appSetting['download.isEmbedPic']" :label="$t('setting__download_embed_pic')" @update:model-value="updateSetting({'download.isEmbedPic': $event})")
-  .gap-top
-    base-checkbox(id="setting_download_isEmbedLyric" :model-value="appSetting['download.isEmbedLyric']" :label="$t('setting__download_embed_lyric')" @update:model-value="updateSetting({'download.isEmbedLyric': $event})")
-  .gap-top
-    base-checkbox(id="setting_download_isEmbedLyricT" :disabled="!appSetting['download.isEmbedLyric']" :model-value="appSetting['download.isEmbedLyricT']" :label="$t('setting__download_embed_tlyric')" @update:model-value="updateSetting({'download.isEmbedLyricT': $event})")
-  .gap-top
-    base-checkbox(id="setting_download_isEmbedLyricR" :disabled="!appSetting['download.isEmbedLyric']" :model-value="appSetting['download.isEmbedLyricR']" :label="$t('setting__download_embed_rlyric')" @update:model-value="updateSetting({'download.isEmbedLyricR': $event})")
-  .gap-top
-    base-checkbox(id="setting_download_isEmbedLyricLx" :disabled="!appSetting['download.isEmbedLyric']" :model-value="appSetting['download.isEmbedLyricLx']" :label="$t('setting__download_embed_lxlyric')" @update:model-value="updateSetting({'download.isEmbedLyricLx': $event})")
-dd(:aria-label="$t('setting__download_lyric_title')")
-  h3#download_lyric {{ $t('setting__download_lyric') }}
-  .gap-top
-    base-checkbox(id="setting_download_isDownloadLrc" :model-value="appSetting['download.isDownloadLrc']" :label="$t('setting__is_enable')" @update:model-value="updateSetting({'download.isDownloadLrc': $event})")
-  .gap-top
-    base-checkbox(id="setting_download_isDownloadTLrc" :disabled="!appSetting['download.isDownloadLrc']" :model-value="appSetting['download.isDownloadTLrc']" :label="$t('setting__download_tlyric')" @update:model-value="updateSetting({'download.isDownloadTLrc': $event})")
-  .gap-top
-    base-checkbox(id="setting_download_isDownloadRLrc" :disabled="!appSetting['download.isDownloadLrc']" :model-value="appSetting['download.isDownloadRLrc']" :label="$t('setting__download_rlyric')" @update:model-value="updateSetting({'download.isDownloadRLrc': $event})")
-  .gap-top
-    base-checkbox(id="setting_download_isDownloadLxLrc" :disabled="!appSetting['download.isDownloadLrc']" :model-value="appSetting['download.isDownloadLxLrc']" :label="$t('setting__download_lxlyric')" @update:model-value="updateSetting({'download.isDownloadLxLrc': $event})")
-dd
-  h3#download_lyric_format
-    | {{ $t('setting__download_lyric_format') }}
-    svg-icon(class="help-icon" name="help-circle-outline" :aria-label="$t('setting__download_lyric_format_tip')")
-  div
-    base-checkbox.gap-left(
-      v-for="item in lrcFormatList" :id="`setting_download_lrcFormat_${item.id}`" :key="item.id"
-      name="setting_download_lrcFormat" need :model-value="appSetting['download.lrcFormat']" :value="item.id" :label="item.name"
-      @update:model-value="updateSetting({'download.lrcFormat': $event})")
+    <SettingSection id="download_data_embed" :title="$t('setting__download_data_embed')">
+      <SettingRow :label="$t('setting__download_embed_pic')">
+        <base-switch
+          id="setting_download_isEmbedPic"
+          :model-value="appSetting['download.isEmbedPic']"
+          @update:model-value="updateSetting({ 'download.isEmbedPic': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__download_embed_lyric')">
+        <base-switch
+          id="setting_download_isEmbedLyric"
+          :model-value="appSetting['download.isEmbedLyric']"
+          @update:model-value="updateSetting({ 'download.isEmbedLyric': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__download_embed_tlyric')" :disabled="!appSetting['download.isEmbedLyric']">
+        <base-switch
+          id="setting_download_isEmbedLyricT"
+          :disabled="!appSetting['download.isEmbedLyric']"
+          :model-value="appSetting['download.isEmbedLyricT']"
+          @update:model-value="updateSetting({ 'download.isEmbedLyricT': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__download_embed_rlyric')" :disabled="!appSetting['download.isEmbedLyric']">
+        <base-switch
+          id="setting_download_isEmbedLyricR"
+          :disabled="!appSetting['download.isEmbedLyric']"
+          :model-value="appSetting['download.isEmbedLyricR']"
+          @update:model-value="updateSetting({ 'download.isEmbedLyricR': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__download_embed_lxlyric')" :disabled="!appSetting['download.isEmbedLyric']">
+        <base-switch
+          id="setting_download_isEmbedLyricLx"
+          :disabled="!appSetting['download.isEmbedLyric']"
+          :model-value="appSetting['download.isEmbedLyricLx']"
+          @update:model-value="updateSetting({ 'download.isEmbedLyricLx': $event })"
+        />
+      </SettingRow>
+    </SettingSection>
+
+    <SettingSection id="download_lyric" :title="$t('setting__download_lyric')" :aria-label="$t('setting__download_lyric_title')">
+      <SettingRow :label="$t('setting__is_enable')">
+        <base-switch
+          id="setting_download_isDownloadLrc"
+          :model-value="appSetting['download.isDownloadLrc']"
+          @update:model-value="updateSetting({ 'download.isDownloadLrc': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__download_tlyric')" :disabled="!appSetting['download.isDownloadLrc']">
+        <base-switch
+          id="setting_download_isDownloadTLrc"
+          :disabled="!appSetting['download.isDownloadLrc']"
+          :model-value="appSetting['download.isDownloadTLrc']"
+          @update:model-value="updateSetting({ 'download.isDownloadTLrc': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__download_rlyric')" :disabled="!appSetting['download.isDownloadLrc']">
+        <base-switch
+          id="setting_download_isDownloadRLrc"
+          :disabled="!appSetting['download.isDownloadLrc']"
+          :model-value="appSetting['download.isDownloadRLrc']"
+          @update:model-value="updateSetting({ 'download.isDownloadRLrc': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__download_lxlyric')" :disabled="!appSetting['download.isDownloadLrc']">
+        <base-switch
+          id="setting_download_isDownloadLxLrc"
+          :disabled="!appSetting['download.isDownloadLrc']"
+          :model-value="appSetting['download.isDownloadLxLrc']"
+          @update:model-value="updateSetting({ 'download.isDownloadLxLrc': $event })"
+        />
+      </SettingRow>
+      <SettingRow id="download_lyric_format" :label="$t('setting__download_lyric_format')" :tip="$t('setting__download_lyric_format_tip')">
+        <base-segmented
+          :model-value="appSetting['download.lrcFormat']"
+          :list="lrcFormatList"
+          item-key="id"
+          item-label="name"
+          @update:model-value="updateSetting({ 'download.lrcFormat': $event })"
+        />
+      </SettingRow>
+    </SettingSection>
+  </div>
 </template>
 
 <script>
@@ -77,9 +157,15 @@ import { showSelectDialog, openDirInExplorer } from '@renderer/utils/ipc'
 import { useI18n } from '@renderer/plugins/i18n'
 import { appSetting, updateSetting } from '@renderer/store/setting'
 import { dialog } from '@renderer/plugins/Dialog'
+import SettingSection from './shared/SettingSection.vue'
+import SettingRow from './shared/SettingRow.vue'
 
 export default {
   name: 'SettingDownload',
+  components: {
+    SettingSection,
+    SettingRow,
+  },
   setup() {
     const t = useI18n()
 
@@ -136,6 +222,10 @@ export default {
 //   font-size: 12px;
 // }
 .selectWidth {
-  width: 60px;
+  width: 72px;
+}
+
+.savePath {
+  cursor: pointer;
 }
 </style>

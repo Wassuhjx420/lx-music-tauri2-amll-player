@@ -1,37 +1,44 @@
-import { tempListMeta, userLists } from '@renderer/store/list/state'
-import { dialog } from '@renderer/plugins/Dialog'
-import syncSourceList from '@renderer/store/list/syncSourceList'
+import { tempListMeta } from '@renderer/store/list/state'
 import { getAlbumDetail, getAlbumDetailAll } from '@renderer/store/album/action'
-import { createUserList, setTempList } from '@renderer/store/list/action'
+import { setTempList } from '@renderer/store/list/action'
 import { playList } from '@renderer/core/player/action'
 import { LIST_IDS } from '@common/constants'
-import { toMD5 } from '@renderer/utils'
+import { isAlbumSaved, makeLibraryAlbumId, toggleLibraryAlbum } from '@renderer/store/library'
 
 // 带 album 段是为了不和同 id 的歌单撞车
 const getListId = (id: string, source: LX.OnlineSource) => `${source}__album__${id}`
 
-export const addAlbumDetail = async(id: string, source: LX.OnlineSource, name?: string) => {
-  const listId = getListId(id, source)
-  const targetList = userLists.find(l => l.sourceListId == listId)
-  if (targetList) {
-    const confirm = await dialog.confirm({
-      message: window.i18n.t('duplicate_list_tip', { name: targetList.name }),
-      cancelButtonText: window.i18n.t('lists__import_part_button_cancel'),
-      confirmButtonText: window.i18n.t('confirm_button_text'),
-    })
-    if (!confirm) return
-    void syncSourceList(targetList)
-    return
-  }
+export const isAlbumCollected = (source: LX.OnlineSource, id: string): boolean => {
+  return isAlbumSaved(source, id)
+}
 
-  const list = await getAlbumDetailAll(id, source)
-  await createUserList({
-    name,
-    id: `${source}_${toMD5(listId)}`,
-    list,
-    source,
-    sourceListId: listId,
+export const toggleAlbumCollect = async(info: {
+  id: string
+  source: LX.OnlineSource
+  name?: string
+  artist?: string
+  picUrl?: string | null
+  publishTime?: string | null
+  songCount?: number | string | null
+}): Promise<boolean> => {
+  if (!info.id) return false
+  const songCount = info.songCount == null ? null : Number(info.songCount) || null
+  return toggleLibraryAlbum({
+    id: makeLibraryAlbumId(info.source, info.id),
+    source: info.source,
+    albumId: info.id,
+    name: info.name ?? '',
+    artist: info.artist ?? '',
+    picUrl: info.picUrl ?? null,
+    publishTime: info.publishTime ?? null,
+    songCount,
+    addedAt: Date.now(),
   })
+}
+
+// 兼容旧调用：不再创建歌单，改为收藏/取消收藏到音乐库
+export const addAlbumDetail = async(id: string, source: LX.OnlineSource, name?: string) => {
+  return toggleAlbumCollect({ id, source, name })
 }
 
 export const playAlbumDetail = async(id: string, source: LX.OnlineSource, list?: LX.Music.MusicInfoOnline[], index: number = 0) => {

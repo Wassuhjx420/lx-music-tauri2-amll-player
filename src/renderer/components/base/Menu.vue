@@ -84,42 +84,44 @@ export default {
   font-size: 13px;
   position: absolute;
   opacity: 0;
-  transform: scale(0.92);
-  transform-origin: 0 0 0;
-  transition: transform @spring-snappy, opacity @transition-fast;
-  border-radius: @radius-md;
-  background-color: var(--color-content-background);
-  .mixin-glass-thick();
-  .mixin-specular-border();
+  transform: scale(var(--motion-scale-popover));
+  transform-origin: 0% 0%;
+  transition:
+    transform var(--motion-dur-quick) var(--motion-ease-exit),
+    opacity var(--motion-dur-quick) var(--motion-ease-exit);
+  .mixin-motion-overlay();
+  border-radius: @radius-lg;
+  background-color: var(--ui-popover-bg);
+  border: 1px solid var(--ui-card-border);
   box-shadow: @shadow-popover;
   z-index: 1000;
   overflow: hidden;
-  padding: 4px;
+  padding: 5px;
   box-sizing: border-box;
 }
 
 .listItem {
   cursor: pointer;
-  min-width: 108px;
+  min-width: 120px;
   line-height: 20px;
   padding: 6px 12px;
   text-align: left;
   outline: none;
-  transition: background-color @transition-fast, transform @spring-press;
+  transition: background-color @transition-fast, color @transition-fast;
   box-sizing: border-box;
-  border-radius: @radius-xs;
+  border-radius: @radius-sm;
   margin: 1px 0;
   color: var(--color-font);
   user-select: none;
   .mixin-ellipsis-1();
 
   &:hover {
-    background-color: var(--color-primary-background-hover);
+    background-color: var(--ui-hover-surface);
+    color: var(--color-primary);
   }
 
   &:active {
-    background-color: var(--color-primary-background-active);
-    transform: scale(0.97);
+    background-color: var(--ui-active-surface);
   }
 
   &[disabled] {

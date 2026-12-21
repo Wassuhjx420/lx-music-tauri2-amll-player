@@ -1,40 +1,80 @@
-<template lang="pug">
-dt#list {{ $t('setting__list') }}
-dd
-  .gap-top
-    base-checkbox(id="setting_list_actionButtonsVisible_enable" :model-value="appSetting['list.actionButtonsVisible']" :label="$t('setting__list_action_btn')" @update:model-value="updateSetting({'list.actionButtonsVisible': $event})")
-  .gap-top
-    base-checkbox(id="setting_list_showSource_enable" :model-value="appSetting['list.isShowSource']" :label="$t('setting__list_source')" @update:model-value="updateSetting({'list.isShowSource': $event})")
-  .gap-top
-    base-checkbox(id="setting_list_showAlbumPic_enable" :model-value="appSetting['list.isShowAlbumPic']" :label="$t('setting__list_album_pic')" @update:model-value="updateSetting({'list.isShowAlbumPic': $event})")
-  .gap-top
-    base-checkbox(id="setting_list_scroll_enable" :model-value="appSetting['list.isSaveScrollLocation']" :label="$t('setting__list_scroll')" @update:model-value="updateSetting({'list.isSaveScrollLocation': $event})")
-  .gap-top
-    base-checkbox(id="setting_list_clickAction_enable" :model-value="appSetting['list.isClickPlayList']" :label="$t('setting__list_click_action')" @update:model-value="updateSetting({'list.isClickPlayList': $event})")
-dd(:aria-label="$t('setting__basic_sourcename_title')")
-  h3#list_addMusicLocationType {{ $t('setting__list_add_music_location_type') }}
-  div
-    base-checkbox.gap-left(
-      id="setting_list_add_music_location_type_top" name="setting_list_add_music_location_type" need
-      :model-value="appSetting['list.addMusicLocationType']" value="top" :label="$t('setting__list_add_music_location_type_top')"
-      @update:model-value="updateSetting({'list.addMusicLocationType': $event})")
-    base-checkbox.gap-left(
-      id="setting_list_add_music_location_type_bottom" name="setting_list_add_music_location_type" need
-      :model-value="appSetting['list.addMusicLocationType']" value="bottom" :label="$t('setting__list_add_music_location_type_bottom')"
-      @update:model-value="updateSetting({'list.addMusicLocationType': $event})")
+<template>
+  <div>
+    <SettingSection>
+      <SettingRow :label="$t('setting__list_action_btn')">
+        <base-switch
+          id="setting_list_actionButtonsVisible_enable"
+          :model-value="appSetting['list.actionButtonsVisible']"
+          @update:model-value="updateSetting({ 'list.actionButtonsVisible': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__list_source')">
+        <base-switch
+          id="setting_list_showSource_enable"
+          :model-value="appSetting['list.isShowSource']"
+          @update:model-value="updateSetting({ 'list.isShowSource': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__list_album_pic')">
+        <base-switch
+          id="setting_list_showAlbumPic_enable"
+          :model-value="appSetting['list.isShowAlbumPic']"
+          @update:model-value="updateSetting({ 'list.isShowAlbumPic': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__list_scroll')">
+        <base-switch
+          id="setting_list_scroll_enable"
+          :model-value="appSetting['list.isSaveScrollLocation']"
+          @update:model-value="updateSetting({ 'list.isSaveScrollLocation': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__list_click_action')">
+        <base-switch
+          id="setting_list_clickAction_enable"
+          :model-value="appSetting['list.isClickPlayList']"
+          @update:model-value="updateSetting({ 'list.isClickPlayList': $event })"
+        />
+      </SettingRow>
+    </SettingSection>
 
+    <SettingSection :title="$t('setting__list_add_music_location_type')">
+      <SettingRow :label="$t('setting__list_add_music_location_type')">
+        <base-segmented
+          :model-value="appSetting['list.addMusicLocationType']"
+          :list="locationOptions"
+          @update:model-value="updateSetting({ 'list.addMusicLocationType': $event })"
+        />
+      </SettingRow>
+    </SettingSection>
+  </div>
 </template>
 
 <script>
-// import { ref, onBeforeUnmount } from '@common/utils/vueTools'
+import { computed } from '@common/utils/vueTools'
+import { useI18n } from '@renderer/plugins/i18n'
 import { appSetting, updateSetting } from '@renderer/store/setting'
+import SettingSection from './shared/SettingSection.vue'
+import SettingRow from './shared/SettingRow.vue'
 
 export default {
   name: 'SettingList',
+  components: {
+    SettingSection,
+    SettingRow,
+  },
   setup() {
+    const t = useI18n()
+
+    const locationOptions = computed(() => [
+      { id: 'top', label: t('setting__list_add_music_location_type_top') },
+      { id: 'bottom', label: t('setting__list_add_music_location_type_bottom') },
+    ])
+
     return {
       appSetting,
       updateSetting,
+      locationOptions,
     }
   },
 }

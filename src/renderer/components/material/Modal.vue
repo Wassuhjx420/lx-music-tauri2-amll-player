@@ -1,15 +1,25 @@
 <template>
   <teleport :to="teleport">
     <div v-if="showModal" ref="dom_container" :class="$style.container">
-      <transition enter-active-class="animated-fast fadeIn" leave-active-class="animated-fast fadeOut">
+      <transition
+        :enter-active-class="$style.backdropEnterActive"
+        :leave-active-class="$style.backdropLeaveActive"
+        :enter-from-class="$style.backdropHidden"
+        :leave-to-class="$style.backdropHidden"
+      >
         <div v-show="showContent" :class="[$style.modal, {[$style.filter]: filter}]" @click="bgClose && close()">
-          <transition :enter-active-class="inClass" :leave-active-class="outClass" @after-enter="$emit('after-enter', $event)" @after-leave="handleAfterLeave">
+          <transition
+            :enter-active-class="useDefaultMotion ? $style.contentEnterActive : inClass"
+            :leave-active-class="useDefaultMotion ? $style.contentLeaveActive : outClass"
+            :enter-from-class="useDefaultMotion ? $style.contentEnterFrom : ''"
+            :leave-to-class="useDefaultMotion ? $style.contentLeaveTo : ''"
+            @after-enter="$emit('after-enter', $event)"
+            @after-leave="handleAfterLeave"
+          >
             <div v-show="showContent" :class="$style.content" :style="contentStyle" @click.stop>
               <header :class="$style.header">
                 <button v-if="closeBtn" :class="$style.closeButton" type="button" :aria-label="$t('close')" @click="close">
-                  <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 212.982 212.982" space="preserve">
-                    <use xlink:href="#icon-delete" />
-                  </svg>
+                  <X :size="14" :stroke-width="2.2" aria-hidden="true" />
                 </button>
               </header>
               <slot />
@@ -25,10 +35,14 @@
 import { getRandom } from '@common/utils/common'
 import { nextTick } from '@common/utils/vueTools'
 import { appSetting } from '@renderer/store/setting'
+import { X } from '@lucide/vue'
 
 let modalCount = 0
 const activeModalStack = []
 export default {
+  components: {
+    X,
+  },
   props: {
     show: {
       type: Boolean,
@@ -102,6 +116,9 @@ export default {
     },
     filter() {
       return this.teleport == '#root' || this.modalCount > 1
+    },
+    useDefaultMotion() {
+      return !this.animateIn && !this.animateOut && !appSetting['common.randomAnimate']
     },
   },
   watch: {
@@ -211,14 +228,48 @@ export default {
   position: relative;
   border-radius: @radius-lg;
   box-shadow: @shadow-popover;
-  .mixin-specular-border();
+  border: 1px solid var(--ui-card-border);
   overflow: hidden;
   min-width: 240px;
   display: flex;
   flex-flow: column nowrap;
   z-index: 1000;
-  background-color: var(--color-content-background);
-  transition: transform @spring-snappy, opacity @transition-fast;
+  background-color: var(--ui-popover-bg);
+  .mixin-motion-overlay();
+}
+
+.backdropEnterActive {
+  transition: opacity var(--motion-dur-fast) var(--motion-ease-out);
+}
+
+.backdropLeaveActive {
+  transition: opacity var(--motion-dur-quick) var(--motion-ease-exit);
+}
+
+.backdropHidden {
+  opacity: 0;
+}
+
+.contentEnterActive {
+  transition:
+    transform var(--motion-dur-fast) var(--motion-ease-snappy),
+    opacity var(--motion-dur-fast) var(--motion-ease-out);
+}
+
+.contentLeaveActive {
+  transition:
+    transform var(--motion-dur-quick) var(--motion-ease-exit),
+    opacity var(--motion-dur-quick) var(--motion-ease-exit);
+}
+
+.contentEnterFrom {
+  opacity: 0;
+  transform: scale(var(--motion-scale-modal));
+}
+
+.contentLeaveTo {
+  opacity: 0;
+  transform: scale(var(--motion-scale-close));
 }
 
 .header {
@@ -240,25 +291,25 @@ export default {
   display: flex;
   align-items: center;
   justify-content: center;
-  background-color: var(--color-primary-light-800-alpha-500);
+  background-color: var(--ui-surface-muted);
   color: var(--color-font-label);
   outline: none;
-  transition: background-color @transition-fast, color @transition-fast, transform @spring-press;
+  transition: background-color @transition-fast, color @transition-fast;
   padding: 0;
 
   svg {
-    height: 10px;
-    width: 10px;
-    fill: currentColor;
+    height: 14px;
+    width: 14px;
+    fill: none;
+  }
+
+  &:focus-visible {
+    box-shadow: 0 0 0 2.5px var(--color-primary-alpha-700);
   }
 
   &:hover {
-    background-color: var(--color-primary-light-600-alpha-700);
+    background-color: var(--ui-hover-surface);
     color: var(--color-font);
-  }
-
-  &:active {
-    transform: scale(0.9);
   }
 }
 </style>

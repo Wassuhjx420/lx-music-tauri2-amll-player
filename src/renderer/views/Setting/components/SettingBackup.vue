@@ -1,26 +1,60 @@
-<template lang="pug">
-dt#backup {{ $t('setting__backup') }}
-dd
-  h3#backup_part {{ $t('setting__backup_part') }}
-  div
-    base-btn.btn.gap-left(min @click="handleImportPlayList") {{ $t('setting__backup_part_import_list') }}
-    base-btn.btn.gap-left(min @click="handleExportPlayList") {{ $t('setting__backup_part_export_list') }}
-    base-btn.btn.gap-left(min @click="handleImportSetting") {{ $t('setting__backup_part_import_setting') }}
-    base-btn.btn.gap-left(min @click="handleExportSetting") {{ $t('setting__backup_part_export_setting') }}
-dd
-  h3#backup_all {{ $t('setting__backup_all') }}
-  div
-    base-btn.btn.gap-left(min @click="handleImportAllData") {{ $t('setting__backup_all_import') }}
-    base-btn.btn.gap-left(min @click="handleExportAllData") {{ $t('setting__backup_all_export') }}
-dd
-  h3#backup_other {{ $t('setting__backup_other') }}
-  div
-    base-btn.btn.gap-left(min @click="handleExportPlayListToText") {{ $t('setting__backup_other_export_list_text') }}
-    base-btn.btn.gap-left(min @click="handleExportPlayListToCsv") {{ $t('setting__backup_other_export_list_csv') }}
+<template>
+  <div>
+    <SettingSection id="backup_part">
+      <SettingRow :label="$t('setting__backup_part')" stacked>
+        <div :class="$style.btnGroup">
+          <base-btn min @click="handleImportPlayList">{{ $t('setting__backup_part_import_list') }}</base-btn>
+          <base-btn min @click="handleExportPlayList">{{ $t('setting__backup_part_export_list') }}</base-btn>
+          <base-btn min @click="handleImportSetting">{{ $t('setting__backup_part_import_setting') }}</base-btn>
+          <base-btn min @click="handleExportSetting">{{ $t('setting__backup_part_export_setting') }}</base-btn>
+        </div>
+      </SettingRow>
+    </SettingSection>
+
+    <SettingSection id="backup_all">
+      <SettingRow :label="$t('setting__backup_all')" stacked>
+        <div :class="$style.btnGroup">
+          <base-btn min @click="handleImportAllData">{{ $t('setting__backup_all_import') }}</base-btn>
+          <base-btn min @click="handleExportAllData">{{ $t('setting__backup_all_export') }}</base-btn>
+        </div>
+      </SettingRow>
+    </SettingSection>
+
+    <SettingSection id="backup_legacy_lx">
+      <SettingRow
+        label="从原版 LX Music 迁移数据"
+        description="只读扫描原版 Electron 客户端的 lx.data.db，增量导入「我喜欢」与自定义歌单（按曲目 ID 自动去重，绝不修改原版文件）"
+        stacked
+      >
+        <p :class="$style.legacyStatus">{{ legacyStatusText }}</p>
+        <p v-if="legacyInfo && legacyInfo.found && legacyInfo.dbPath" :class="$style.legacyPath">{{ legacyInfo.dbPath }}</p>
+        <div :class="$style.btnGroup">
+          <base-btn min :disabled="legacyDetecting" @click="handleDetectLegacyDefault">检测默认路径</base-btn>
+          <base-btn min :disabled="legacyDetecting" @click="handleChooseLegacyDb">选择 lx.data.db...</base-btn>
+          <base-btn
+            min
+            :disabled="!legacyInfo || !legacyInfo.found || legacyImporting"
+            @click="handleImportLegacyDb"
+          >{{ legacyImporting ? '正在导入...' : '一键导入' }}</base-btn>
+        </div>
+      </SettingRow>
+    </SettingSection>
+
+    <SettingSection id="backup_other">
+      <SettingRow :label="$t('setting__backup_other')" stacked>
+        <div :class="$style.btnGroup">
+          <base-btn min @click="handleExportPlayListToText">{{ $t('setting__backup_other_export_list_text') }}</base-btn>
+          <base-btn min @click="handleExportPlayListToCsv">{{ $t('setting__backup_other_export_list_csv') }}</base-btn>
+        </div>
+      </SettingRow>
+    </SettingSection>
+  </div>
 </template>
 
 <script>
-import { toRaw } from '@common/utils/vueTools'
+import { ref, computed, onMounted, toRaw } from '@common/utils/vueTools'
+import { invoke } from '@tauri-apps/api/core'
+import { showToast } from '@renderer/utils/toast'
 // import { mergeSetting } from '@common/utils'
 // import { base as eventBaseName } from '@renderer/event/names'
 // import { defaultList, loveList, userLists } from '@renderer/core/share/list'
@@ -38,16 +72,30 @@ import {
 import { dialog } from '@renderer/plugins/Dialog'
 import useImportTip from '@renderer/utils/compositions/useImportTip'
 import { useI18n } from '@renderer/plugins/i18n'
-import { getListMusics, overwriteListFull, overwriteListMusics } from '@renderer/store/list/action'
+import { getListMusics, getUserLists, overwriteListFull, overwriteListMusics } from '@renderer/store/list/action'
+import {
+  initLibraryData,
+  overwriteLibraryAlbums,
+  overwriteLibraryArtists,
+  runLegacyLibraryMigration,
+  savedAlbums,
+  savedArtists,
+} from '@renderer/store/library'
 import { LIST_IDS } from '@common/constants'
 import { defaultList, loveList, userLists } from '@renderer/store/list/state'
 import { appSetting, updateSetting } from '@renderer/store/setting'
 import migrateSetting from '@common/utils/migrateSetting'
 import { stripAppleMusicCredentials } from '@renderer/utils/lyricSettings'
+import SettingSection from './shared/SettingSection.vue'
+import SettingRow from './shared/SettingRow.vue'
 
 
 export default {
   name: 'SettingUpdate',
+  components: {
+    SettingSection,
+    SettingRow,
+  },
   setup() {
     const t = useI18n()
     // const setting = useRefGetter('setting')
@@ -68,12 +116,23 @@ export default {
       return lists
     }
 
+    // 保留歌单的扩展元数据（旧版备份没有这些字段，此时返回空对象）
+    const pickListMeta = (list) => {
+      const meta = {}
+      for (const key of ['kind', 'coverUrl', 'description', 'creator', 'createdAt', 'updatedAt']) {
+        if (list[key] !== undefined) meta[key] = list[key]
+      }
+      return meta
+    }
+
     const importOldListData = async(lists) => {
       const allLists = await getAllLists()
       for (const list of lists) {
         try {
+          const listMeta = pickListMeta(list)
           const targetList = allLists.find(l => l.id == list.id)
           if (targetList) {
+            Object.assign(targetList, listMeta)
             targetList.list = filterMusicList(list.list.map(m => toNewMusicInfo(m)))
           } else {
             allLists.push({
@@ -83,6 +142,7 @@ export default {
               source: list.source,
               sourceListId: list.sourceListId,
               locationUpdateTime: list.locationUpdateTime ?? null,
+              ...listMeta,
             })
           }
         } catch (err) {
@@ -97,8 +157,10 @@ export default {
       const allLists = await getAllLists()
       for (const list of lists) {
         try {
+          const listMeta = pickListMeta(list)
           const targetList = allLists.find(l => l.id == list.id)
           if (targetList) {
+            Object.assign(targetList, listMeta)
             targetList.list = filterMusicList(list.list).map(m => fixNewMusicInfoQuality(m))
           } else {
             allLists.push({
@@ -108,6 +170,7 @@ export default {
               source: list.source,
               sourceListId: list.sourceListId,
               locationUpdateTime: list.locationUpdateTime ?? null,
+              ...listMeta,
             })
           }
         } catch (err) {
@@ -130,6 +193,12 @@ export default {
     }
 
 
+    // 备份恢复后重新加载用户列表与音乐库状态
+    const reloadLibraryAfterImport = async() => {
+      window.lxData.userLists = await getUserLists()
+      await initLibraryData()
+    }
+
     const importAllData = async(path) => {
       let allData
       try {
@@ -144,11 +213,24 @@ export default {
           if (allData.defaultList) await overwriteListMusics({ listId: LIST_IDS.DEFAULT, musicInfos: filterMusicList(allData.defaultList.list.map(m => toNewMusicInfo(m))) })
           else await importOldListData(allData.playList)
           importOldSettingData(allData.setting)
+          // 旧版备份没有音乐库实体数据，导入后触发一次强制迁移
+          await runLegacyLibraryMigration(true)
+          await reloadLibraryAfterImport()
           break
-        case 'allData_v2':
+        case 'allData_v2': {
           await importNewListData(allData.playList)
           importNewSettingData(allData.setting)
+          const hasLibraryAlbums = Array.isArray(allData.libraryAlbums)
+          const hasLibraryArtists = Array.isArray(allData.libraryArtists)
+          if (hasLibraryAlbums) await overwriteLibraryAlbums(allData.libraryAlbums)
+          if (hasLibraryArtists) await overwriteLibraryArtists(allData.libraryArtists)
+          if (!hasLibraryAlbums && !hasLibraryArtists) {
+            // 旧版 v2 备份（不含音乐库实体）：强制迁移并刷新列表与音乐库状态
+            await runLegacyLibraryMigration(true)
+            await reloadLibraryAfterImport()
+          }
           break
+        }
         default: { showImportTip(allData.type) }
       }
     }
@@ -178,6 +260,8 @@ export default {
         type: 'allData_v2',
         setting: stripAppleMusicCredentials(appSetting),
         playList: await getAllLists(),
+        libraryAlbums: toRaw(savedAlbums.value),
+        libraryArtists: toRaw(savedArtists.value),
       }
       void window.lx.worker.main.saveLxConfigFile(path, allData)
     }
@@ -364,6 +448,75 @@ export default {
       }
     }
 
+    const legacyInfo = ref(null)
+    const legacyDetecting = ref(false)
+    const legacyImporting = ref(false)
+
+    const legacyStatusText = computed(() => {
+      if (legacyDetecting.value) return '正在检测原版 LX Music 数据库...'
+      const info = legacyInfo.value
+      if (!info?.found) return '未在默认位置检测到原版 LX Music 数据库，可手动选择 lx.data.db'
+      return `检测到原版 LX Music 数据库 — 喜欢 ${info.loveCount} 首 · 歌单 ${info.userListCount} 个 · 共 ${info.totalTracks} 首`
+    })
+
+    const detectLegacy = async(customPath, silent = false) => {
+      legacyDetecting.value = true
+      try {
+        legacyInfo.value = await invoke('detect_legacy_lx_data', { customPath })
+      } catch (error) {
+        legacyInfo.value = null
+        if (!silent) showToast(`检测原版 LX Music 数据失败：${error instanceof Error ? error.message : String(error)}`)
+      } finally {
+        legacyDetecting.value = false
+      }
+    }
+    const handleDetectLegacyDefault = () => {
+      void detectLegacy(null)
+    }
+    const handleChooseLegacyDb = () => {
+      void showSelectDialog({
+        title: '选择原版 lx.data.db',
+        properties: ['openFile'],
+        filters: [{ name: 'LX Database', extensions: ['db'] }],
+      }).then(result => {
+        if (result.canceled || !result.filePaths.length) return
+        void detectLegacy(result.filePaths[0])
+      })
+    }
+
+    const importLegacyData = async(customPath) => {
+      legacyImporting.value = true
+      try {
+        const report = await invoke('import_legacy_lx_data', { customPath })
+        await Promise.all([
+          getUserLists(),
+          getListMusics(LIST_IDS.LOVE, true),
+          initLibraryData(),
+        ])
+        showToast(`已导入喜欢 ${report.importedLoveTracks} 首、歌单 ${report.importedUserLists} 个（跳过重复 ${report.skippedDuplicates} 首）`, 3000)
+      } catch (error) {
+        showToast(`导入原版 LX Music 数据失败：${error instanceof Error ? error.message : String(error)}`, 3000)
+      } finally {
+        legacyImporting.value = false
+      }
+    }
+    const handleImportLegacyDb = () => {
+      if (!legacyInfo.value?.found || legacyImporting.value) return
+      const customPath = legacyInfo.value.dbPath
+      void dialog.confirm({
+        message: '将从原版 LX Music 只读导入「我喜欢」与自定义歌单，按曲目 ID 自动去重，原版数据不会被修改。是否继续？',
+        cancelButtonText: t('cancel_button_text'),
+        confirmButtonText: t('confirm_button_text'),
+      }).then(confirm => {
+        if (!confirm) return
+        void importLegacyData(customPath)
+      })
+    }
+
+    onMounted(() => {
+      void detectLegacy(null, true)
+    })
+
     // window.eventHub.on(eventBaseName.set_config, handleUpdateSetting)
 
     // onBeforeUnmount(() => {
@@ -380,13 +533,42 @@ export default {
       handleImportAllData,
       handleExportPlayListToText,
       handleExportPlayListToCsv,
+      legacyInfo,
+      legacyDetecting,
+      legacyImporting,
+      legacyStatusText,
+      handleDetectLegacyDefault,
+      handleChooseLegacyDb,
+      handleImportLegacyDb,
     }
   },
 }
 </script>
 
 <style lang="less" module>
+.btnGroup {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .savePath {
   font-size: 12px;
+}
+
+.legacyStatus {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-font);
+  word-break: break-word;
+}
+
+.legacyPath {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--color-font-label);
+  word-break: break-all;
 }
 </style>

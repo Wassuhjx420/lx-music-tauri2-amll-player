@@ -3,23 +3,17 @@
     <ul>
       <li v-if="page == 1" :class="$style.disabled">
         <span>
-          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 451.846 451.847" space="preserve">
-            <use xlink:href="#icon-left" />
-          </svg>
+          <ChevronLeft :size="14" :stroke-width="2.1" aria-hidden="true" />
         </span>
       </li>
       <li v-else>
         <button type="button" :aria-label="$t('pagination__prev')" @click="handleClick(page - 1)">
-          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 451.846 451.847" space="preserve">
-            <use xlink:href="#icon-left" />
-          </svg>
+          <ChevronLeft :size="14" :stroke-width="2.1" aria-hidden="true" />
         </button>
       </li>
       <li v-if="maxPage > btnLength && page > pageEvg+1" :class="$style.first">
         <button type="button" :aria-label="$t('pagination__page', { num: 1 })" @click="handleClick(1)">
-          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 451.846 451.847" space="preserve">
-            <use xlink:href="#icon-first" />
-          </svg>
+          <ChevronsLeft :size="14" :stroke-width="2.1" aria-hidden="true" />
         </button>
       </li>
       <li v-for="p in pages" :key="p" :class="{[$style.active] : p == page}">
@@ -28,22 +22,17 @@
       </li>
       <li v-if="maxPage > btnLength && maxPage - page > pageEvg" :class="$style.last">
         <button type="button" :aria-label="$t('pagination__page', { num: maxPage })" @click="handleClick(maxPage)">
-          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 451.846 451.847" space="preserve">
-            <use xlink:href="#icon-last" />
-          </svg>
+          <ChevronsRight :size="14" :stroke-width="2.1" aria-hidden="true" />
         </button>
       </li>
       <li v-if="page == maxPage" :class="$style.disabled">
         <span>
-          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 451.846 451.847" space="preserve">
-            <use xlink:href="#icon-right" />
-          </svg></span>
+          <ChevronRight :size="14" :stroke-width="2.1" aria-hidden="true" />
+        </span>
       </li>
       <li v-else>
         <button type="button" :aria-label="$t('pagination__next')" @click="handleClick(page + 1)">
-          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 451.846 451.847" space="preserve">
-            <use xlink:href="#icon-right" />
-          </svg>
+          <ChevronRight :size="14" :stroke-width="2.1" aria-hidden="true" />
         </button>
       </li>
     </ul>
@@ -52,8 +41,15 @@
 
 <script>
 import { computed } from '@common/utils/vueTools'
+import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from '@lucide/vue'
 
 export default {
+  components: {
+    ChevronLeft,
+    ChevronRight,
+    ChevronsLeft,
+    ChevronsRight,
+  },
   props: {
     count: {
       type: Number,
@@ -110,10 +106,11 @@ export default {
 
 .pagination {
   display: inline-block;
-  background-color: var(--color-button-background);
+  background-color: var(--ym-surface);
+  border: 1px solid var(--ym-line);
   border-radius: @radius-pill;
-  padding: 3px 6px;
-  box-shadow: inset 0 0.5px 0 0 rgba(255, 255, 255, 0.2), 0 1px 3px rgba(0, 0, 0, 0.05);
+  padding: 4px 6px;
+  box-shadow: none;
 
   ul {
     display: flex;
@@ -125,11 +122,6 @@ export default {
       line-height: 1;
       display: flex;
 
-      svg {
-        height: 12px;
-        width: 12px;
-      }
-
       span,
       button {
         display: inline-flex;
@@ -139,9 +131,9 @@ export default {
         height: 28px;
         padding: 0 8px;
         border-radius: @radius-pill;
-        color: var(--color-button-font);
+        color: var(--color-font);
         font-size: 13px;
-        font-weight: 500;
+        font-weight: 600;
         box-sizing: border-box;
         user-select: none;
         .mixin-tabular-nums();
@@ -149,10 +141,9 @@ export default {
 
       &.active {
         span {
-          background-color: var(--color-primary-alpha-800);
-          color: var(--color-primary);
+          background-color: var(--color-primary);
+          color: var(--ym-accent-ink, #fff);
           font-weight: 600;
-          box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.3);
         }
       }
 
@@ -161,15 +152,15 @@ export default {
         border: none;
         cursor: pointer;
         outline: none;
-        transition: background-color @transition-fast, transform @spring-press;
+        transition: background-color @transition-fast, color @transition-fast;
 
         &:hover {
-          background-color: var(--color-button-background-hover);
+          background-color: var(--ui-hover-surface);
+          color: var(--color-primary);
         }
 
         &:active {
-          transform: scale(0.9);
-          background-color: var(--color-button-background-active);
+          background-color: var(--ui-active-surface);
         }
       }
 

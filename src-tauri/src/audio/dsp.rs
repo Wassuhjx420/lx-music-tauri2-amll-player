@@ -257,7 +257,50 @@ impl FftConvolver {
         self.active = false;
         self.ir_spectra = [Vec::new(), Vec::new()];
         self.fdl = [Vec::new(), Vec::new()];
+        self.out_queue = Vec::new();
+        self.out_queue.shrink_to_fit();
         self.reset();
+        self.shrink_unused_buffers();
+    }
+
+    /// Releases large convolution buffers when the convolver is inactive.
+    /// Safe to call at any time; active convolution data is left untouched so
+    /// audio quality and latency are unaffected.
+    pub fn shrink_unused_buffers(&mut self) {
+        if self.active {
+            return;
+        }
+        self.ir_spectra = [Vec::new(), Vec::new()];
+        self.fdl = [Vec::new(), Vec::new()];
+        self.out_queue = Vec::new();
+        self.out_queue.shrink_to_fit();
+        for ch in 0..2 {
+            self.in_buf[ch] = Vec::new();
+            self.overlap[ch] = Vec::new();
+        }
+        self.time_scratch = Vec::new();
+        self.accum_scratch = Vec::new();
+        self.in_fill = 0;
+        self.fdl_head = 0;
+    }
+
+    /// Re-allocates the fixed-size work buffers that `shrink_unused_buffers`
+    /// releases while inactive.
+    fn ensure_buffers(&mut self) {
+        for ch in 0..2 {
+            if self.in_buf[ch].len() != CONV_BLOCK {
+                self.in_buf[ch] = vec![0.0; CONV_BLOCK];
+            }
+            if self.overlap[ch].len() != CONV_BLOCK {
+                self.overlap[ch] = vec![0.0; CONV_BLOCK];
+            }
+        }
+        if self.time_scratch.len() != CONV_FFT {
+            self.time_scratch = vec![Complex32::new(0.0, 0.0); CONV_FFT];
+        }
+        if self.accum_scratch.len() != CONV_FFT {
+            self.accum_scratch = vec![Complex32::new(0.0, 0.0); CONV_FFT];
+        }
     }
 
     pub fn set_gains(&mut self, main_gain: f32, send_gain: f32) {
@@ -378,6 +421,7 @@ impl FftConvolver {
 
         let num_parts = ir_ch[0].len().div_ceil(CONV_BLOCK).max(1);
         let scale = 1.0 / (CONV_FFT as f32);
+        self.ensure_buffers();
         for ch in 0..2 {
             self.ir_spectra[ch].clear();
             self.fdl[ch].clear();
@@ -392,6 +436,9 @@ impl FftConvolver {
                 self.ir_spectra[ch].push(self.time_scratch.clone());
                 self.fdl[ch].push(vec![Complex32::new(0.0, 0.0); CONV_FFT]);
             }
+            // Release capacity left over from a previously longer IR.
+            self.ir_spectra[ch].shrink_to_fit();
+            self.fdl[ch].shrink_to_fit();
         }
         self.reset();
         self.active = true;

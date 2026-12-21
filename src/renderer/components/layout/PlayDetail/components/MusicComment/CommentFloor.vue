@@ -4,29 +4,30 @@ div(:class="$style.container")
     li(v-for="item in comments" :key="item.id" :class="$style.listItem")
       div(:class="$style.content")
         div(:class="$style.left")
-          img( :class="$style.avatar" :src="item.avatar || commentDefImg" @error="handleUserImg")
+          img(:class="$style.avatar" :src="item.avatar || commentDefImg" decoding="async" @error="handleUserImg")
         div(:class="$style.right")
           div(:class="$style.info")
-            div(:class="$style.baseInfo")
-              div.select(:class="$style.name") {{ item.userName }}
-              div(:class="$style.metaInfo")
-                time(v-if="item.timeStr" :class="$style.label") {{ timeFormat(item.timeStr) }}
-                div(v-if="item.location" :class="$style.label") {{ $t('comment__location', { location: item.location }) }}
-            div(v-if="item.likedCount != null" :class="$style.likes")
-              svg(:class="$style.likesIcon" version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512" space="preserve")
-                use(xlink:href="#icon-thumbs-up")
-              | {{ item.likedCount }}
+            div.select(:class="$style.name") {{ item.userName }}
+            time(v-if="item.timeStr" :class="$style.label") {{ timeFormat(item.timeStr) }}
+            span(v-if="item.location" :class="$style.label") {{ $t('comment__location', { location: item.location }) }}
           p.select(:class="$style.comment_text") {{ item.text }}
           div(v-if="item.images?.length" :class="$style.comment_images")
             img(v-for="(url, index) in item.images" :key="index" :src="url" loading="lazy" decoding="async")
-      comment-floor(v-if="item.reply && item.reply.length" :class="$style.reply_floor" :comments="item.reply")
+          div(v-if="item.likedCount != null" :class="$style.likes")
+            ThumbsUp(:size="12" :stroke-width="2" :class="$style.likesIcon" aria-hidden="true")
+            span {{ item.likedCount }}
+          comment-floor(v-if="item.reply && item.reply.length" :class="$style.reply_floor" :comments="item.reply")
 </template>
 
 <script>
+import { ThumbsUp } from '@lucide/vue'
 import commentDefImg from '@renderer/assets/images/defaultUser.jpg'
 
 export default {
   name: 'CommentFloor',
+  components: {
+    ThumbsUp,
+  },
   props: {
     comments: {
       type: Array,
@@ -43,7 +44,6 @@ export default {
   methods: {
     timeFormat(time) {
       return time
-      // return formatTime(new Date(time), true)
     },
     handleUserImg(event) {
       event.target.src = this.commentDefImg
@@ -55,119 +55,122 @@ export default {
 <style lang="less" module>
 @import '@renderer/assets/styles/layout.less';
 
-@padding: 15px;
-
-// .container {
-
-// }
+.container {
+  width: 100%;
+}
 
 .listItem {
-  border-bottom: 1px dashed var(--color-primary-alpha-700);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+
+  &:last-child {
+    border-bottom: none;
+  }
 }
 
 .content {
-  padding: 12px 0;
-  font-size: 13px;
-  color: var(--color-font);
+  padding: 14px 0;
+  font-size: 13.5px;
+  color: rgba(255, 255, 255, 0.9);
   display: flex;
+  align-items: flex-start;
+  gap: 12px;
 }
+
 .left {
   flex: none;
+  padding-top: 2px;
 }
+
 .avatar {
-  width: 40px;
-  border-radius: 4px;
-  box-shadow: 0 0 2px rgba(0, 0, 0, .15);
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+  background: rgba(255, 255, 255, 0.12);
 }
+
 .right {
-  flex: auto;
+  flex: 1 1 auto;
   min-width: 0;
-  margin-left: 10px;
 }
 
 .info {
   display: flex;
-  flex-flow: row nowrap;
-  gap: 15px;
-  width: 100%;
-  height: 40px;
-  line-height: 1.3;
-  color: var(--color-450);
+  flex-flow: row wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  line-height: 1.35;
 }
-.baseInfo {
-  height: 100%;
-  flex: auto;
-  display: flex;
-  min-width: 0;
-  flex-flow: column nowrap;
-  justify-content: space-evenly;
-}
-.metaInfo {
-  display: flex;
-  flex-flow: row nowrap;
-  min-width: 0;
-  gap: 10px;
-  overflow: hidden;
-}
+
 .name {
   flex: 0 1 auto;
   min-width: 0;
   .mixin-ellipsis-1();
-  color: var(--color-650);
+  font-size: 13px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.96);
 }
+
 .label {
   flex: none;
   font-size: 12px;
-  // margin-left: 5px;
+  color: rgba(255, 255, 255, 0.48);
 }
-.likes {
-  flex: none;
-  font-size: 11px;
-  text-align: right;
-  padding-top: 3px;
-  align-self: flex-start;
-}
-.likesIcon {
-  width: 12px;
-  height: 12px;
-  margin-right: 3px;
-  color: var(--color-primary-alpha-500);
-}
+
 .comment_text {
-  text-align: justify;
-  font-size: 14px;
-  line-height: 1.5;
-  word-break: break-all;
+  margin: 5px 0 0;
+  font-size: 13.5px;
+  line-height: 1.58;
+  color: rgba(255, 255, 255, 0.86);
+  word-break: break-word;
   overflow-wrap: break-word;
   white-space: pre-wrap;
 }
+
 .comment_images {
   display: flex;
   flex-flow: row wrap;
-  gap: 5px;
-  margin-top: 5px;
+  gap: 8px;
+  margin-top: 8px;
 
   img {
-    max-width: 240px;
+    max-width: 220px;
+    border-radius: 8px;
   }
+}
+
+.likes {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 7px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.5);
+  font-variant-numeric: tabular-nums;
+}
+
+.likesIcon {
+  flex: none;
+  opacity: 0.82;
 }
 
 .reply_floor {
-  padding: 0 0 0 @padding;
-  margin-left: @padding * 2;
-  border-radius: .5rem;
-  &:last-child {
-    margin-bottom: 12px;
-  }
-  .listItem:last-child {
+  margin-top: 10px;
+  padding-left: 12px;
+  border-left: 2px solid rgba(255, 255, 255, 0.22);
+
+  .listItem {
     border-bottom: none;
   }
-  .right {
-    margin-right: 10px;
+
+  .content {
+    padding: 6px 0;
   }
 
-  background-color: var(--color-primary-light-500-alpha-700);
+  .avatar {
+    width: 24px;
+    height: 24px;
+  }
 }
-
-
 </style>

@@ -1,43 +1,63 @@
-<template lang="pug">
-dt#sync
-  | {{ $t('setting__sync') }}
-  button(class="help-btn" :aria-label="$t('setting__sync_tip')" @click="openUrl('https://lyswhut.github.io/lx-music-doc/desktop/faq/sync')")
-    svg-icon(name="help-circle-outline")
-dd
-  base-checkbox(id="setting_sync_enable" :model-value="appSetting['sync.enable']" :label="$t('setting__sync_enable')" @update:model-value="updateSetting({ 'sync.enable': $event })")
+<template>
+  <div>
+    <SettingSection>
+      <SettingRow
+        :label="$t('setting__sync_enable')"
+        :tip="$t('setting__sync_tip')"
+      >
+        <base-switch
+          id="setting_sync_enable"
+          :model-value="appSetting['sync.enable']"
+          @update:model-value="updateSetting({ 'sync.enable': $event })"
+        />
+      </SettingRow>
+      <SettingRow id="sync_mode" :label="$t('setting__sync_mode')" :disabled="sync.enable">
+        <base-segmented
+          :model-value="appSetting['sync.mode']"
+          :list="syncModes"
+          :disabled="sync.enable"
+          @update:model-value="updateSetting({ 'sync.mode': $event })"
+        />
+      </SettingRow>
+    </SettingSection>
 
-dd
-  h3#sync_mode {{ $t('setting__sync_mode') }}
-  div
-    base-checkbox.gap-left(id="setting_sync_mode_server" :disabled="sync.enable" :model-value="appSetting['sync.mode']" need value="server" :label="$t('setting__sync_mode_server')" @update:model-value="updateSetting({ 'sync.mode': $event })")
-    base-checkbox.gap-left(id="setting_sync_mode_client" :disabled="sync.enable" :model-value="appSetting['sync.mode']" need value="client" :label="$t('setting__sync_mode_client')" @update:model-value="updateSetting({ 'sync.mode': $event })")
-
-
-SyncClient(v-if="sync.mode == 'client'")
-SyncServer(v-else)
-
+    <SyncClient v-if="sync.mode == 'client'" />
+    <SyncServer v-else />
+  </div>
 </template>
 
 <script>
-// import { computed } from '@common/utils/vueTools'
+import { computed } from '@common/utils/vueTools'
 import { sync } from '@renderer/store'
 import { openUrl } from '@common/utils/electron'
+import { useI18n } from '@renderer/plugins/i18n'
 import { appSetting, updateSetting } from '@renderer/store/setting'
 import SyncServer from './SyncServer.vue'
 import SyncClient from './SyncClient.vue'
+import SettingSection from '../shared/SettingSection.vue'
+import SettingRow from '../shared/SettingRow.vue'
 
 export default {
   name: 'SettingSync',
   components: {
     SyncServer,
     SyncClient,
+    SettingSection,
+    SettingRow,
   },
   setup() {
+    const t = useI18n()
+    const syncModes = computed(() => [
+      { id: 'server', label: t('setting__sync_mode_server') },
+      { id: 'client', label: t('setting__sync_mode_client') },
+    ])
+
     return {
       appSetting,
       updateSetting,
       sync,
       openUrl,
+      syncModes,
     }
   },
 }

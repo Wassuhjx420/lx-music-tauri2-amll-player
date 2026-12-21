@@ -15,6 +15,10 @@ const defaultSetting: LX.AppSetting = {
   'common.sourceNameType': 'alias',
   'common.font': '',
   'common.fontWeight': 400,
+  'common.fontLatin': '',
+  'common.fontCjk': '',
+  'common.fontWeightLatin': 400,
+  'common.fontWeightCjk': 400,
   'common.isShowAnimation': true,
   'common.randomAnimate': false,
   'common.isAgreePact': true,
@@ -37,6 +41,7 @@ const defaultSetting: LX.AppSetting = {
   'player.preservesPitch': true,
   'player.isMaxOutputChannelCount': false,
   'player.mediaDeviceId': 'default',
+  'player.wasapiExclusive': false,
   'player.isMediaDeviceRemovedStopPlay': false,
   'player.isShowLyricTranslation': false,
   'player.isShowLyricRoma': false,
@@ -158,7 +163,7 @@ const defaultSetting: LX.AppSetting = {
   'openAPI.port': '23330',
   'openAPI.bindLan': false,
 
-  'theme.id': 'green',
+  'theme.id': 'black',
   'theme.lightId': 'green',
   'theme.darkId': 'black',
 

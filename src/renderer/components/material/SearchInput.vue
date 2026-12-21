@@ -4,9 +4,7 @@
       <div :class="$style.form">
         <div :class="$style.searchIcon">
           <slot>
-            <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 30.239 30.239" space="preserve">
-              <use xlink:href="#icon-search" />
-            </svg>
+            <Search :size="14" :stroke-width="2" aria-hidden="true" />
           </slot>
         </div>
         <input
@@ -23,11 +21,14 @@
           @keyup.arrow-up.prevent="handleKeyUp"
           @contextmenu="handleContextMenu"
         >
-        <transition enter-active-class="animated-fast zoomIn" leave-active-class="animated-fast zoomOut">
+        <transition
+          :enter-active-class="$style.clearBtnEnterActive"
+          :enter-from-class="$style.clearBtnHidden"
+          :leave-active-class="$style.clearBtnLeaveActive"
+          :leave-to-class="$style.clearBtnHidden"
+        >
           <button v-show="text" :class="$style.clearBtn" type="button" @click="handleClearList">
-            <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 24 24" space="preserve">
-              <use xlink:href="#icon-window-close" />
-            </svg>
+            <X :size="12" :stroke-width="2.2" aria-hidden="true" />
           </button>
         </transition>
       </div>
@@ -52,8 +53,13 @@
 import { clipboardReadText } from '@common/utils/electron'
 import { HOTKEY_COMMON } from '@common/hotKey'
 import { appSetting } from '@renderer/store/setting'
+import { Search, X } from '@lucide/vue'
 
 export default {
+  components: {
+    Search,
+    X,
+  },
   props: {
     placeholder: {
       type: String,
@@ -195,10 +201,10 @@ export default {
 
 .container {
   position: relative;
-  width: 35%;
-  min-width: 200px;
+  width: 44%;
+  min-width: 220px;
   max-width: 380px;
-  height: @height-toolbar * 0.58;
+  height: 34px;
   -webkit-app-region: no-drag;
 }
 
@@ -206,22 +212,29 @@ export default {
   position: relative;
   width: 100%;
   border-radius: @radius-pill;
-  transition: box-shadow @spring-snappy, background-color @transition-fast;
+  transition: box-shadow @spring-snappy, background-color @transition-fast, border-color @transition-fast;
   display: flex;
   flex-flow: column nowrap;
-  background-color: var(--color-primary-light-300-alpha-700);
+  background-color: var(--ui-card-bg);
+  border: 1px solid var(--ui-card-border);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+
+  &:hover:not(.active) {
+    border-color: var(--ui-card-border-strong);
+  }
 
   &.active {
-    background-color: var(--color-content-background);
-    box-shadow: 0 0 0 3px var(--color-primary-alpha-700), 0 3px 10px rgba(0,0,0,.1);
+    border-color: var(--color-primary);
+    background-color: var(--ui-card-bg);
+    box-shadow: 0 0 0 3px var(--color-primary-alpha-800), var(--ui-shadow-card);
   }
 
   .form {
     display: flex;
     align-items: center;
-    height: @height-toolbar * 0.58;
+    height: 32px;
     position: relative;
-    padding: 0 8px;
+    padding: 0 8px 0 11px;
     box-sizing: border-box;
 
     input {
@@ -246,22 +259,22 @@ export default {
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 20px;
-    height: 20px;
+    width: 18px;
+    height: 18px;
     color: var(--color-font-label);
     pointer-events: none;
 
     svg {
       width: 14px;
       height: 14px;
-      fill: currentColor;
+      fill: none;
     }
   }
 
   .clearBtn {
     flex: none;
     border: none;
-    background-color: transparent;
+    background-color: var(--ui-surface-muted);
     outline: none;
     cursor: pointer;
     width: 20px;
@@ -269,20 +282,20 @@ export default {
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 2px;
+    padding: 0;
     border-radius: @radius-pill;
     color: var(--color-font-label);
     transition: background-color @transition-fast, color @transition-fast;
 
     &:hover {
-      background-color: var(--color-button-background-hover);
+      background-color: var(--ui-hover-surface);
       color: var(--color-font);
     }
 
     svg {
       width: 12px;
       height: 12px;
-      fill: currentColor;
+      fill: none;
     }
   }
 
@@ -291,25 +304,24 @@ export default {
     top: 100%;
     left: 0;
     width: 100%;
-    margin-top: 6px;
-    background-color: var(--color-content-background);
-    .mixin-glass-thick();
-    .mixin-specular-border();
+    margin-top: 8px;
+    background-color: var(--ui-popover-bg);
+    border: 1px solid var(--ui-card-border);
     box-shadow: @shadow-popover;
-    border-radius: @radius-md;
-    padding: 4px;
+    border-radius: @radius-lg;
+    padding: 6px;
     box-sizing: border-box;
     font-size: 13px;
     z-index: 100;
-    max-height: 260px;
+    max-height: 280px;
     overflow-y: auto;
     animation: searchListFadeIn @spring-snappy both;
 
     li {
       cursor: pointer;
-      padding: 7px 10px;
-      border-radius: @radius-xs;
-      transition: background-color @transition-fast;
+      padding: 8px 10px;
+      border-radius: @radius-sm;
+      transition: background-color @transition-fast, color @transition-fast;
       line-height: 1.35;
       color: var(--color-font);
 
@@ -318,7 +330,7 @@ export default {
       }
 
       &.select, &:hover {
-        background-color: var(--color-primary-alpha-800);
+        background-color: var(--color-primary-alpha-900);
         color: var(--color-primary);
       }
     }
@@ -338,5 +350,24 @@ export default {
 
 .big {
   width: 100%;
+}
+
+.clearBtnEnterActive {
+  .mixin-motion-crisp();
+  transition:
+    opacity var(--motion-dur-quick) var(--motion-ease-out-cubic),
+    transform var(--motion-dur-press) var(--motion-spring-30);
+}
+
+.clearBtnLeaveActive {
+  .mixin-motion-crisp();
+  transition:
+    opacity var(--motion-dur-instant) var(--motion-ease-exit),
+    transform var(--motion-dur-instant) var(--motion-ease-exit);
+}
+
+.clearBtnHidden {
+  opacity: 0;
+  transform: scale(0.75);
 }
 </style>

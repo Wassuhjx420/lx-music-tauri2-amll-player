@@ -1,19 +1,22 @@
 <template>
   <div :class="[$style.tagList, {[$style.active]: popupVisible}]">
-    <div ref="dom_btn" :class="$style.label" @click.stop="handleShow">
+    <button ref="dom_btn" type="button" :class="$style.label" @click.stop="handleShow">
       <span>{{ tagName }}</span>
-      <div :class="$style.icon">
-        <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="100%" viewBox="0 0 451.847 451.847" space="preserve">
-          <use xlink:href="#icon-down" />
-        </svg>
-      </div>
-    </div>
+      <ChevronDown :size="14" :stroke-width="2" :class="$style.icon" aria-hidden="true" />
+    </button>
     <div :class="$style.popup" :style="popupStyle" :aria-hidden="!popupVisible" @click.stop>
       <div :class="$style.list" class="scroll">
-        <div :class="$style.tag" @click="handleToggleTag('')">{{ $t('default') }}</div>
+        <button type="button" :class="[$style.tag, { [$style.activeTag]: !props.tagId }]" @click="handleToggleTag('')">{{ $t('default') }}</button>
         <dl v-for="tagInfo in list" :key="tagInfo.name">
           <dt :class="$style.type">{{ tagInfo.name }}</dt>
-          <dd v-for="tag in tagInfo.list" :key="tag.id" :class="$style.tag" @click="handleToggleTag(tag.id)">{{ tag.name }}</dd>
+          <dd
+            v-for="tag in tagInfo.list"
+            :key="tag.id"
+            :class="[$style.tag, { [$style.activeTag]: tag.id == props.tagId }]"
+            @click="handleToggleTag(tag.id)"
+          >
+            {{ tag.name }}
+          </dd>
         </dl>
       </div>
     </div>
@@ -22,6 +25,7 @@
 
 <script setup>
 import { watch, shallowReactive, ref, onMounted, onBeforeUnmount, computed, reactive } from '@common/utils/vueTools'
+import { ChevronDown } from '@lucide/vue'
 import { setTags, getTags } from '@renderer/store/songList/action'
 import { tags } from '@renderer/store/songList/state'
 import { useRouter, useRoute } from '@common/utils/vueRouter'
@@ -120,117 +124,113 @@ onBeforeUnmount(() => {
 @import '@renderer/assets/styles/layout.less';
 
 .tagList {
-  font-size: 12px;
+  flex: none;
+  font-size: 13px;
   position: relative;
 
   &.active {
     .label {
+      border-color: var(--color-primary);
+      color: var(--color-primary);
+
       .icon {
-        svg{
-          transform: rotate(180deg);
-        }
+        transform: rotate(180deg);
       }
     }
     .popup {
       opacity: 1;
-      transform: scale(1);
+      transform: translateY(0) scale(1);
       pointer-events: initial;
     }
   }
 }
 
 .label {
-  padding: 8px 15px;
-  // background-color: var(--color-button-background);
-  transition: color @transition-normal;
-  // border-top: 2px solid @color-tab-border-bottom;
-  // border-left: 2px solid @color-tab-border-bottom;
+  height: 30px;
+  padding: 0 12px 0 14px;
+  background-color: var(--ui-card-bg);
+  border: 1px solid var(--ui-card-border);
+  border-radius: @radius-pill;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+  transition: color @transition-fast, border-color @transition-fast, background-color @transition-fast;
   box-sizing: border-box;
-  text-align: center;
-  // border-top-left-radius: 3px;
   color: var(--color-font);
+  font-size: 12.5px;
+  font-weight: 500;
   cursor: pointer;
-
-  display: flex;
-
-  span {
-    flex: auto;
-  }
-  .icon {
-    flex: none;
-    margin-left: 7px;
-    line-height: 0;
-    svg {
-      width: .8em;
-      transition: transform .2s ease;
-      transform: rotate(0);
-    }
-  }
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  outline: none;
 
   &:hover {
-    color: var(--color-primary-font-hover);
+    border-color: var(--ui-card-border-strong);
   }
-  &:active {
-    color: var(--color-primary-font-active);
-  }
+}
+
+.icon {
+  flex: none;
+  transition: transform @spring-snappy;
 }
 
 .popup {
   position: absolute;
   top: 100%;
   width: 645px;
-  left: 8px;
-  margin-top: 12px;
-  border-radius: 4px;
-  background-color: var(--color-content-background);
+  left: 0;
+  margin-top: 8px;
+  border-radius: @radius-lg;
+  background-color: var(--ui-popover-bg);
+  border: 1px solid var(--ui-card-border);
+  box-shadow: @shadow-popover;
   opacity: 0;
-  transform: scale(.95, .8);
-  transform-origin: 0 0 0;
-  transition: .25s ease;
-  transition-property: transform, opacity;
-  max-height: 250px;
-  z-index: 10;
+  transform: translateY(-4px) scale(0.98);
+  transform-origin: 0 0;
+  transition: transform @spring-snappy, opacity @transition-fast;
+  max-height: 280px;
+  z-index: 50;
   pointer-events: none;
-  filter: drop-shadow(0px 0px 4px rgba(0, 0, 0, .15));
   display: flex;
-
-  &:before {
-    content: " ";
-    position: absolute;
-    top: -6px;
-    left: 20px;
-    width: 0;
-    height: 0;
-    border-left: 8px solid transparent;
-    border-right: 8px solid transparent;
-    border-bottom: 8px solid var(--color-content-background);
-  }
+  overflow: hidden;
 }
+
 .list {
-  padding: 10px;
+  padding: 12px 14px;
   box-sizing: border-box;
-  // box-shadow: 0 0 4px rgba(0, 0, 0, .2);
+  width: 100%;
 }
 
 .type {
-  padding-top: 10px;
-  padding-bottom: 3px;
+  padding: 10px 4px 4px;
+  font-size: 11.5px;
+  font-weight: 600;
   color: var(--color-font-label);
 }
 
 .tag {
-  display: inline-block;
-  margin: 5px;
-  background-color: var(--color-button-background);
-  padding: 8px 10px;
-  border-radius: @radius-progress-border;
-  transition: background-color @transition-normal;
+  display: inline-flex;
+  align-items: center;
+  margin: 4px;
+  background-color: var(--ui-surface-muted);
+  border: 1px solid transparent;
+  padding: 5px 12px;
+  border-radius: @radius-pill;
+  font-size: 12.5px;
+  color: var(--color-font);
+  transition: background-color @transition-fast, color @transition-fast, border-color @transition-fast;
   cursor: pointer;
+
   &:hover {
-    background-color: var(--color-button-background-hover);
+    background-color: var(--ui-hover-surface);
+    color: var(--color-primary);
   }
-  &:active {
-    background-color: var(--color-button-background-active);
+
+  &.activeTag {
+    background-color: var(--color-primary);
+    color: #fff;
+    font-weight: 600;
   }
 }
 

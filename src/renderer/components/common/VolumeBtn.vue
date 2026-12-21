@@ -1,14 +1,65 @@
 <template>
-  <material-popup-btn :class="$style.btnContent">
-    <button :class="$style.btn" :aria-label="isMute ? $t('player__volume_muted') : `${$t('player__volume')}${parseInt(volume * 100)}%`" @wheel="handleWheel">
-      <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="100%" viewBox="0 0 24 24" space="preserve">
-        <use :xlink:href="icon" />
-      </svg>
+  <div
+    v-if="pill"
+    ref="pillWrapRef"
+    :class="[$style.btnContent, $style.pillWrap, { [$style.pillWrapCover]: onCover, [$style.pillWrapMuted]: isMutedEffective }]"
+    ignore-tip
+  >
+    <div
+      ref="capsuleRef"
+      :class="[
+        $style.volCapsule,
+        {
+          [$style.expanded]: isExpanded,
+          [$style.dragging]: isDragging,
+          [$style.onCover]: onCover,
+          [$style.mutedPill]: isMutedEffective,
+        },
+      ]"
+      role="slider"
+      tabindex="0"
+      ignore-tip
+      :aria-valuemin="0"
+      :aria-valuemax="100"
+      :aria-valuenow="volumePercent"
+      :aria-label="isMute ? $t('player__volume_muted') : `${$t('player__volume')}${volumePercent}%`"
+      @pointerenter="handlePointerEnter"
+      @pointerleave="handlePointerLeave"
+      @wheel.prevent="handleWheel"
+      @keydown="handleKeydown"
+    >
+      <div :class="$style.volBaseTrigger" aria-hidden="true" />
+      <div :class="[$style.volFill, { [$style.volFillSmooth]: !isDragging }]" :style="fillStyle" aria-hidden="true" />
+      <div v-if="isDragging" :class="$style.volDragLine" :style="dragLineStyle" aria-hidden="true" />
+      <span :class="[$style.volNumber, { [$style.volNumberOnFill]: onCover && effectiveVolume > 0.72 }]" aria-hidden="true">
+        {{ isMutedEffective ? '0' : volumePercent }}
+      </span>
+    </div>
+    <span :class="$style.volIconLayer" aria-hidden="true">
+      <svg-icon :name="icon" />
+    </span>
+    <span
+      v-if="onCover"
+      :class="[$style.volIconInverted, { [$style.volIconInvertedDragging]: isDragging }]"
+      :style="invertedIconClipStyle"
+      aria-hidden="true"
+    >
+      <svg-icon :name="icon" />
+    </span>
+  </div>
+  <material-popup-btn v-else :class="$style.btnContent">
+    <button
+      type="button"
+      :class="$style.btn"
+      :aria-label="isMute ? $t('player__volume_muted') : `${$t('player__volume')}${volumePercent}%`"
+      @wheel="handleWheel"
+    >
+      <svg-icon :name="icon" />
     </button>
     <template #content>
       <div :class="$style.setting">
         <div :class="$style.info">
-          <span>{{ Math.trunc(volume * 100) }}%</span>
+          <span><common-odometer-number :value="volumePercent" :overshoot="true" />%</span>
           <base-checkbox
             id="player__volume_mute"
             :model-value="isMute"
@@ -23,70 +74,399 @@
 </template>
 
 <script setup>
-import { computed } from '@common/utils/vueTools'
-// import useNextTogglePlay from '@renderer/utils/compositions/useNextTogglePlay'
-// import useToggleDesktopLyric from '@renderer/utils/compositions/useToggleDesktopLyric'
-// import { musicInfo, playMusicInfo } from '@renderer/store/player/state'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from '@common/utils/vueTools'
 import { saveVolumeIsMute } from '@renderer/store/setting'
 import { volume, isMute } from '@renderer/store/player/volume'
+import { bindDrag } from '@renderer/utils/springMotion'
+
+const CAPSULE_EXPANDED_HEIGHT = 160
+
+const props = defineProps({
+  pill: {
+    type: Boolean,
+    default: false,
+  },
+  onCover: {
+    type: Boolean,
+    default: false,
+  },
+})
+
+const capsuleRef = ref(null)
+const pillWrapRef = ref(null)
+const baseHeight = ref(props.onCover ? 56 : 64)
+const isHovered = ref(false)
+const isDragging = ref(false)
+let disposeDrag = null
+
+const isExpanded = computed(() => isHovered.value || isDragging.value)
+const effectiveVolume = computed(() => (isMute.value ? 0 : Math.min(1, Math.max(0, volume.value || 0))))
+const isMutedEffective = computed(() => isMute.value || effectiveVolume.value <= 0)
+const volumePercent = computed(() => Math.round(effectiveVolume.value * 100))
+
+const setClampedVolume = (nextVal) => {
+  const clamped = Math.round(Math.min(1, Math.max(0, nextVal)) * 100) / 100
+  if (isMute.value && clamped > 0) saveVolumeIsMute(false)
+  window.app_event.setVolume(clamped)
+}
+
+const setVolumeFromClientY = (clientY) => {
+  const el = capsuleRef.value
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  const height = isDragging.value ? CAPSULE_EXPANDED_HEIGHT : rect.height
+  if (height <= 0) return
+  const ratio = (rect.bottom - clientY) / height
+  setClampedVolume(ratio)
+}
+
+const handlePointerEnter = () => {
+  isHovered.value = true
+}
+
+const handlePointerLeave = () => {
+  isHovered.value = false
+}
 
 const handleWheel = (event) => {
-  window.app_event.setVolume(Math.round(volume.value * 100 + (-event.deltaY / 100 * 2)) / 100)
+  const delta = -event.deltaY / 600
+  setClampedVolume(effectiveVolume.value + delta)
+}
+
+const handleKeydown = (event) => {
+  if (event.key === 'ArrowUp' || event.key === 'ArrowRight') {
+    event.preventDefault()
+    setClampedVolume(effectiveVolume.value + 0.05)
+  } else if (event.key === 'ArrowDown' || event.key === 'ArrowLeft') {
+    event.preventDefault()
+    setClampedVolume(effectiveVolume.value - 0.05)
+  } else if (event.key === ' ' || event.key === 'Enter' || event.key === 'm' || event.key === 'M') {
+    event.preventDefault()
+    saveVolumeIsMute(!isMute.value)
+  }
 }
 
 const handleUpdateVolume = (val) => {
   window.app_event.setVolume(val)
 }
 
-const icon = computed(() => {
-  return isMute.value
-    ? '#icon-volume-mute-outline'
-    : volume.value == 0
-      ? '#icon-volume-off-outline'
-      : volume.value < 0.3
-        ? '#icon-volume-low-outline'
-        : volume.value < 0.7
-          ? '#icon-volume-medium-outline'
-          : '#icon-volume-high-outline'
+const setupCapsuleDrag = () => {
+  disposeDrag?.()
+  disposeDrag = null
+  if (!props.pill || !capsuleRef.value) return
+  let moved = false
+  let downClientY = 0
+  disposeDrag = bindDrag(capsuleRef.value, {
+    axis: 'y',
+    focusOnStart: false,
+    start(event) {
+      moved = false
+      downClientY = event.clientY
+      isDragging.value = true
+    },
+    move(event, delta) {
+      if (Math.abs(delta.dy) > 3) moved = true
+      if (moved) setVolumeFromClientY(event.clientY)
+    },
+    end(event, info) {
+      isDragging.value = false
+      if (!info.released) return
+      const el = capsuleRef.value
+      if (!moved && el) {
+        const rect = el.getBoundingClientRect()
+        const parentRect = el.parentElement?.getBoundingClientRect()
+        const baseHeight = parentRect?.height || 64
+        const releaseY = 'clientY' in event && typeof event.clientY === 'number' ? event.clientY : downClientY
+        if (releaseY >= rect.bottom - baseHeight) {
+          saveVolumeIsMute(!isMute.value)
+        } else {
+          setVolumeFromClientY(releaseY)
+        }
+      }
+    },
+  })
+}
+
+onMounted(() => {
+  baseHeight.value = pillWrapRef.value?.clientHeight || (props.onCover ? 56 : 64)
+  setupCapsuleDrag()
 })
 
+watch(() => [props.pill, capsuleRef.value], () => {
+  setupCapsuleDrag()
+})
+
+onBeforeUnmount(() => {
+  disposeDrag?.()
+  disposeDrag = null
+})
+
+const fillStyle = computed(() => ({
+  transform: `scale3d(1, ${effectiveVolume.value.toFixed(4)}, 1)`,
+}))
+
+const dragLineStyle = computed(() => {
+  const h = capsuleRef.value?.clientHeight || CAPSULE_EXPANDED_HEIGHT
+  return {
+    transform: `translate3d(0, ${(-effectiveVolume.value * h).toFixed(1)}px, 0)`,
+  }
+})
+
+const invertedIconClipStyle = computed(() => {
+  const baseH = pillWrapRef.value?.clientHeight || baseHeight.value
+  const targetH = isExpanded.value ? CAPSULE_EXPANDED_HEIGHT : baseH
+  const fillH = targetH * effectiveVolume.value
+  const topInset = Math.max(0, baseH - fillH)
+  return {
+    clipPath: `inset(${topInset.toFixed(2)}px 0 0 0)`,
+  }
+})
+
+const icon = computed(() => {
+  return isMute.value
+    ? 'volume-mute-outline'
+    : volume.value == 0
+      ? 'volume-off-outline'
+      : volume.value < 0.3
+        ? 'volume-low-outline'
+        : volume.value < 0.7
+          ? 'volume-medium-outline'
+          : 'volume-high-outline'
+})
 </script>
 
 <style lang="less" module>
 @import '@renderer/assets/styles/layout.less';
+
 .btnContent {
   flex: none;
-  height: 100%;
+  display: inline-flex;
+  align-items: center;
+
+  &.pillWrap {
+    position: relative;
+    width: var(--ym-dock-pill-width, 3.25rem);
+    height: var(--ym-dock-height, 4rem);
+    border-radius: var(--ym-dock-radius, @radius-dock);
+    box-shadow: var(--ui-shadow-playbar);
+    z-index: 6;
+  }
+
+  &.pillWrapCover {
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  }
+}
+
+.volBaseTrigger {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--ym-dock-height, 4rem);
+  z-index: 4;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.volCapsule {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  z-index: 1;
+  height: var(--ym-dock-height, 4rem);
+  border-radius: var(--ym-dock-radius, @radius-dock);
+  background-color: var(--ym-floating);
+  color: var(--ym-ink);
+  overflow: hidden;
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+  outline: none;
+  pointer-events: none;
+  contain: layout style paint;
+  backface-visibility: hidden;
+  transition:
+    height var(--motion-dur-seg) var(--motion-spring-12),
+    background-color var(--motion-dur-fast-xs) ease;
+
+  &.expanded {
+    pointer-events: auto;
+    height: 160px;
+    background-color: var(--ym-surface);
+    box-shadow: var(--ui-shadow-playbar);
+  }
+
+  &:focus-visible {
+    box-shadow:
+      inset 0 0 0 2px var(--color-primary-alpha-600),
+      var(--ui-shadow-playbar);
+  }
+
+  &.dragging {
+    cursor: ns-resize;
+  }
+
+  &.mutedPill {
+    color: var(--ym-muted);
+  }
+
+  &.onCover {
+    background-color: var(--pd-dock-pill, rgba(255, 255, 255, 0.14));
+    color: #ffffff;
+
+    &.expanded {
+      background-color: var(--pd-dock-pill-hover, rgba(255, 255, 255, 0.22));
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    }
+
+    .volFill {
+      background-color: rgba(255, 255, 255, 0.92);
+    }
+
+    .volNumber {
+      color: rgba(255, 255, 255, 0.86);
+
+      &.volNumberOnFill {
+        color: #101014;
+      }
+    }
+  }
+}
+
+:global(html.theme-dark) .volCapsule:not(.onCover).expanded {
+  background-color: var(--ym-raised);
+}
+
+.volFill {
+  position: absolute;
+  inset: 0;
+  transform-origin: center bottom;
+  background-color: var(--ym-glass-raised);
+  pointer-events: none;
+  backface-visibility: hidden;
+  z-index: 0;
+
+  &.volFillSmooth {
+    transition: transform var(--motion-dur-micro) ease, background-color var(--motion-dur-fast-xs) ease;
+  }
+}
+
+.volDragLine {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 1px;
+  background-color: var(--color-primary);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.volNumber {
+  position: absolute;
+  top: 14px;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1;
+  color: var(--ym-muted);
+  .mixin-tabular-nums();
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(0, 6px, 0);
+  transition:
+    opacity var(--motion-dur-micro) ease,
+    transform var(--motion-dur-micro) ease,
+    color var(--motion-dur-fast-xs) ease;
+
+  .expanded & {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    transition:
+      opacity var(--motion-dur-quick) var(--motion-ease-out-cubic) 85ms,
+      transform var(--motion-dur-quick) var(--motion-ease-out-cubic) 85ms,
+      color var(--motion-dur-fast-xs) ease;
+  }
+}
+
+.volIconLayer,
+.volIconInverted {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  transform: translate3d(0, 0, 0);
+
+  svg {
+    width: 20px;
+    height: 20px;
+  }
+}
+
+.volIconLayer {
+  z-index: 2;
+  color: var(--ym-ink);
+}
+
+.pillWrapMuted .volIconLayer {
+  color: var(--ym-muted);
+}
+
+.pillWrapCover .volIconLayer {
+  color: #ffffff;
+}
+
+.volIconInverted {
+  z-index: 3;
+  color: #101014;
+  transition: clip-path var(--motion-dur-seg) var(--motion-spring-12);
+
+  &.volIconInvertedDragging {
+    transition: none;
+  }
 }
 
 .btn {
   position: relative;
-  // color: var(--color-button-font);
+  color: var(--color-font);
+  opacity: .75;
   justify-content: center;
   align-items: center;
-  transition: color @transition-normal;
+  transition:
+    color var(--motion-dur-fast-xs) ease,
+    opacity var(--motion-dur-fast-xs) ease,
+    background-color var(--motion-dur-fast-xs) ease,
+    transform var(--motion-dur-press) var(--motion-spring-30);
+  .mixin-motion-crisp();
+  .mixin-press-active(0.92);
   cursor: pointer;
   background-color: transparent;
   border: none;
-  width: 24px;
+  width: 30px;
+  height: 30px;
+  border-radius: @radius-sm;
   display: flex;
-  flex-flow: column nowrap;
   padding: 0;
+  outline: none;
 
   svg {
-    transition: opacity @transition-fast;
-    opacity: .6;
-    filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.2));
+    width: 17px;
+    height: 17px;
   }
   &:hover {
-    svg {
-      opacity: .9;
-    }
+    opacity: 1;
+    background-color: var(--ui-hover-surface);
   }
   &:active {
-    svg {
-      opacity: 1;
-    }
+    opacity: 1;
+    background-color: var(--ui-active-surface);
   }
 }
 
@@ -95,7 +475,7 @@ const icon = computed(() => {
   flex-flow: column nowrap;
   padding: 2px 3px;
   gap: 8px;
-  width: 140px;
+  width: 148px;
 }
 
 .info {
@@ -112,5 +492,4 @@ const icon = computed(() => {
 .slider {
   width: 100%;
 }
-
 </style>

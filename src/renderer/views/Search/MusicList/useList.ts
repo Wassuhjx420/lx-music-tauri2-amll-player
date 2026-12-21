@@ -1,7 +1,7 @@
 import { LIST_IDS } from '@common/constants'
 import { ref } from '@common/utils/vueTools'
 import { playList } from '@renderer/core/player/action'
-import { getListMusics, addListMusics } from '@renderer/store/list/action'
+import { setTempList } from '@renderer/store/list/action'
 import { addHistoryWord } from '@renderer/store/search/action'
 // import { useI18n } from '@renderer/plugins/i18n'
 // import { } from '@renderer/store/search/state'
@@ -36,15 +36,13 @@ export default () => {
   }
 
   const handlePlayList = async(index: number) => {
-    let targetSong = listInfo.value.list[index]
+    const targetSong = listInfo.value.list[index]
+    if (!targetSong) return
 
     if (!assertApiSupport(targetSong.source)) return
 
-    await addListMusics(LIST_IDS.DEFAULT, [targetSong])
-
-    const defaultListMusics = await getListMusics(LIST_IDS.DEFAULT)
-    let targetIndex = defaultListMusics.findIndex(s => s.id === targetSong.id)
-    if (targetIndex > -1) playList(LIST_IDS.DEFAULT, targetIndex)
+    await setTempList('online__search', [...listInfo.value.list] as LX.Music.MusicInfoOnline[])
+    playList(LIST_IDS.TEMP, index)
   }
 
   return {

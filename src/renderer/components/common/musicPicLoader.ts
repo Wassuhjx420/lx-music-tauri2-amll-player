@@ -12,11 +12,11 @@ import { onForegroundMemoryTrim, onWindowDeepSleep } from '@renderer/core/window
 
 type PicTarget = LX.Music.MusicInfo | LX.Download.ListItem
 
-const MAX_CONCURRENT = 4
+const MAX_CONCURRENT = 10
 const PERSIST_FLUSH_DELAY = 1000
 const PERSIST_MAX_BATCH = 100
-const MAX_URL_CACHE = 150
-const FOREGROUND_URL_CACHE_KEEP = 60
+const MAX_URL_CACHE = 2400
+const FOREGROUND_URL_CACHE_KEEP = 1200
 const DEEP_SLEEP_URL_CACHE_KEEP = 8
 const MAX_DATA_URI_CACHE = 10
 
@@ -85,6 +85,28 @@ onForegroundMemoryTrim(() => {
 
 const queue: Array<() => void> = []
 let running = 0
+
+/**
+ * 列表/卡片缩略图地址转换（仅影响展示，不改写原始 meta.picUrl）。
+ * 对支持尺寸裁剪参数的 CDN（网易云 / QQ 音乐 / 酷狗）请求小图以加快下载与解码。
+ */
+export const toThumbPicUrl = (url: string, size = 150): string => {
+  if (!url || !/^https?:\/\//.test(url)) return url
+  if (/^https?:\/\/p\d+\.music\.126\.net\//.test(url)) {
+    if (/param=\d+y\d+/.test(url)) return url.replace(/param=\d+y\d+/, `param=${size}y${size}`)
+    return url.includes('?') ? url : `${url}?param=${size}y${size}`
+  }
+  if (/^https?:\/\/y\.gtimg\.cn\/music\/photo_new\/T00[12]R\d+x\d+M000/.test(url)) {
+    return url.replace(/R\d+x\d+M000/, `R${size}x${size}M000`)
+  }
+  if (/^https?:\/\/imge\.kugou\.com\/stdmusic\/(?:\{size\}|\d+)\//.test(url)) {
+    const bucket = size <= 150 ? '150' : size <= 240 ? '240' : '400'
+    return url.replace(/^https?:\/\/imge\.kugou\.com\/stdmusic\/(?:\{size\}|\d+)\//, match => {
+      return match.replace(/(?:\{size\}|\d+)\/$/, `${bucket}/`)
+    })
+  }
+  return url
+}
 
 const isDownloadItem = (musicInfo: PicTarget): musicInfo is LX.Download.ListItem => 'progress' in musicInfo
 
@@ -182,7 +204,11 @@ export const loadPic = async(musicInfo: PicTarget, listId?: string | null): Prom
     queue.push(() => {
       resolvePic(musicInfo).then(pic => {
         setPicToCache(key, pic)
-        if (pic && listId) persist(musicInfo, listId, pic)
+        if (pic && !isDownloadItem(musicInfo) && musicInfo.source != 'local' && /^https?:\/\//.test(pic)) {
+          // 线上列表未传 listId 时也写回内存字段，避免虚拟列表滚出卸载后再因缓存淘汰重新请求
+          musicInfo.meta.picUrl = pic
+          if (listId) persist(musicInfo, listId, pic)
+        }
         resolve(pic)
       }).catch(() => {
         setPicToCache(key, null)

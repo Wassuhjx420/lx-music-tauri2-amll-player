@@ -1,5 +1,12 @@
 <template>
-  <div ref="dom_btn" :class="$style.content" @click="handleShowPopup" @mouseenter="handlMsEnter" @mouseleave="handlMsLeave">
+  <div
+    ref="dom_btn"
+    :class="$style.content"
+    :data-popup-open="visible ? 'true' : undefined"
+    @click="handleShowPopup"
+    @mouseenter="handlMsEnter"
+    @mouseleave="handlMsLeave"
+  >
     <slot />
     <base-popup v-model:visible="visible" :btn-el="dom_btn" @mouseenter="handlMsEnter" @mouseleave="handlMsLeave">
       <slot name="content" />
@@ -12,6 +19,12 @@ import { onBeforeUnmount, ref } from '@common/utils/vueTools'
 
 const visible = ref(false)
 const dom_btn = ref<HTMLElement | null>(null)
+
+const notifyPopupOpen = () => {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('lx:popup-open'))
+  }
+}
 
 let timeout: number | null = null
 const clearPopupTimer = () => {
@@ -30,6 +43,7 @@ const handleShowPopup = (evt: MouseEvent) => {
     timeout = setTimeout(() => {
       timeout = null
       visible.value = true
+      notifyPopupOpen()
     }, 0) as unknown as number
   }
 }
@@ -40,6 +54,7 @@ const handlMsEnter = () => {
   timeout = setTimeout(() => {
     timeout = null
     visible.value = true
+    notifyPopupOpen()
   }, 60) as unknown as number
 }
 const handlMsLeave = () => {

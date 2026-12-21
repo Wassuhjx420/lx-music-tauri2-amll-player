@@ -1,11 +1,11 @@
 import tips from './Tips'
-import { debounce } from '@common/utils'
 
 let instance
 let prevTips
 let prevX = 0
 let prevY = 0
 let isDraging = false
+let showTimer = null
 
 const sanitizeTipElement = el => {
   if (!el || typeof el.getAttribute !== 'function') return
@@ -18,6 +18,11 @@ const sanitizeTipElement = el => {
   }
 }
 
+const isIgnoredScope = el => {
+  if (!el || typeof el.closest !== 'function') return false
+  return Boolean(el.closest('[ignore-tip], [data-tooltip-group]'))
+}
+
 const getTipText = el => {
   if (!el || typeof el.getAttribute !== 'function') return null
   sanitizeTipElement(el)
@@ -25,6 +30,7 @@ const getTipText = el => {
 }
 
 const getTips = el => {
+  if (!el || el.nodeType !== 1 || isIgnoredScope(el)) return null
   let curr = el
   while (curr && curr !== document.documentElement && curr !== document.body) {
     const text = getTipText(curr)
@@ -34,37 +40,49 @@ const getTips = el => {
   return null
 }
 
-const showTips = debounce((targetRef, x, y) => {
-  if (isDraging) return
-  const target = targetRef?.deref()
-  if (!target || !target.isConnected) return
-  let msg = getTips(target)?.trim()
-  if (!msg) return
-  prevTips = msg
-  instance = tips({
-    message: msg,
-    autoCloseTime: 10000,
-    position: {
-      top: y + 12,
-      left: x + 8,
-    },
-  }, {
-    beforeClose(closeInstance) {
-      if (instance !== closeInstance) return
-      prevTips = null
-      instance = null
-    },
-  })
-}, 400)
+const clearShowTimer = () => {
+  if (showTimer != null) {
+    clearTimeout(showTimer)
+    showTimer = null
+  }
+}
+
+const scheduleShowTips = (targetRef, x, y) => {
+  clearShowTimer()
+  showTimer = setTimeout(() => {
+    showTimer = null
+    if (isDraging) return
+    const target = targetRef?.deref()
+    if (!target || !target.isConnected) return
+    const msg = getTips(target)?.trim()
+    if (!msg) return
+    prevTips = msg
+    instance = tips({
+      message: msg,
+      autoCloseTime: 10000,
+      position: {
+        top: y + 12,
+        left: x + 8,
+      },
+    }, {
+      beforeClose(closeInstance) {
+        if (instance !== closeInstance) return
+        prevTips = null
+        instance = null
+      },
+    })
+  }, 400)
+}
 
 const hideTips = () => {
+  clearShowTimer()
   if (!instance) return
   instance.cancel()
 }
 
-const setTips = tips => {
+const setTips = msg => {
   if (!instance) return
-  instance.setTips(tips)
+  instance.setTips(msg)
 }
 
 const toWeakTarget = el => (typeof WeakRef !== 'undefined' && el ? new WeakRef(el) : null)
@@ -74,11 +92,14 @@ const updateTips = event => {
   const targetRef = toWeakTarget(event.target)
   const x = event.x
   const y = event.y
-  if (!instance) return showTips(targetRef, x, y)
+  if (!instance) {
+    scheduleShowTips(targetRef, x, y)
+    return
+  }
   setTimeout(() => {
     const target = targetRef?.deref()
     if (!target || !target.isConnected) return
-    let msg = getTips(target)
+    const msg = getTips(target)
     if (!msg || prevTips === msg) return
     setTips(msg)
     prevTips = msg
@@ -86,9 +107,20 @@ const updateTips = event => {
 }
 
 setTimeout(() => {
+  const sanitizeTree = target => {
+    let curr = target
+    while (curr && curr !== document.documentElement && curr !== document.body) {
+      if (curr.nodeType === 1) sanitizeTipElement(curr)
+      curr = curr.parentNode
+    }
+  }
+
+  document.body.addEventListener('pointerover', event => {
+    sanitizeTree(event.target)
+  }, { capture: true, passive: true })
+
   document.body.addEventListener('mouseover', event => {
-    const el = event.target
-    if (el && el.nodeType === 1) sanitizeTipElement(el)
+    sanitizeTree(event.target)
   }, { capture: true, passive: true })
 
   document.body.addEventListener('mousemove', event => {
@@ -96,13 +128,14 @@ setTimeout(() => {
     prevX = event.x
     prevY = event.y
     hideTips()
-    showTips(toWeakTarget(event.target), event.x, event.y)
+    scheduleShowTips(toWeakTarget(event.target), event.x, event.y)
   })
 
+  document.body.addEventListener('pointerdown', hideTips, { capture: true, passive: true })
   document.body.addEventListener('click', updateTips)
-
   document.body.addEventListener('contextmenu', updateTips)
 
+  window.addEventListener('blur', hideTips)
   window.app_event.on('focus', () => {
     hideTips()
   })

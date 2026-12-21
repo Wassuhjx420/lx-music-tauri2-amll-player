@@ -1,281 +1,311 @@
-<template lang="pug">
-dt#basic {{ $t('setting__basic') }}
-dd
-  div
-    .gap-top
-      base-checkbox(id="setting_show_animate" :model-value="appSetting['common.isShowAnimation']" :label="$t('setting__basic_show_animation')" @update:model-value="updateSetting({'common.isShowAnimation': $event})")
-    .gap-top
-      base-checkbox(id="setting_animate" :disabled="!appSetting['common.isShowAnimation']" :model-value="appSetting['common.randomAnimate']" :label="$t('setting__basic_animation')" @update:model-value="updateSetting({'common.randomAnimate': $event})")
-    .gap-top
-      base-checkbox(id="setting_show_fps_monitor" :model-value="appSetting['common.showFpsMonitor']" :label="$t('setting__basic_show_fps_monitor')" @update:model-value="updateSetting({'common.showFpsMonitor': $event})")
-    .gap-top
-      base-checkbox(id="setting_start_in_fullscreen" :model-value="appSetting['common.startInFullscreen']" :label="$t('setting__basic_start_in_fullscreen')" @update:model-value="updateSetting({'common.startInFullscreen': $event})")
-    .gap-top
-      base-checkbox(id="setting_to_tray" :model-value="appSetting['tray.enable']" :label="$t('setting__basic_to_tray')" @update:model-value="updateSetting({'tray.enable': $event})")
-    .gap-top(v-if="appSetting['tray.enable']")
-      base-checkbox(id="setting_tray_destroy_on_hide" :model-value="appSetting['tray.destroyOnHide']" :label="$t('setting__basic_tray_destroy_on_hide')" @update:model-value="updateSetting({'tray.destroyOnHide': $event})")
-    .p.gap-top
-      base-btn.btn(min @click="isShowPlayTimeoutModal = true") {{ $t('setting__play_timeout')}} {{ timeLabel ? ` (${timeLabel})` : '' }}
-
-dd
-  h3#basic_theme {{ $t('setting__basic_theme') }}
-  div
-    ul(:class="$style.theme")
-      li(v-for="theme in themeList" :key="theme.id" :aria-label="theme.name" :style="theme.styles" :class="[$style.themeItem, {[$style.active]: themeId == theme.id}]" @click="toggleTheme(theme)" @contextmenu="handleEditTheme(theme)")
-        div(:class="$style.bg")
-        span(:class="$style.label") {{ theme.name }}
-      li(v-if="showAllTheme || themeId == 'auto'" :aria-label="$t('theme_auto_tip')" :style="autoTheme" :class="[$style.themeItem, $style.auto, {[$style.active]: themeId == 'auto'}]" @click="handleSetThemeAuto" @contextmenu="isShowThemeSelectorModal = true")
-        div(:class="$style.bg")
-          div(:class="$style.bgContent")
-            div(:class="$style.light")
-            div(:class="$style.dark")
-        span(:class="$style.label") {{ $t('theme_auto') }}
-      li(v-if="showAllTheme" :aria-label="$t('theme_add')" :class="[$style.themeItem, $style.add]" @click="handleEditTheme()")
-        div(:class="$style.bg")
-          div(:class="$style.bgContent")
-            svg-icon(:class="$style.icon" name="plus")
-        span(:class="$style.label") {{ $t('theme_add') }}
-      li(v-if="!showAllTheme" :aria-label="$t('theme_more_btn_show')" :class="[$style.themeItem, $style.moreThme]" @click="showAllTheme = true")
-        span(:class="$style.label") {{ $t('theme_more_btn_show') }}
-        svg-icon(name="angle-right-solid" :class="$style.activeIcon")
-
-dd
-  h3#basic_source {{ $t('setting__basic_source') }}
-  div
-    .gap-top(v-for="item in apiSources" :key="item.id")
-      base-checkbox(
-        :id="`setting_api_source_${item.id}`" name="setting_api_source"
-        need :model-value="appSetting['common.apiSource']" :disabled="item.disabled" :value="item.id" :aria-label="item.label" @update:model-value="updateSetting({'common.apiSource': $event})")
-        span(:class="$style.sourceLabel")
-          | {{ item.name }}
-          span(v-if="item.desc" :class="$style.desc") {{ item.desc }}
-          span(v-if="item.statusLabel" :class="$style.status") {{ item.statusLabel }}
-    .p.gap-top
-      base-btn.btn(min @click="isShowUserApiModal = true") {{ $t('setting__basic_source_user_api_btn') }}
-
-dd
-  h3#basic_font_size {{ $t('setting__basic_font_size') }}
-  div
-    //- base-selection.gap-teft(:list="fontSizeList" :model-value="appSetting['common.fontSize']" @update:model-value="updateSetting({'common.fontSize': $event})")
-    base-checkbox.gap-left(
-      v-for="item in fontSizeList" :id="`setting_basic_font_size_${item.id}`" :key="item.id"
-      name="setting_basic_font_size" need :model-value="appSetting['common.fontSize']" :value="item.id"
-      :label="item.label" :disabled="isFullscreen" @update:model-value="updateSetting({'common.fontSize': $event})")
-
-dd
-  h3#basic_font {{ $t('setting__basic_font') }}
-  div(style="--selection-width: 12rem;")
-    base-selection.gap-left(:list="fontList" :model-value="fonts[0]" item-key="id" item-name="label" @update:model-value="updateFonts($event, fonts[1])")
-    base-selection.gap-left(v-if="fonts[0]" :list="fontList" :model-value="fonts[1]" item-key="id" item-name="label" @update:model-value="updateFonts(fonts[0], $event)")
-    //- base-selection.gap-teft(:list="fontList" :model-value="appSetting['common.font']" item-key="id" item-name="label" @update:model-value="updateSetting({'common.font': $event})")
-
-dd
-  h3#basic_font_weight {{ $t('setting__basic_font_weight') }}
-  div(:class="$style.fontWeightContainer")
-    div(:class="$style.weightCard")
-      div(:class="$style.weightCardHeader")
-        div(:class="$style.weightCardTitle")
-          span(:class="$style.boldIcon") B
-          span {{ $t('setting__basic_font_weight') }}
-        div(:class="$style.weightCardValueGroup")
-          button(
-            v-if="currentFontWeight != 400"
+<template>
+  <div>
+    <SettingSection id="basic_appearance" :title="$t('setting__ym_appearance')">
+      <SettingRow :label="$t('setting__ym_scheme')">
+        <base-segmented
+          :model-value="ymColorScheme"
+          :list="ymSchemeOptions"
+          @update:model-value="handleYmSchemeChange"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__ym_accent')" stacked>
+        <div :class="$style.swatchGrid" role="radiogroup" :aria-label="$t('setting__ym_accent')">
+          <button
+            v-for="sw in ymSwatchList"
+            :key="sw.id"
             type="button"
-            :class="$style.resetBtn"
-            @click="resetFontWeight"
-          ) {{ $t('setting__basic_font_weight_reset') }}
-          span(:class="$style.weightValue") {{ currentFontWeight }}
-      div(:class="$style.sliderWrapper")
-        input(
-          type="range"
-          min="100"
-          max="900"
-          step="10"
-          :value="currentFontWeight"
-          :class="$style.weightSlider"
-          :style="{ '--progress': `${sliderProgress}%` }"
-          @input="handleFontWeightChange"
-        )
-    div(:class="$style.previewSection")
-      div(:class="$style.previewLabel") {{ $t('setting__basic_font_weight_preview') }}
-      div(:class="$style.previewCard" :style="previewCardStyle")
-        div(:class="$style.previewTitle") 范特西 Fantasy · 周杰伦
-        div(:class="$style.previewMeta") 周杰伦 Jay Chou · 2001 · 94分 · ★Must Hear Album
-        div(:class="$style.previewTrackList") 01. 爱在西元前 · 02. 简单爱 · 03. 晴天 · 04. 搁浅 · 05. 安静
-        div(:class="$style.previewText") 中英文混排：The quick brown fox jumps over the lazy dog. 1234567890 经典旋律与现代编曲交织，字形优美呈现。
+            role="radio"
+            :aria-checked="ymAccentId === sw.id"
+            :class="[$style.swatchItem, { [$style.activeSwatch]: ymAccentId === sw.id }]"
+            @click="setYmAccentId(sw.id)"
+          >
+            <span :class="$style.swatchCircle" :style="{ '--swatch-color': sw.color }" />
+            <span :class="$style.swatchLabel">{{ sw.label }}</span>
+          </button>
+        </div>
+      </SettingRow>
+    </SettingSection>
 
-dd
-  h3#basic_lang {{ $t('setting__basic_lang') }}
-  div
-    base-checkbox.gap-left(
-      v-for="item in langList" :id="`setting_lang_${item.locale}`" :key="item.locale" name="setting_lang"
-      need :model-value="appSetting['common.langId']" :value="item.locale" :label="item.name" @update:model-value="updateSetting({'common.langId': $event})")
+    <SettingSection>
+      <SettingRow :label="$t('setting__basic_show_animation')">
+        <base-switch
+          id="setting_show_animate"
+          :model-value="appSetting['common.isShowAnimation']"
+          @update:model-value="updateSetting({ 'common.isShowAnimation': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__basic_animation')" :disabled="!appSetting['common.isShowAnimation']">
+        <base-switch
+          id="setting_animate"
+          :disabled="!appSetting['common.isShowAnimation']"
+          :model-value="appSetting['common.randomAnimate']"
+          @update:model-value="updateSetting({ 'common.randomAnimate': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__basic_show_fps_monitor')">
+        <base-switch
+          id="setting_show_fps_monitor"
+          :model-value="appSetting['common.showFpsMonitor']"
+          @update:model-value="updateSetting({ 'common.showFpsMonitor': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__basic_start_in_fullscreen')">
+        <base-switch
+          id="setting_start_in_fullscreen"
+          :model-value="appSetting['common.startInFullscreen']"
+          @update:model-value="updateSetting({ 'common.startInFullscreen': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__basic_to_tray')">
+        <base-switch
+          id="setting_to_tray"
+          :model-value="appSetting['tray.enable']"
+          @update:model-value="updateSetting({ 'tray.enable': $event })"
+        />
+      </SettingRow>
+      <SettingRow v-if="appSetting['tray.enable']" :label="$t('setting__basic_tray_destroy_on_hide')">
+        <base-switch
+          id="setting_tray_destroy_on_hide"
+          :model-value="appSetting['tray.destroyOnHide']"
+          @update:model-value="updateSetting({ 'tray.destroyOnHide': $event })"
+        />
+      </SettingRow>
+      <SettingRow :label="$t('setting__play_timeout')" :description="timeLabel || undefined">
+        <base-btn min @click="isShowPlayTimeoutModal = true">
+          {{ $t('setting__play_timeout') }}{{ timeLabel ? ` (${timeLabel})` : '' }}
+        </base-btn>
+      </SettingRow>
+    </SettingSection>
 
-dd
-  h3#basic_sourcename {{ $t('setting__basic_sourcename') }}
-  div
-    base-checkbox.gap-left(
-      v-for="item in sourceNameTypes" :id="`setting_abasic_sourcename_${item.id}`" :key="item.id"
-      name="setting_basic_sourcename" need :model-value="appSetting['common.sourceNameType']" :value="item.id" :label="item.label" @update:model-value="updateSetting({'common.sourceNameType': $event})")
-dd
-  h3#basic_control_btn_position {{ $t('setting__basic_control_btn_position') }}
-  div
-    base-checkbox.gap-left(
-      v-for="item in controlBtnPositionList" :id="`setting_basic_control_btn_position_${item.id}`" :key="item.id"
-      name="setting_basic_control_btn_position" need :model-value="appSetting['common.controlBtnPosition']" :value="item.id" :label="item.name" @update:model-value="updateSetting({'common.controlBtnPosition': $event})")
-dd
-  h3#basic_playbar_progress_style {{ $t('setting__basic_playbar_progress_style') }}
-  div
-    base-checkbox.gap-left(
-      id="setting_basic_playbar_progress_style_mini" name="setting_basic_playbar_progress_style"
-      need :model-value="appSetting['common.playBarProgressStyle']" value="mini" :label="$t('setting__basic_playbar_progress_style_mini')" @update:model-value="updateSetting({'common.playBarProgressStyle': $event})")
-    base-checkbox.gap-left(
-      id="setting_basic_playbar_progress_style_middle" name="setting_basic_playbar_progress_style"
-      need :model-value="appSetting['common.playBarProgressStyle']" value="middle" :label="$t('setting__basic_playbar_progress_style_middle')" @update:model-value="updateSetting({'common.playBarProgressStyle': $event})")
-    base-checkbox.gap-left(
-      id="setting_basic_playbar_progress_style_full" name="setting_basic_playbar_progress_style"
-      need :model-value="appSetting['common.playBarProgressStyle']" value="full" :label="$t('setting__basic_playbar_progress_style_full')" @update:model-value="updateSetting({'common.playBarProgressStyle': $event})")
+    <SettingSection id="basic_source" :title="$t('setting__basic_source')">
+      <template #actions>
+        <base-btn min @click="isShowUserApiModal = true">{{ $t('setting__basic_source_user_api_btn') }}</base-btn>
+      </template>
+      <div :class="$style.sourceList">
+        <div v-for="item in apiSources" :key="item.id" :class="$style.sourceRow">
+          <base-checkbox
+            :id="`setting_api_source_${item.id}`"
+            name="setting_api_source"
+            need
+            :model-value="appSetting['common.apiSource']"
+            :disabled="item.disabled"
+            :value="item.id"
+            :aria-label="item.label"
+            @update:model-value="updateSetting({ 'common.apiSource': $event })"
+          >
+            <span :class="$style.sourceLabel">
+              {{ item.name }}
+              <span v-if="item.desc" :class="$style.desc">{{ item.desc }}</span>
+              <span v-if="item.statusLabel" :class="$style.status">{{ item.statusLabel }}</span>
+            </span>
+          </base-checkbox>
+        </div>
+      </div>
+    </SettingSection>
 
-ThemeSelectorModal(v-model="isShowThemeSelectorModal")
-ThemeEditModal(v-model="isShowThemeEditModal" :theme-id="editThemeId" @submit="handleRefreshTheme")
-play-timeout-modal(v-model="isShowPlayTimeoutModal")
-user-api-modal(v-model="isShowUserApiModal")
+    <SettingSection :title="$t('setting__basic_font')">
+      <SettingRow id="basic_font_size" :label="$t('setting__basic_font_size')" stacked>
+        <base-segmented
+          :model-value="appSetting['common.fontSize']"
+          :list="fontSizeList"
+          :disabled="isFullscreen"
+          @update:model-value="updateSetting({ 'common.fontSize': $event })"
+        />
+      </SettingRow>
+      <SettingRow
+        id="basic_font"
+        :label="$t('setting__basic_lyric_font')"
+        :description="$t('setting__basic_lyric_font_weight_desc')"
+        stacked
+      >
+        <div :class="$style.fontSelectGroup">
+          <div :class="$style.fontSelectField">
+            <span :class="$style.fontFieldLabel">{{ $t('setting__basic_lyric_font_latin') }}</span>
+            <base-selection
+              :list="latinFontList"
+              :model-value="currentLatinFont"
+              item-key="id"
+              item-name="label"
+              @update:model-value="updateLatinFont($event)"
+            />
+          </div>
+          <div :class="$style.fontSelectField">
+            <span :class="$style.fontFieldLabel">{{ $t('setting__basic_lyric_font_cjk') }}</span>
+            <base-selection
+              :list="cjkFontList"
+              :model-value="currentCjkFont"
+              item-key="id"
+              item-name="label"
+              @update:model-value="updateCjkFont($event)"
+            />
+          </div>
+        </div>
+      </SettingRow>
+      <SettingRow
+        id="basic_font_weight"
+        :label="$t('setting__basic_font_weight')"
+        :description="$t('setting__basic_lyric_font_split_weight_desc')"
+        stacked
+      >
+        <div :class="$style.fontWeightContainer">
+          <div :class="$style.weightGrid">
+            <div :class="$style.weightCard">
+              <div :class="$style.weightCardHeader">
+                <div :class="$style.weightCardTitle">
+                  <span :class="$style.scriptBadge">Aa</span>
+                  <span>{{ $t('setting__basic_font_weight_latin') }}</span>
+                </div>
+                <div :class="$style.weightCardValueGroup">
+                  <button
+                    v-if="currentWeightLatin != 400"
+                    type="button"
+                    :class="$style.resetBtn"
+                    @click="resetLatinFontWeight"
+                  >
+                    {{ $t('setting__basic_font_weight_reset') }}
+                  </button>
+                  <span :class="$style.weightValue">{{ currentWeightLatin }}</span>
+                </div>
+              </div>
+              <div :class="$style.sliderWrapper">
+                <base-slider-bar
+                  :class="$style.weightRadixSlider"
+                  :value="currentWeightLatin"
+                  :min="100"
+                  :max="900"
+                  :step="10"
+                  @change="handleLatinWeightChange"
+                />
+              </div>
+            </div>
+            <div :class="$style.weightCard">
+              <div :class="$style.weightCardHeader">
+                <div :class="$style.weightCardTitle">
+                  <span :class="$style.scriptBadge">中</span>
+                  <span>{{ $t('setting__basic_font_weight_cjk') }}</span>
+                </div>
+                <div :class="$style.weightCardValueGroup">
+                  <button
+                    v-if="currentWeightCjk != 400"
+                    type="button"
+                    :class="$style.resetBtn"
+                    @click="resetCjkFontWeight"
+                  >
+                    {{ $t('setting__basic_font_weight_reset') }}
+                  </button>
+                  <span :class="$style.weightValue">{{ currentWeightCjk }}</span>
+                </div>
+              </div>
+              <div :class="$style.sliderWrapper">
+                <base-slider-bar
+                  :class="$style.weightRadixSlider"
+                  :value="currentWeightCjk"
+                  :min="100"
+                  :max="900"
+                  :step="10"
+                  @change="handleCjkWeightChange"
+                />
+              </div>
+            </div>
+          </div>
+          <div :class="$style.previewSection">
+            <div :class="$style.previewLabel">{{ $t('setting__basic_font_weight_preview') }}</div>
+            <div :class="$style.previewCard">
+              <div :class="$style.previewTitle" :style="scriptPreviewStyles.cjk">{{ $t('setting__basic_lyric_preview_main') }}</div>
+              <div :class="$style.previewMixed">
+                <span
+                  v-for="(seg, idx) in mixedPreviewRuns"
+                  :key="idx"
+                  :style="seg.isCjk ? scriptPreviewStyles.cjk : scriptPreviewStyles.latin"
+                >{{ seg.text }}</span>
+              </div>
+              <div :class="$style.previewText" :style="scriptPreviewStyles.latin">The quick brown fox jumps over the lazy dog · 1234567890</div>
+            </div>
+          </div>
+        </div>
+      </SettingRow>
+    </SettingSection>
+
+    <SettingSection>
+      <SettingRow id="basic_lang" :label="$t('setting__basic_lang')" stacked>
+        <base-segmented
+          :model-value="appSetting['common.langId']"
+          :list="langList"
+          item-key="locale"
+          item-label="name"
+          @update:model-value="updateSetting({ 'common.langId': $event })"
+        />
+      </SettingRow>
+      <SettingRow id="basic_sourcename" :label="$t('setting__basic_sourcename')">
+        <base-segmented
+          :model-value="appSetting['common.sourceNameType']"
+          :list="sourceNameTypes"
+          @update:model-value="updateSetting({ 'common.sourceNameType': $event })"
+        />
+      </SettingRow>
+      <SettingRow id="basic_control_btn_position" :label="$t('setting__basic_control_btn_position')">
+        <base-segmented
+          :model-value="appSetting['common.controlBtnPosition']"
+          :list="controlBtnPositionList"
+          item-key="id"
+          item-label="name"
+          @update:model-value="updateSetting({ 'common.controlBtnPosition': $event })"
+        />
+      </SettingRow>
+      <SettingRow id="basic_playbar_progress_style" :label="$t('setting__basic_playbar_progress_style')">
+        <base-segmented
+          :model-value="appSetting['common.playBarProgressStyle']"
+          :list="playBarProgressStyleList"
+          @update:model-value="updateSetting({ 'common.playBarProgressStyle': $event })"
+        />
+      </SettingRow>
+    </SettingSection>
+
+    <play-timeout-modal v-model="isShowPlayTimeoutModal" />
+    <user-api-modal v-model="isShowUserApiModal" />
+  </div>
 </template>
 
 <script>
-import { computed, ref, watch, reactive, shallowReactive } from '@common/utils/vueTools'
-import { userApi, isFullscreen, themeId } from '@renderer/store'
+import { computed, ref } from '@common/utils/vueTools'
+import { userApi, isFullscreen } from '@renderer/store'
 import { langList, useI18n } from '@root/lang'
-import { getSystemFonts } from '@renderer/utils/ipc'
+import {
+  getFontDisplayLabel,
+  getScriptFontStyles,
+  loadSystemFontFamilies,
+  normalizeFontWeight,
+  resolveEffectiveLyricSettings,
+  splitLyricFontRuns,
+  systemFontFamilies,
+} from '@renderer/utils/lyricFont'
 import apiSourceInfo from '@renderer/utils/musicSdk/api-source-info'
 import { useTimeout } from '@renderer/core/player/timeoutStop'
-import { dialog } from '@renderer/plugins/Dialog'
 
-import ThemeSelectorModal from './ThemeSelectorModal.vue'
-import ThemeEditModal from './ThemeEditModal/index.vue'
 import PlayTimeoutModal from './PlayTimeoutModal.vue'
 import UserApiModal from './UserApiModal.vue'
+import SettingSection from './shared/SettingSection.vue'
+import SettingRow from './shared/SettingRow.vue'
 import { appSetting, updateSetting } from '@renderer/store/setting'
-import { getThemes, applyTheme, findTheme, buildBgUrl } from '@renderer/store/utils'
+import {
+  YM_SWATCHES,
+  ymColorScheme,
+  ymAccentId,
+  resolveYmIsDark,
+  setYmColorScheme,
+  setYmAccentId,
+} from '@renderer/utils/ymTheme'
 
 export default {
   name: 'SettingBasic',
   components: {
-    ThemeSelectorModal,
-    ThemeEditModal,
     PlayTimeoutModal,
     UserApiModal,
+    SettingSection,
+    SettingRow,
   },
   setup() {
     const t = useI18n()
-
-    const showAllTheme = ref(false)
-    const defaultThemesRaw = shallowReactive([])
-    const defaultThemes = computed(() => {
-      return defaultThemesRaw.map(theme => ({ ...theme, isDefault: true, name: t('theme_' + theme.id) }))
-    })
-    const userThemes = shallowReactive([])
-    const allThemes = computed(() => {
-      return [...defaultThemes.value, ...userThemes]
-    })
-    const themeList = computed(() => {
-      if (!allThemes.value.length) return []
-      return showAllTheme.value
-        ? allThemes.value
-        : themeId.value == 'auto'
-          ? []
-          : [allThemes.value.find(t => t.id == themeId.value) ?? allThemes.value[0]]
-    })
-    const autoTheme = reactive({})
-    const updateAutoTheme = (info) => {
-      let light = findTheme(info, appSetting['theme.lightId'])
-      light ??= info.themes.find(theme => theme.id == 'green')
-      let dark = findTheme(info, appSetting['theme.darkId'])
-      dark ??= info.themes.find(theme => theme.id == 'black')
-      autoTheme['--color-primary-theme-light'] = light.config.themeColors['--color-theme']
-      autoTheme['--background-image-theme-light'] = light.isCustom
-        ? light.config.extInfo['--background-image'] == 'none'
-          ? 'none'
-          : buildBgUrl(light.config.extInfo['--background-image'], info.dataPath)
-        : light.config.extInfo['--background-image']
-      autoTheme['--color-primary-theme-dark'] = dark.config.themeColors['--color-theme']
-      autoTheme['--background-image-theme-dark'] = dark.isCustom
-        ? dark.config.extInfo['--background-image'] == 'none'
-          ? 'none'
-          : buildBgUrl(dark.config.extInfo['--background-image'], info.dataPath)
-        : dark.config.extInfo['--background-image']
-    }
-
-    let dataPath = ''
-    const init = () => {
-      getThemes((info) => {
-        // console.log(info)
-        dataPath = info.dataPath
-        defaultThemesRaw.splice(0, defaultThemesRaw.length, ...info.themes.map(t => {
-          return {
-            id: t.id,
-            styles: {
-              '--color-primary-theme': t.config.themeColors['--color-theme'],
-              '--background-image-theme': t.config.extInfo['--background-image'],
-            },
-          }
-        }))
-        userThemes.splice(0, userThemes.length, ...info.userThemes.map(t => {
-          return {
-            id: t.id,
-            name: t.name,
-            styles: {
-              '--color-primary-theme': t.config.themeColors['--color-theme'],
-              '--background-image-theme': t.config.extInfo['--background-image'] == 'none'
-                ? 'none'
-                : buildBgUrl(t.config.extInfo['--background-image'], info.dataPath),
-            },
-          }
-        }))
-        updateAutoTheme(info)
-      })
-    }
-    const editThemeId = ref('')
-    const handleEditTheme = (theme) => {
-      // console.log(theme)
-      if (theme?.isDefault) return
-      if (!theme && userThemes.length >= 10) {
-        void dialog({
-          message: t('theme_max_tip'),
-          confirmButtonText: t('alert_button_text'),
-        })
-        return
-      }
-      editThemeId.value = theme ? theme.id : ''
-      isShowThemeEditModal.value = true
-    }
-    const handleRefreshTheme = () => {
-      init()
-    }
-    init()
-    const toggleTheme = (theme) => {
-      if (themeId.value == theme.id) return
-      themeId.value = theme.id
-      applyTheme(theme.id, appSetting['theme.lightId'], appSetting['theme.darkId'], dataPath)
-      updateSetting({ 'theme.id': theme.id })
-    }
-
-    watch(() => [appSetting['theme.lightId'], appSetting['theme.darkId']], () => {
-      getThemes(updateAutoTheme)
-    })
-    const isShowThemeSelectorModal = ref(false)
-    const handleSetThemeAuto = () => {
-      if (themeId.value == 'auto') return
-      if (window.localStorage.getItem('theme-auto-tip') != 'true') {
-        window.localStorage.setItem('theme-auto-tip', 'true')
-        void dialog({
-          message: t('setting__basic_theme_auto_tip'),
-          confirmButtonText: t('ok'),
-        })
-      }
-      toggleTheme({ id: 'auto' })
-    }
-    const isShowThemeEditModal = ref(false)
 
     const isShowPlayTimeoutModal = ref(false)
     const { timeLabel } = useTimeout()
@@ -325,25 +355,81 @@ export default {
       ]
     })
 
-    const systemFontList = ref([])
-    const fontList = computed(() => {
-      return [{ id: '', label: t('setting__desktop_lyric_font_default') }, ...systemFontList.value]
-    })
-    void getSystemFonts().then(fonts => {
-      systemFontList.value = fonts.map(f => ({ id: f, label: f.replace(/(^"|"$)/g, '') }))
+    const playBarProgressStyleList = computed(() => {
+      return [
+        { id: 'mini', label: t('setting__basic_playbar_progress_style_mini') },
+        { id: 'middle', label: t('setting__basic_playbar_progress_style_middle') },
+        { id: 'full', label: t('setting__basic_playbar_progress_style_full') },
+      ]
     })
 
-    const fonts = computed(() => {
-      if (!appSetting['common.font']) return ['', '']
-      let [f1 = '', f2 = ''] = appSetting['common.font'].split(',')
-      return [f1.trim(), f2.trim()]
+    void loadSystemFontFamilies()
+
+    const defaultFontOption = computed(() => ({
+      id: '',
+      label: t('setting__desktop_lyric_font_default'),
+    }))
+
+    const resolvedLyricPrefs = computed(() =>
+      resolveEffectiveLyricSettings(appSetting, systemFontFamilies.value),
+    )
+
+    const currentLatinFont = computed(() => resolvedLyricPrefs.value.fontLatin)
+    const currentCjkFont = computed(() => resolvedLyricPrefs.value.fontCjk)
+
+    const latinFontList = computed(() => {
+      const langId = appSetting['common.langId']
+      const items = systemFontFamilies.value
+        .filter(item => item.supportsLatin && !item.supportsCjk)
+        .map(item => ({ id: item.family, label: getFontDisplayLabel(item, langId) }))
+      if (currentLatinFont.value && !items.some(item => item.id === currentLatinFont.value)) {
+        const matched = systemFontFamilies.value.find(item => item.family === currentLatinFont.value)
+        items.unshift({
+          id: currentLatinFont.value,
+          label: matched ? getFontDisplayLabel(matched, langId) : currentLatinFont.value,
+        })
+      }
+      return [defaultFontOption.value, ...items]
     })
-    const updateFonts = (font1, font2) => {
-      let font = []
-      if (font1) font.push(font1)
-      if (font2) font.push(font2)
-      updateSetting({ 'common.font': font.join(', ') })
+
+    const cjkFontList = computed(() => {
+      const langId = appSetting['common.langId']
+      const items = systemFontFamilies.value
+        .filter(item => item.supportsCjk)
+        .map(item => ({ id: item.family, label: getFontDisplayLabel(item, langId) }))
+      if (currentCjkFont.value && !items.some(item => item.id === currentCjkFont.value)) {
+        const matched = systemFontFamilies.value.find(item => item.family === currentCjkFont.value)
+        items.unshift({
+          id: currentCjkFont.value,
+          label: matched ? getFontDisplayLabel(matched, langId) : currentCjkFont.value,
+        })
+      }
+      return [defaultFontOption.value, ...items]
+    })
+
+    const buildLegacyFontString = (latin, cjk) => {
+      const parts = []
+      if (latin) parts.push(latin)
+      if (cjk) parts.push(cjk)
+      return parts.join(', ')
     }
+
+    const updateLatinFont = font => {
+      const nextLatin = typeof font === 'string' ? font : ''
+      updateSetting({
+        'common.fontLatin': nextLatin,
+        'common.font': buildLegacyFontString(nextLatin, currentCjkFont.value),
+      })
+    }
+
+    const updateCjkFont = font => {
+      const nextCjk = typeof font === 'string' ? font : ''
+      updateSetting({
+        'common.fontCjk': nextCjk,
+        'common.font': buildLegacyFontString(currentLatinFont.value, nextCjk),
+      })
+    }
+
     const fontSizeList = computed(() => {
       return [
         { id: 14, label: t('setting__basic_font_size_14px') },
@@ -355,53 +441,75 @@ export default {
       ]
     })
 
-    const currentFontWeight = computed(() => {
-      const weight = Number(appSetting['common.fontWeight'])
-      return Number.isFinite(weight) && weight >= 100 && weight <= 900 ? weight : 400
-    })
+    const currentWeightLatin = computed(() => resolvedLyricPrefs.value.weightLatin)
+    const currentWeightCjk = computed(() => resolvedLyricPrefs.value.weightCjk)
 
-    const sliderProgress = computed(() => {
-      return ((currentFontWeight.value - 100) / (900 - 100)) * 100
-    })
-
-    const handleFontWeightChange = event => {
-      const val = Number(event.target.value)
-      if (Number.isFinite(val)) {
-        updateSetting({ 'common.fontWeight': val })
-      }
+    const handleLatinWeightChange = val => {
+      updateSetting({ 'common.fontWeightLatin': normalizeFontWeight(val, 400) })
     }
 
-    const resetFontWeight = () => {
-      updateSetting({ 'common.fontWeight': 400 })
+    const handleCjkWeightChange = val => {
+      updateSetting({ 'common.fontWeightCjk': normalizeFontWeight(val, 400) })
     }
 
-    const previewCardStyle = computed(() => {
-      return {
-        fontFamily: appSetting['common.font'] || 'inherit',
-        fontWeight: String(currentFontWeight.value),
-      }
+    const resetLatinFontWeight = () => {
+      updateSetting({ 'common.fontWeightLatin': 400 })
+    }
+
+    const resetCjkFontWeight = () => {
+      updateSetting({ 'common.fontWeightCjk': 400 })
+    }
+
+    const ymSchemeOptions = computed(() => [
+      { id: 'dark', label: t('setting__ym_scheme_dark') },
+      { id: 'light', label: t('setting__ym_scheme_light') },
+      { id: 'auto', label: t('setting__ym_scheme_auto') },
+    ])
+
+    const isYmDark = computed(() => resolveYmIsDark(ymColorScheme.value))
+
+    const ymSwatchList = computed(() => {
+      const dark = isYmDark.value
+      const lang = appSetting['common.langId']
+      return YM_SWATCHES.map(sw => {
+        const [r, g, b] = dark ? sw.darkRgb : sw.lightRgb
+        const label = lang === 'en-us' ? sw.nameEn : lang === 'zh-tw' ? sw.nameTw : sw.nameZh
+        return {
+          id: sw.id,
+          label,
+          color: `rgb(${r}, ${g}, ${b})`,
+        }
+      })
     })
+
+    const handleYmSchemeChange = (scheme) => {
+      setYmColorScheme(scheme)
+    }
+
+    const scriptPreviewStyles = computed(() =>
+      getScriptFontStyles(appSetting, systemFontFamilies.value),
+    )
+    const mixedPreviewRuns = computed(() =>
+      splitLyricFontRuns(t('setting__basic_lyric_preview_mixed')),
+    )
 
     return {
       appSetting,
       updateSetting,
-      userThemes,
-      autoTheme,
-      showAllTheme,
-      themeList,
-      fonts,
-      updateFonts,
-      currentFontWeight,
-      sliderProgress,
-      handleFontWeightChange,
-      resetFontWeight,
-      previewCardStyle,
-      // currentStting,
-      // themes,
-      // themeClassName,
-      isShowThemeSelectorModal,
-      isShowThemeEditModal,
-      handleSetThemeAuto,
+      latinFontList,
+      cjkFontList,
+      currentLatinFont,
+      currentCjkFont,
+      updateLatinFont,
+      updateCjkFont,
+      currentWeightLatin,
+      currentWeightCjk,
+      handleLatinWeightChange,
+      handleCjkWeightChange,
+      resetLatinFontWeight,
+      resetCjkFontWeight,
+      scriptPreviewStyles,
+      mixedPreviewRuns,
       isShowPlayTimeoutModal,
       timeLabel,
       apiSources,
@@ -409,14 +517,15 @@ export default {
       langList,
       sourceNameTypes,
       controlBtnPositionList,
-      fontList,
+      playBarProgressStyleList,
       isFullscreen,
-      toggleTheme,
-      themeId,
-      handleRefreshTheme,
-      editThemeId,
-      handleEditTheme,
       fontSizeList,
+      ymColorScheme,
+      ymAccentId,
+      ymSchemeOptions,
+      ymSwatchList,
+      handleYmSchemeChange,
+      setYmAccentId,
     }
   },
 }
@@ -425,175 +534,41 @@ export default {
 <style lang="less" module>
 @import '@renderer/assets/styles/layout.less';
 
-.theme {
+.sourceList {
   display: flex;
-  flex-flow: row wrap;
-  // padding: 0 15px;
-  margin-bottom: -20px;
+  flex-direction: column;
+}
 
-  .themeItem {
-    display: flex;
-    flex-flow: column nowrap;
-    align-items: center;
-    cursor: pointer;
-    // color: var(--color-primary);
-    margin-right: 8px;
-    transition: .3s ease;
-    transition-property: color, opacity;
-    margin-bottom: 18px;
-    width: 86px;
+.sourceRow {
+  padding: 10px 16px;
 
-    &:hover {
-      opacity: .7;
-    }
-
-    &:last-child {
-      margin-right: 0;
-    }
-
-    &.active {
-      color: var(--color-primary-font-active);
-      .bg {
-        border-color: var(--color-primary-font-active);
-      }
-
-      &:hover {
-        opacity: 1;
-      }
-    }
-
-    .bg {
-      display: block;
-      width: 36px;
-      height: 36px;
-      margin-bottom: 5px;
-      border: 2Px solid transparent;
-      padding: 2Px;
-      transition: border-color .3s ease;
-      border-radius: 5px;
-      &:after {
-        display: block;
-        content: ' ';
-        width: 100%;
-        height: 100%;
-        border-radius: @radius-border;
-        background-position: center;
-        background-size: cover;
-        background-repeat: no-repeat;
-        background-color: var(--color-primary-theme);
-        background-image: var(--background-image-theme);
-      }
-    }
-
-    .label {
-      width: 100%;
-      text-align: center;
-      height: 1.2em;
-    }
-
-    &.auto {
-
-      &.active {
-        color: var(--color-primary-font-active);
-        .bg {
-          border-color: var(--color-primary-font-active);
-        }
-      }
-
-      >.bg {
-        &:after {
-          content: none;
-        }
-      }
-      .bgContent {
-        position: relative;
-        height: 100%;
-        overflow: hidden;
-        border-radius: 5px;
-      }
-      .light, .dark {
-        position: absolute;
-        left: 0;
-        top: 0;
-        width: 100%;
-        height: 100%;
-        &:after {
-          display: block;
-          content: ' ';
-          width: 100%;
-          height: 100%;
-          background-position: center;
-          background-size: cover;
-          background-repeat: no-repeat;
-        }
-      }
-      .light {
-        &:after {
-          clip-path: polygon(0 0, 100% 0, 0 100%);
-        }
-        svg {
-          fill: var(--color-primary-theme-light);
-        }
-        &:after {
-          background-color: var(--color-primary-theme-light);
-          background-image: var(--background-image-theme-light);
-        }
-      }
-      .dark {
-        &:after {
-          clip-path: polygon(0 100%, 100% 0, 100% 100%);
-        }
-        svg {
-          fill: var(--color-primary-theme-dark);
-        }
-        &:after {
-          background-color: var(--color-primary-theme-dark);
-          background-image: var(--background-image-theme-dark);
-        }
-      }
-    }
-
-    &.add {
-      >.bg {
-        &:after {
-          content: none;
-        }
-        .bgContent {
-          transition: .3s ease;
-          transition-property: border, color;
-          box-sizing: border-box;
-          border: 1Px dashed var(--color-primary-light-100-alpha-300);
-          color: var(--color-primary-light-100-alpha-300);
-          position: relative;
-          height: 100%;
-          overflow: hidden;
-          border-radius: 5px;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-        }
-        .icon {
-          // position: absolute;
-          // font-size: 16px;
-          width: 66%;
-          height: auto;
-        }
-      }
-      .label {
-        color: var(--color-primary-dark-100-alpha-300);
-      }
-    }
-
-    &.moreThme {
-      flex-direction: row;
-      width: auto;
-      gap: 5px;
-      color: var(--color-primary-font-active);
-      .label {
-        height: auto;
-      }
-    }
+  + .sourceRow {
+    border-top: 1px solid var(--ym-line);
   }
+}
+
+.fontSelectGroup {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  --selection-width: 100%;
+}
+
+.fontSelectField {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fontFieldLabel {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ym-muted);
+}
+
+.weightRadixSlider {
+  width: 100%;
 }
 
 .sourceLabel {
@@ -614,13 +589,19 @@ export default {
 }
 
 .fontWeightContainer {
-  margin-top: 10px;
-  max-width: 560px;
+  margin-top: 6px;
+  max-width: 100%;
+}
+
+.weightGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 12px;
 }
 
 .weightCard {
-  background: var(--color-primary-alpha-900, rgba(128, 128, 128, 0.08));
-  border: 1px solid var(--color-primary-alpha-800, rgba(128, 128, 128, 0.15));
+  background: var(--ym-glass-surface);
+  border: 1px solid var(--ym-line);
   border-radius: 12px;
   padding: 14px 18px;
   box-sizing: border-box;
@@ -638,22 +619,24 @@ export default {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 14px;
-  font-weight: bold;
+  font-size: 13.5px;
+  font-weight: 600;
   color: var(--color-font);
 }
 
-.boldIcon {
+.scriptBadge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
+  min-width: 24px;
   height: 22px;
-  font-size: 15px;
-  font-weight: 900;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  padding: 0 5px;
+  border-radius: 6px;
+  background-color: var(--ym-glass-raised);
+  font-size: 12px;
+  font-weight: 700;
   color: var(--color-font);
-  opacity: 0.85;
+  opacity: 0.9;
 }
 
 .weightCardValueGroup {
@@ -721,7 +704,6 @@ export default {
   }
 
   &::-webkit-slider-thumb:active {
-    transform: scale(1.15);
     box-shadow: 0 4px 10px rgba(0, 0, 0, 0.45);
   }
 }
@@ -738,44 +720,87 @@ export default {
 }
 
 .previewCard {
-  background: var(--color-primary-alpha-900, rgba(128, 128, 128, 0.08));
-  border: 1px solid var(--color-primary-alpha-800, rgba(128, 128, 128, 0.15));
+  background: var(--ym-glass-surface);
+  border: 1px solid var(--ym-line);
   border-radius: 12px;
   padding: 16px 20px;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  transition: all 0.2s ease;
+  transition: background-color var(--motion-dur-fast-xs) ease, border-color var(--motion-dur-fast-xs) ease;
 }
 
 .previewTitle {
-  font-size: 16px;
+  font-size: 16.5px;
   line-height: 1.4;
   color: var(--color-font);
 }
 
-.previewMeta {
-  font-size: 12px;
-  line-height: 1.4;
+.previewMixed {
+  font-size: 14.5px;
+  line-height: 1.45;
   color: var(--color-font);
-  opacity: 0.65;
-}
-
-.previewTrackList {
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--color-font);
-  opacity: 0.5;
+  opacity: 0.92;
   margin-top: 2px;
 }
 
 .previewText {
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.5;
   color: var(--color-font);
-  opacity: 0.85;
-  margin-top: 6px;
+  opacity: 0.88;
+  margin-top: 4px;
+}
+
+.swatchGrid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding-top: 2px;
+}
+
+.swatchItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--ym-line);
+  background-color: var(--ym-glass-surface);
+  border-radius: 9999px;
+  padding: 6px 12px 6px 7px;
+  cursor: pointer;
+  color: var(--ym-muted);
+  transition: border-color @transition-fast, background-color @transition-fast, color @transition-fast;
+
+  &:hover {
+    color: var(--ym-ink);
+    border-color: var(--ym-line-strong);
+  }
+
+  &.activeSwatch {
+    color: var(--ym-ink);
+    font-weight: 600;
+    border-color: var(--color-primary);
+    background-color: var(--color-primary-alpha-900);
+
+    .swatchCircle {
+      box-shadow: 0 0 0 2px var(--ym-surface), 0 0 0 4px var(--swatch-color);
+    }
+  }
+}
+
+.swatchCircle {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background-color: var(--swatch-color);
+  flex: none;
+  transition: box-shadow @transition-fast;
+}
+
+.swatchLabel {
+  font-size: 12.5px;
+  line-height: 1;
 }
 
 </style>

@@ -48,23 +48,30 @@ const createUserList = ({
   source,
   sourceListId,
   locationUpdateTime,
+  kind,
+  coverUrl,
+  description,
+  creator,
+  createdAt,
+  updatedAt,
 }: LX.List.UserListInfo, position: number) => {
+  const listInfo: LX.List.UserListInfo = {
+    name,
+    id,
+    source,
+    sourceListId,
+    locationUpdateTime,
+  }
+  if (kind !== undefined) listInfo.kind = kind
+  if (coverUrl !== undefined) listInfo.coverUrl = coverUrl
+  if (description !== undefined) listInfo.description = description
+  if (creator !== undefined) listInfo.creator = creator
+  if (createdAt !== undefined) listInfo.createdAt = createdAt
+  if (updatedAt !== undefined) listInfo.updatedAt = updatedAt
   if (position < 0 || position >= userLists.length) {
-    userLists.push({
-      name,
-      id,
-      source,
-      sourceListId,
-      locationUpdateTime,
-    })
+    userLists.push(listInfo)
   } else {
-    userLists.splice(position, 0, {
-      name,
-      id,
-      source,
-      sourceListId,
-      locationUpdateTime,
-    })
+    userLists.splice(position, 0, listInfo)
   }
 }
 
@@ -75,6 +82,12 @@ const updateList = ({
   sourceListId,
   meta,
   locationUpdateTime,
+  kind,
+  coverUrl,
+  description,
+  creator,
+  createdAt,
+  updatedAt,
 }: LX.List.UserListInfo & { meta?: { id?: string } }) => {
   let targetList
   switch (id) {
@@ -91,6 +104,12 @@ const updateList = ({
       targetList.source = source
       targetList.sourceListId = sourceListId
       targetList.locationUpdateTime = locationUpdateTime
+      if (kind !== undefined) targetList.kind = kind
+      if (coverUrl !== undefined) targetList.coverUrl = coverUrl
+      if (description !== undefined) targetList.description = description
+      if (creator !== undefined) targetList.creator = creator
+      if (createdAt !== undefined) targetList.createdAt = createdAt
+      if (updatedAt !== undefined) targetList.updatedAt = updatedAt
       break
   }
 }
@@ -149,13 +168,19 @@ export const listDataOverwrite = ({ defaultList, loveList, userList, tempList }:
   return updatedListIds
 }
 
-export const userListCreate = ({ name, id, source, sourceListId, position, locationUpdateTime }: {
+export const userListCreate = ({ name, id, source, sourceListId, position, locationUpdateTime, kind, coverUrl, description, creator, createdAt, updatedAt }: {
   name: string
   id: string
   source?: LX.OnlineSource
   sourceListId?: string
   position: number
   locationUpdateTime: number | null
+  kind?: LX.List.UserListInfo['kind']
+  coverUrl?: string | null
+  description?: string | null
+  creator?: string | null
+  createdAt?: number | null
+  updatedAt?: number | null
 }) => {
   if (userLists.some(item => item.id == id)) return
   const newList: LX.List.UserListInfo = {
@@ -164,6 +189,12 @@ export const userListCreate = ({ name, id, source, sourceListId, position, locat
     source,
     sourceListId,
     locationUpdateTime,
+    kind,
+    coverUrl,
+    description,
+    creator,
+    createdAt,
+    updatedAt,
   }
   createUserList(newList, position)
 }
@@ -233,8 +264,11 @@ export const listMusicAdd = (id: string, musicInfos: LX.Music.MusicInfo[], addMu
 
   const listSet = new Set<string>()
   for (const item of targetList) listSet.add(item.id)
+  const now = Date.now()
   musicInfos = musicInfos.filter(item => {
     if (listSet.has(item.id)) return false
+    // 本地立即打上加入时间，避免等待数据库往返导致“今天”时间线有延迟
+    if (item.addedAt == null) item.addedAt = now
     markRaw(item)
     listSet.add(item.id)
     return true

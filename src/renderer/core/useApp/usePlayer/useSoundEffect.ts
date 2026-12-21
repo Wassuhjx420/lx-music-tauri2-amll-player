@@ -16,7 +16,18 @@ import {
 import { appSetting } from '@renderer/store/setting'
 import { onForegroundMemoryTrim, onWindowDeepSleep } from '@renderer/core/windowLifecycle'
 
+const IR_CACHE_LIMIT = 2
 const cache = new Map<string, Uint8Array>()
+// Insert with LRU eviction: the oldest entry sits at the head of Map iteration order
+const setCacheEntry = (key: string, value: Uint8Array) => {
+  if (cache.has(key)) cache.delete(key)
+  while (cache.size >= IR_CACHE_LIMIT) {
+    const oldestKey = cache.keys().next().value
+    if (oldestKey === undefined) break
+    cache.delete(oldestKey)
+  }
+  cache.set(key, value)
+}
 const clearUnusedSoundEffectCache = (keepFileName?: string) => {
   if (!keepFileName) {
     cache.clear()
@@ -34,8 +45,12 @@ onWindowDeepSleep(handleTrimSoundEffectCache)
 
 const loadBuffer = async(name: string): Promise<Uint8Array> => {
   const cached = cache.get(name)
-  if (cached) return cached
-  cache.clear()
+  if (cached) {
+    // Refresh recency so the hit entry becomes the most recently used
+    cache.delete(name)
+    cache.set(name, cached)
+    return cached
+  }
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const path = require('@renderer/assets/medias/filters/' + name) as string
   const res = await fetch(path)
@@ -47,7 +62,7 @@ const loadBuffer = async(name: string): Promise<Uint8Array> => {
     throw new Error('empty audio data: ' + path)
   }
   const bytes = new Uint8Array(buf)
-  cache.set(name, bytes)
+  setCacheEntry(name, bytes)
   return bytes
 }
 

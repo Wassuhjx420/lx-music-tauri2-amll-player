@@ -1,4 +1,5 @@
 import { ref } from '@common/utils/vueTools'
+import { invoke } from '@tauri-apps/api/core'
 import { onWindowVisibilityChange } from '@renderer/utils/ipc'
 import { triggerNodeGc } from '@common/utils/nodejs'
 
@@ -165,11 +166,19 @@ export const recordForegroundActivity = (type: 'route' | 'track') => {
   }
 }
 
+const setBackendMemoryTargetLow = (low: boolean) => {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return
+  try {
+    void invoke('window_set_memory_target_low', { low }).catch(() => {})
+  } catch {}
+}
+
 const triggerDeepSleep = () => {
   deepSleepTimer = null
   if (isWindowVisible.value) return
   isDeepSleeping.value = true
   isViewHibernated.value = true
+  setBackendMemoryTargetLow(true)
 
   for (const listener of deepSleepListeners) {
     try { listener() } catch (err) { console.warn('[windowLifecycle] deepSleep listener error', err) }
@@ -214,6 +223,7 @@ const setVisibility = (visible: boolean, minimized = false) => {
   } else {
     clearTimers()
     isDeepSleeping.value = false
+    setBackendMemoryTargetLow(false)
     for (const listener of wakeListeners) {
       try { listener() } catch (err) { console.warn('[windowLifecycle] wake listener error', err) }
     }

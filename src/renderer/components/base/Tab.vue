@@ -1,34 +1,47 @@
 <template>
-  <div ref="containerRef" :class="[$style.tabWrapper, $style[align]]">
-    <ul :class="[$style.list, $style[align]]" role="tablist">
+  <TabsRoot
+    :model-value="internalValue"
+    :class="[$style.tabWrapper, $style[align]]"
+    @update:model-value="handleToggle"
+  >
+    <TabsList ref="listRef" :class="[$style.list, $style[align], { [$style.single]: normalizedList.length <= 1 }]">
       <!-- 流体滑动胶囊高亮块 -->
       <div
-        v-show="pillVisible"
-        :class="$style.slidingPill"
+        v-show="pillVisible && normalizedList.length > 1"
+        :class="[$style.slidingPill, { [$style.pillAnimate]: pillAnimate }]"
         :style="pillStyle"
       />
-      <li
-        v-for="(item, index) in list"
-        :key="item[itemKey]"
-        :ref="el => setItemRef(el, index, item[itemKey])"
-        :class="[$style.listItem, {[$style.active]: modelValue == item[itemKey]}]"
-        tabindex="-1"
-        role="tab"
-        :aria-label="item[itemLabel]"
+      <TabsTrigger
+        v-for="(item, index) in normalizedList"
+        :key="item.encodedKey"
+        :ref="el => setItemRef(el, index, item.encodedKey)"
+        :value="item.encodedKey"
+        :class="[$style.listItem, { [$style.active]: item.rawValue == modelValue }]"
+        :aria-label="item.label"
         ignore-tip
-        :aria-selected="modelValue == item[itemKey]"
-        @click="handleToggle(item[itemKey])"
       >
-        <span :class="$style.label">{{ item[itemLabel] }}</span>
-      </li>
-    </ul>
-  </div>
+        <span :class="$style.label">{{ item.label }}</span>
+      </TabsTrigger>
+    </TabsList>
+  </TabsRoot>
 </template>
 
 <script>
 import { ref, watch, nextTick, onMounted, onBeforeUnmount, computed } from '@common/utils/vueTools'
+import { TabsList, TabsRoot, TabsTrigger } from 'radix-vue'
+
+const EMPTY_KEY = '__LX_EMPTY__'
+const encodeKey = val => {
+  if (val === '' || val == null) return EMPTY_KEY
+  return `${typeof val}:${String(val)}`
+}
 
 export default {
+  components: {
+    TabsRoot,
+    TabsList,
+    TabsTrigger,
+  },
   props: {
     list: {
       type: Array,
@@ -55,43 +68,77 @@ export default {
   },
   emits: ['update:modelValue', 'change'],
   setup(props, { emit }) {
-    const containerRef = ref(null)
+    const listRef = ref(null)
     const itemRefs = new Map()
     const pillLeft = ref(0)
     const pillWidth = ref(0)
     const pillVisible = ref(false)
+    const pillAnimate = ref(false)
+    let resizeObserver = null
+    let animateRafId = null
 
-    const setItemRef = (el, index, id) => {
-      const key = String(id)
-      if (el) {
-        itemRefs.set(key, el)
+    const normalizedList = computed(() => {
+      return props.list.map(item => {
+        const rawValue = item[props.itemKey]
+        return {
+          raw: item,
+          rawValue,
+          encodedKey: encodeKey(rawValue),
+          label: item[props.itemLabel],
+        }
+      })
+    })
+
+    const internalValue = computed(() => encodeKey(props.modelValue))
+
+    const setItemRef = (el, _index, encodedKey) => {
+      const domEl = el?.$el ?? el
+      if (domEl instanceof HTMLElement) {
+        itemRefs.set(encodedKey, domEl)
       } else {
-        itemRefs.delete(key)
+        itemRefs.delete(encodedKey)
       }
     }
 
-    const updatePillPosition = () => {
+    const updatePillPosition = (animate = false) => {
       void nextTick(() => {
-        const activeKey = String(props.modelValue)
-        const activeEl = itemRefs.get(activeKey)
-        if (activeEl && containerRef.value) {
-          const listRect = activeEl.parentElement.getBoundingClientRect()
-          const itemRect = activeEl.getBoundingClientRect()
-          pillLeft.value = itemRect.left - listRect.left
-          pillWidth.value = itemRect.width
-          pillVisible.value = true
-        } else {
+        const activeEl = itemRefs.get(internalValue.value)
+        const listEl = listRef.value?.$el ?? listRef.value
+        if (!activeEl || !listEl) {
           pillVisible.value = false
+          pillAnimate.value = false
+          return
         }
+
+        const nextLeft = activeEl.offsetLeft
+        const nextWidth = activeEl.offsetWidth
+
+        if (!animate || !pillVisible.value) {
+          // Snap geometry synchronously without animation on first paint / resize
+          pillAnimate.value = false
+          pillLeft.value = nextLeft
+          pillWidth.value = nextWidth
+          pillVisible.value = true
+          void listEl.offsetWidth
+          return
+        }
+
+        pillAnimate.value = true
+        if (animateRafId != null) cancelAnimationFrame(animateRafId)
+        animateRafId = requestAnimationFrame(() => {
+          animateRafId = null
+          pillLeft.value = nextLeft
+          pillWidth.value = nextWidth
+        })
       })
     }
 
     watch(() => props.modelValue, () => {
-      updatePillPosition()
+      updatePillPosition(true)
     })
 
     watch(() => props.list, () => {
-      updatePillPosition()
+      updatePillPosition(false)
     }, { deep: true })
 
     let resizeRafId = null
@@ -99,42 +146,60 @@ export default {
       if (resizeRafId != null) return
       resizeRafId = requestAnimationFrame(() => {
         resizeRafId = null
-        updatePillPosition()
+        updatePillPosition(false)
       })
     }
 
     onMounted(() => {
-      updatePillPosition()
+      updatePillPosition(false)
       window.addEventListener('resize', handleResize, { passive: true })
+      const listEl = listRef.value?.$el ?? listRef.value
+      if (typeof ResizeObserver !== 'undefined' && listEl instanceof HTMLElement) {
+        resizeObserver = new ResizeObserver(handleResize)
+        resizeObserver.observe(listEl)
+      }
+      void document.fonts?.ready?.then(() => {
+        updatePillPosition(false)
+      })
     })
 
     onBeforeUnmount(() => {
       window.removeEventListener('resize', handleResize)
+      resizeObserver?.disconnect()
+      resizeObserver = null
       if (resizeRafId != null) {
         cancelAnimationFrame(resizeRafId)
         resizeRafId = null
+      }
+      if (animateRafId != null) {
+        cancelAnimationFrame(animateRafId)
+        animateRafId = null
       }
       itemRefs.clear()
     })
 
     const pillStyle = computed(() => {
       return {
-        transform: `translateX(${pillLeft.value}px)`,
+        transform: `translate3d(${pillLeft.value}px, 0, 0)`,
         width: `${pillWidth.value}px`,
       }
     })
 
-    const handleToggle = id => {
-      if (id == props.modelValue) return
-      emit('update:modelValue', id)
-      emit('change', id)
+    const handleToggle = encodedKey => {
+      const matched = normalizedList.value.find(item => item.encodedKey === encodedKey)
+      if (!matched || matched.rawValue == props.modelValue) return
+      emit('update:modelValue', matched.rawValue)
+      emit('change', matched.rawValue)
     }
 
     return {
-      containerRef,
+      listRef,
+      normalizedList,
+      internalValue,
       setItemRef,
       pillStyle,
       pillVisible,
+      pillAnimate,
       handleToggle,
     }
   },
@@ -146,16 +211,19 @@ export default {
 
 .tabWrapper {
   position: relative;
-  width: 100%;
+  width: auto;
+  max-width: 100%;
   display: flex;
 
   &.left {
     justify-content: flex-start;
   }
   &.center {
+    width: 100%;
     justify-content: center;
   }
   &.right {
+    width: 100%;
     justify-content: flex-end;
   }
 }
@@ -164,11 +232,27 @@ export default {
   position: relative;
   display: inline-flex;
   flex-flow: row nowrap;
-  font-size: 13px;
-  gap: 8px;
-  padding: 4px;
+  font-size: 12.5px;
+  gap: 2px;
+  padding: 2px;
+  border-radius: @radius-pill;
+  background-color: var(--ui-surface-muted);
+  border: 1px solid var(--ui-card-border);
   align-items: center;
   box-sizing: border-box;
+
+  &.single {
+    padding: 0;
+    border: none;
+    background-color: transparent;
+
+    .listItem {
+      height: 30px;
+      padding: 0 14px;
+      background-color: var(--ui-card-bg);
+      border: 1px solid var(--ui-card-border);
+    }
+  }
 }
 
 // 流体滑动胶囊高亮块
@@ -176,15 +260,27 @@ export default {
   position: absolute;
   top: 50%;
   left: 0;
-  margin-top: -14px;
-  height: 28px;
+  margin-top: -13px;
+  height: 26px;
   border-radius: @radius-pill;
-  background-color: var(--color-primary-alpha-800);
-  box-shadow: inset 0 0.5px 0 0 rgba(255, 255, 255, 0.25), 0 2px 6px -1px rgba(0, 0, 0, 0.06);
+  background-color: var(--ym-floating);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
   pointer-events: none;
   z-index: 0;
-  transition: transform @spring-smooth, width @spring-smooth, opacity @transition-fast;
-  will-change: transform, width;
+  transition: none;
+  .mixin-motion-crisp();
+
+  &.pillAnimate {
+    transition:
+      transform var(--motion-dur-glide) var(--motion-ease-glide),
+      width var(--motion-dur-fast) var(--motion-ease-snappy),
+      opacity var(--motion-dur-quick) var(--motion-ease-out);
+  }
+}
+
+:global(html.theme-dark) .slidingPill {
+  background-color: var(--ym-raised);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
 }
 
 .listItem {
@@ -193,31 +289,33 @@ export default {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 5px 14px;
+  border: none;
+  background: transparent;
+  padding: 4px 13px;
+  height: 26px;
   border-radius: @radius-pill;
   cursor: pointer;
   color: var(--color-font-label);
-  font-weight: 500;
+  font-size: inherit;
+  font-weight: 600;
   letter-spacing: -0.005em;
+  outline: none;
   user-select: none;
-  transition: color @spring-snappy, transform @spring-press;
+  transition: color var(--motion-dur-quick) var(--motion-ease-out);
 
   &:hover {
     color: var(--color-font);
   }
 
-  &:active {
-    transform: scale(0.94);
+  &:focus-visible {
+    box-shadow: 0 0 0 2px var(--color-primary-alpha-700);
   }
 
-  &.active {
+  &.active,
+  &[data-state='active'] {
     color: var(--color-primary);
     cursor: default;
     font-weight: 600;
-
-    &:active {
-      transform: none;
-    }
   }
 }
 

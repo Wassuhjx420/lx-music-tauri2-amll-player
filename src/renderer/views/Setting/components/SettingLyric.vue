@@ -1,28 +1,61 @@
-<template lang="pug">
-dt#lyric {{ $t('setting__lyric') }}
-dd
-  h3#lyric_apple {{ $t('setting__lyric_apple') }}
-  .p(:class="$style.row")
-    label(:class="$style.label" for="setting_lyric_apple_authorization") {{ $t('setting__lyric_apple_authorization') }}
-    base-input#setting_lyric_apple_authorization(
-      v-model="draftAuthorization" :class="$style.input" type="text" :trim="false"
-      :placeholder="$t('setting__lyric_apple_authorization_placeholder')")
-    base-btn(min :class="$style.saveBtn" :disabled="!isAuthDirty" @click="saveAuthorization") {{ savedFields.authorization && !isAuthDirty ? $t('setting__lyric_apple_saved') : $t('btn_save') }}
-  .p(:class="$style.row")
-    label(:class="$style.label" for="setting_lyric_apple_media_user_token") {{ $t('setting__lyric_apple_media_user_token') }}
-    base-input#setting_lyric_apple_media_user_token(
-      v-model="draftMediaUserToken" :class="$style.input" type="text"
-      :placeholder="$t('setting__lyric_apple_media_user_token_placeholder')")
-    base-btn(min :class="$style.saveBtn" :disabled="!isTokenDirty" @click="saveMediaUserToken") {{ savedFields.mediaUserToken && !isTokenDirty ? $t('setting__lyric_apple_saved') : $t('btn_save') }}
-  .p(:class="$style.row")
-    label(:class="$style.label" for="setting_lyric_apple_storefront") {{ $t('setting__lyric_apple_storefront') }}
-    base-input#setting_lyric_apple_storefront(
-      v-model="draftStorefront" :class="$style.input" type="text" placeholder="cn")
-    base-btn(min :class="$style.saveBtn" :disabled="!isStorefrontDirty" @click="saveStorefront") {{ savedFields.storefront && !isStorefrontDirty ? $t('setting__lyric_apple_saved') : $t('btn_save') }}
-  .p(:class="$style.actions")
-    base-btn(min :disabled="isTesting || !isAppleMusicConfigured()" @click="testConnection") {{ testButtonLabel }}
-    span(v-if="testMessage" :class="[$style.status, {[$style.error]: testStatus == 'error'}]") {{ testMessage }}
-
+<template>
+  <div>
+    <SettingSection id="lyric_apple" :title="$t('setting__lyric_apple')">
+      <template #actions>
+        <base-btn min :disabled="isTesting || !isAppleMusicConfigured()" @click="testConnection">
+          {{ testButtonLabel }}
+        </base-btn>
+      </template>
+      <SettingRow :label="$t('setting__lyric_apple_authorization')" stacked>
+        <div :class="$style.row">
+          <base-input
+            id="setting_lyric_apple_authorization"
+            v-model="draftAuthorization"
+            :class="$style.input"
+            type="text"
+            :trim="false"
+            :placeholder="$t('setting__lyric_apple_authorization_placeholder')"
+          />
+          <base-btn min :variant="isAuthDirty ? 'primary' : 'default'" :disabled="!isAuthDirty" @click="saveAuthorization">
+            {{ savedFields.authorization && !isAuthDirty ? $t('setting__lyric_apple_saved') : $t('btn_save') }}
+          </base-btn>
+        </div>
+      </SettingRow>
+      <SettingRow :label="$t('setting__lyric_apple_media_user_token')" stacked>
+        <div :class="$style.row">
+          <base-input
+            id="setting_lyric_apple_media_user_token"
+            v-model="draftMediaUserToken"
+            :class="$style.input"
+            type="text"
+            :placeholder="$t('setting__lyric_apple_media_user_token_placeholder')"
+          />
+          <base-btn min :variant="isTokenDirty ? 'primary' : 'default'" :disabled="!isTokenDirty" @click="saveMediaUserToken">
+            {{ savedFields.mediaUserToken && !isTokenDirty ? $t('setting__lyric_apple_saved') : $t('btn_save') }}
+          </base-btn>
+        </div>
+      </SettingRow>
+      <SettingRow :label="$t('setting__lyric_apple_storefront')">
+        <div :class="$style.row">
+          <base-input
+            id="setting_lyric_apple_storefront"
+            v-model="draftStorefront"
+            :class="$style.storefrontInput"
+            type="text"
+            placeholder="cn"
+          />
+          <base-btn min :variant="isStorefrontDirty ? 'primary' : 'default'" :disabled="!isStorefrontDirty" @click="saveStorefront">
+            {{ savedFields.storefront && !isStorefrontDirty ? $t('setting__lyric_apple_saved') : $t('btn_save') }}
+          </base-btn>
+        </div>
+      </SettingRow>
+      <SettingRow v-if="testMessage" :label="testMessage">
+        <span :class="[$style.status, { [$style.error]: testStatus == 'error' }]">
+          {{ testStatus == 'error' ? 'Failed' : 'OK' }}
+        </span>
+      </SettingRow>
+    </SettingSection>
+  </div>
 </template>
 
 <script>
@@ -30,11 +63,17 @@ import { computed, reactive, ref, watch } from '@common/utils/vueTools'
 import { useI18n } from '@renderer/plugins/i18n'
 import { appSetting, updateSetting } from '@renderer/store/setting'
 import { isAppleMusicConfigured, verifyAppleMusicCredentials } from '@renderer/core/music/lyricProvider'
+import SettingSection from './shared/SettingSection.vue'
+import SettingRow from './shared/SettingRow.vue'
 
 const normalizeStorefront = value => value.toLowerCase().replace(/[^a-z-]/g, '') || 'cn'
 
 export default {
   name: 'SettingLyric',
+  components: {
+    SettingSection,
+    SettingRow,
+  },
   setup() {
     const t = useI18n()
     const testStatus = ref('idle')
@@ -141,51 +180,28 @@ export default {
   display: flex;
   align-items: center;
   gap: 10px;
-}
-
-.label {
-  display: inline-block;
-  width: 190px;
-  flex-shrink: 0;
-  color: var(--color-font);
+  width: 100%;
 }
 
 .input {
   flex: 1;
   min-width: 0;
-  max-width: 380px;
   user-select: text;
 }
 
-.saveBtn {
-  margin-left: auto;
-  flex-shrink: 0;
-}
-
-.actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+.storefrontInput {
+  width: 100px;
+  user-select: text;
 }
 
 .status {
   color: var(--color-primary);
   font-size: 12px;
+  font-weight: 600;
 }
 
 .error {
   color: var(--color-danger, #e05b5b);
-}
-
-@media (max-width: 720px) {
-  .row {
-    flex-wrap: wrap;
-  }
-
-  .label {
-    width: 100%;
-    margin: 0 0 2px;
-  }
 }
 </style>
 

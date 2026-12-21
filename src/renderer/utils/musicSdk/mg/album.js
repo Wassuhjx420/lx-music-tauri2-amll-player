@@ -10,12 +10,14 @@ export default {
    * @param {*} page
    */
   async getAlbumDetail(id, page = 1) {
-    const list = await createHttpFetch(`http://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/queryAlbumSong?albumId=${id}&pageNo=${page}`)
+    const [list, listInfo] = await Promise.all([
+      createHttpFetch(`http://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/queryAlbumSong?albumId=${id}&pageNo=${page}`),
+      this.getAlbumInfo(id),
+    ])
     if (!list.songList) return Promise.reject(new Error('Get album list error.'))
 
     // 同 kg：共用的 musicInfo filter 不剥 explicit 文字，在专辑这一层补
     const songList = (filterMusicInfoList(list.songList) ?? []).map(item => ({ ...item, ...parseExplicitName(item.name) }))
-    const listInfo = await this.getAlbumInfo(id)
 
     return {
       list: songList || [],

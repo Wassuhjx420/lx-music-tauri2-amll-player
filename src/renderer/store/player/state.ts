@@ -36,6 +36,8 @@ export const musicInfo = window.lxData.musicInfo = reactive<PlayerMusicInfo>({
 
 export const isPlay = ref(false)
 
+export const lastTrackSwitchDir = ref<'next' | 'prev'>('next')
+
 export const status = window.lxData.status = ref('')
 
 export const statusText = ref('')

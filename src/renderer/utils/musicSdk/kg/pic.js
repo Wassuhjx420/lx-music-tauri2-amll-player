@@ -6,6 +6,7 @@ export default {
       'http://media.store.kugou.com/v1/get_res_privilege',
       {
         method: 'POST',
+        timeout: 6000,
         headers: {
           'KG-RC': 1,
           'KG-THash': 'expand_search_manager.cpp:852736169:451',

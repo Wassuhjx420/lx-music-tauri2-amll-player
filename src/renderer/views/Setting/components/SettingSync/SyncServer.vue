@@ -1,19 +1,26 @@
-<template lang="pug">
-dd
-  h3 {{ syncEnableServerTitle }}
-  div
-    .p.small {{ $t('setting__sync_server_auth_code', { code: sync.server.status.code || '' }) }}
-    .p.small {{ $t('setting__sync_server_address', { address: sync.server.status.address.join(', ') || '' }) }}
-    .p.small {{ $t('setting__sync_server_device', { devices: syncDevices }) }}
-    .p.gap-top
-      .p.small {{ $t('setting__sync_server_port') }}
-      div
-        base-input.gap-left(:class="$style.portInput" :model-value="appSetting['sync.server.port']" :disabled="sync.enable" type="number" :placeholder="$t('setting__sync_server_port_tip')" @update:model-value="setSyncServerPort")
-
-    .p.gap-top
-      base-btn.btn(min :disabled="!sync.server.status.status" @click="refreshSyncCode") {{ $t('setting__sync_server_refresh_code') }}
-      base-btn.btn(min @click="isShowDeviceListModal = true") {{ $t('setting__sync_server_show_device_list') }}
-  ServerDeviceListModal(v-model="isShowDeviceListModal")
+<template>
+  <div>
+    <SettingSection :title="syncEnableServerTitle">
+      <template #actions>
+        <base-btn min :disabled="!sync.server.status.status" @click="refreshSyncCode">{{ $t('setting__sync_server_refresh_code') }}</base-btn>
+        <base-btn min @click="isShowDeviceListModal = true">{{ $t('setting__sync_server_show_device_list') }}</base-btn>
+      </template>
+      <SettingRow :label="$t('setting__sync_server_auth_code', { code: sync.server.status.code || '' })" />
+      <SettingRow :label="$t('setting__sync_server_address', { address: sync.server.status.address.join(', ') || '' })" />
+      <SettingRow :label="$t('setting__sync_server_device', { devices: syncDevices })" />
+      <SettingRow :label="$t('setting__sync_server_port')">
+        <base-input
+          :class="$style.portInput"
+          :model-value="appSetting['sync.server.port']"
+          :disabled="sync.enable"
+          type="number"
+          :placeholder="$t('setting__sync_server_port_tip')"
+          @update:model-value="setSyncServerPort"
+        />
+      </SettingRow>
+    </SettingSection>
+    <ServerDeviceListModal v-model="isShowDeviceListModal" />
+  </div>
 </template>
 
 <script>
@@ -24,11 +31,15 @@ import { useI18n } from '@renderer/plugins/i18n'
 import { appSetting, updateSetting } from '@renderer/store/setting'
 import { debounce } from '@common/utils/common'
 import ServerDeviceListModal from './ServerDeviceListModal.vue'
+import SettingSection from '../shared/SettingSection.vue'
+import SettingRow from '../shared/SettingRow.vue'
 
 export default {
   name: 'SettingSyncServer',
   components: {
     ServerDeviceListModal,
+    SettingSection,
+    SettingRow,
   },
   setup() {
     const t = useI18n()

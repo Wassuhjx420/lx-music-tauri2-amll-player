@@ -1,5 +1,6 @@
 import { httpFetch } from '../../request'
 import { weapi } from './utils/crypto'
+import { normalizePicUrl } from './utils'
 import { formatPlayTime, sizeFormate } from '../../index'
 // https://github.com/Binaryify/NeteaseCloudMusicApi/blob/master/module/song_detail.js
 
@@ -62,7 +63,7 @@ export default {
           source: 'wy',
           interval: formatPlayTime(item.dt / 1000),
           songmid: item.id,
-          img: item.al?.picUrl ?? '',
+          img: normalizePicUrl(item.al?.picUrl),
           lrc: null,
           otherSource: null,
           types,
@@ -78,7 +79,7 @@ export default {
           source: 'wy',
           interval: formatPlayTime(item.dt / 1000),
           songmid: item.id,
-          img: item.al?.picUrl,
+          img: normalizePicUrl(item.al?.picUrl),
           lrc: null,
           otherSource: null,
           types,

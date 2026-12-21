@@ -1,6 +1,6 @@
 pub mod db;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,13 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tauri::State;
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteFont, IDWriteFontCollection,
+    IDWriteLocalizedStrings, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_REGULAR,
+    DWRITE_INFORMATIONAL_STRING_FULL_NAME, DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME,
+};
+use windows_core::{BOOL, PCWSTR};
 use winreg::enums::HKEY_CURRENT_USER;
 use winreg::enums::HKEY_LOCAL_MACHINE;
 use winreg::RegKey;
@@ -76,6 +83,7 @@ pub struct FileStats {
 
 pub struct AppStorage {
     data_dir: PathBuf,
+    portable_mode: bool,
     theme_images_dir: PathBuf,
     built_in_themes: Vec<Value>,
     setting: RwLock<Map<String, Value>>,
@@ -88,7 +96,7 @@ pub struct AppStorage {
 
 impl AppStorage {
     pub fn init() -> Result<Self, String> {
-        let data_dir = resolve_data_dir()?;
+        let (data_dir, portable_mode) = resolve_data_dir_with_mode()?;
         fs::create_dir_all(&data_dir)
             .map_err(|e| format!("failed to create data dir {:?}: {e}", data_dir))?;
 
@@ -107,6 +115,7 @@ impl AppStorage {
 
         Ok(Self {
             data_dir,
+            portable_mode,
             theme_images_dir,
             built_in_themes,
             setting: RwLock::new(setting),
@@ -123,6 +132,11 @@ impl AppStorage {
         &self.data_dir
     }
 
+    /// Returns `true` when data is stored next to the executable (portable mode).
+    pub fn is_portable_mode(&self) -> bool {
+        self.portable_mode
+    }
+
     #[allow(dead_code)]
     pub fn theme_images_dir(&self) -> &Path {
         &self.theme_images_dir
@@ -130,6 +144,18 @@ impl AppStorage {
 
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("lx.data.db")
+    }
+
+    /// Shrinks backend memory: releases OS working set (host + WebView2 children),
+    /// and lets the caller-owned SQLite handle release its page cache when `db` is given.
+    pub fn trim_memory(&self) {
+        trim_backend_memory_sync();
+    }
+
+    /// Same as [`Self::trim_memory`] but also shrinks the SQLite in-memory cache.
+    pub fn trim_memory_with_db(&self, db: &crate::storage::db::SqliteDb) {
+        db.shrink_memory();
+        self.trim_memory();
     }
 
     pub fn get_setting(&self) -> Value {
@@ -390,46 +416,90 @@ impl AppStorage {
     pub fn get_system_fonts(&self) -> Vec<String> {
         read_windows_system_fonts()
     }
+
+    pub fn get_system_font_families(&self) -> Vec<SystemFontFamilyInfo> {
+        read_windows_system_font_families()
+    }
 }
 
-fn resolve_data_dir() -> Result<PathBuf, String> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemFontFaceInfo {
+    pub weight: u16,
+    pub names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemFontFamilyInfo {
+    pub family: String,
+    pub label_zh: String,
+    pub label_tw: String,
+    pub supports_latin: bool,
+    pub supports_cjk: bool,
+    pub faces: Vec<SystemFontFaceInfo>,
+}
+
+/// Detects portable mode markers next to the executable.
+/// Markers: a `portable` file, a `portable.txt` file, or an existing `LxDatas` directory.
+fn detect_portable_data_dir(exe_dir: &Path) -> Option<PathBuf> {
+    if exe_dir.join("portable").is_file()
+        || exe_dir.join("portable.txt").is_file()
+        || exe_dir.join("LxDatas").is_dir()
+    {
+        Some(exe_dir.join("LxDatas"))
+    } else {
+        None
+    }
+}
+
+/// Resolves the data directory and reports whether portable mode is active.
+/// Priority: `LX_DATA_DIR` -> `dev-data` -> portable markers -> default AppData dir.
+fn resolve_data_dir_with_mode() -> Result<(PathBuf, bool), String> {
     if let Ok(env_dir) = std::env::var("LX_DATA_DIR") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
+            return Ok((PathBuf::from(trimmed), false));
         }
     }
 
     if let Ok(cwd) = std::env::current_dir() {
         let direct = cwd.join("dev-data");
         if direct.is_dir() {
-            return Ok(direct);
+            return Ok((direct, false));
         }
         if let Some(parent) = cwd.parent() {
             let up = parent.join("dev-data");
             if up.is_dir() {
-                return Ok(up);
+                return Ok((up, false));
             }
         }
     }
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(mut dir) = exe.parent() {
+            let exe_dir = dir.to_path_buf();
             for _ in 0..4 {
                 let candidate = dir.join("dev-data");
                 if candidate.is_dir() {
-                    return Ok(candidate);
+                    return Ok((candidate, false));
                 }
                 match dir.parent() {
                     Some(p) => dir = p,
                     None => break,
                 }
             }
+            if let Some(portable_dir) = detect_portable_data_dir(&exe_dir) {
+                return Ok((portable_dir, true));
+            }
         }
     }
 
     let base = dirs::data_dir().ok_or_else(|| "cannot locate APPDATA directory".to_string())?;
-    Ok(base.join("cn.toside.music.desktop").join("LxDatas"))
+    Ok((
+        base.join("cn.toside.music.desktop").join("LxDatas"),
+        false,
+    ))
 }
 
 fn path_to_clean_string(path: &Path) -> String {
@@ -508,9 +578,68 @@ fn load_setting_map(path: &Path) -> Map<String, Value> {
         for (k, v) in src {
             map.insert(k.clone(), v.clone());
         }
+        migrate_legacy_lyric_fonts(src, &mut map);
     }
     ensure_default_download_path(&mut map);
     map
+}
+
+fn migrate_legacy_lyric_fonts(src: &Map<String, Value>, map: &mut Map<String, Value>) {
+    let has_explicit_latin = src.contains_key("common.fontLatin");
+    let has_explicit_cjk = src.contains_key("common.fontCjk");
+    let has_explicit_w_latin = src.contains_key("common.fontWeightLatin");
+    let has_explicit_w_cjk = src.contains_key("common.fontWeightCjk");
+
+    if let Some(legacy_weight) = src.get("common.fontWeight").and_then(|v| v.as_f64()) {
+        let clamped = (legacy_weight.round() as i64).clamp(100, 900);
+        if !has_explicit_w_latin {
+            map.insert("common.fontWeightLatin".to_string(), json!(clamped));
+        }
+        if !has_explicit_w_cjk {
+            map.insert("common.fontWeightCjk".to_string(), json!(clamped));
+        }
+    }
+
+    if !has_explicit_latin && !has_explicit_cjk {
+        let legacy_font = src
+            .get("common.font")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if !legacy_font.is_empty() {
+            let families = read_windows_system_font_families();
+            let mut latin = String::new();
+            let mut cjk = String::new();
+            for part in legacy_font.split(',') {
+                let token = part.trim().trim_matches('"').trim();
+                if token.is_empty() {
+                    continue;
+                }
+                if let Some(info) = match_legacy_font_family(token, &families) {
+                    if info.supports_cjk && cjk.is_empty() {
+                        cjk = info.family.clone();
+                    } else if info.supports_latin && !info.supports_cjk && latin.is_empty() {
+                        latin = info.family.clone();
+                    }
+                } else {
+                    let normalized = strip_font_style_suffix(token);
+                    if !normalized.is_empty() {
+                        if has_cjk_chars(&normalized) && cjk.is_empty() {
+                            cjk = normalized;
+                        } else if latin.is_empty() {
+                            latin = normalized;
+                        }
+                    }
+                }
+            }
+            if !latin.is_empty() {
+                map.insert("common.fontLatin".to_string(), Value::String(latin));
+            }
+            if !cjk.is_empty() {
+                map.insert("common.fontCjk".to_string(), Value::String(cjk));
+            }
+        }
+    }
 }
 
 fn ensure_default_download_path(map: &mut Map<String, Value>) {
@@ -601,6 +730,10 @@ fn default_setting_map() -> Map<String, Value> {
         "common.sourceNameType": "alias",
         "common.font": "",
         "common.fontWeight": 400,
+        "common.fontLatin": "",
+        "common.fontCjk": "",
+        "common.fontWeightLatin": 400,
+        "common.fontWeightCjk": 400,
         "common.isShowAnimation": true,
         "common.randomAnimate": false,
         "common.isAgreePact": true,
@@ -623,6 +756,7 @@ fn default_setting_map() -> Map<String, Value> {
         "player.preservesPitch": true,
         "player.isMaxOutputChannelCount": false,
         "player.mediaDeviceId": "default",
+        "player.wasapiExclusive": false,
         "player.isMediaDeviceRemovedStopPlay": false,
         "player.isShowLyricTranslation": false,
         "player.isShowLyricRoma": false,
@@ -765,6 +899,14 @@ fn read_windows_dark_theme() -> Option<bool> {
 }
 
 fn read_windows_system_fonts() -> Vec<String> {
+    let families = read_windows_system_font_families();
+    if !families.is_empty() {
+        return families.into_iter().map(|item| item.family).collect();
+    }
+    read_registry_font_families_fallback()
+}
+
+fn read_registry_font_families_fallback() -> Vec<String> {
     let mut set = BTreeSet::new();
     let subkey = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts";
     for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
@@ -773,15 +915,367 @@ fn read_windows_system_fonts() -> Vec<String> {
             for (name, _) in key.enum_values().flatten() {
                 let cleaned = clean_font_reg_name(&name);
                 for part in cleaned.split('&') {
-                    let font = part.trim();
+                    let font = strip_font_style_suffix(part.trim());
                     if !font.is_empty() && !font.starts_with('@') {
-                        set.insert(font.to_string());
+                        set.insert(font);
                     }
                 }
             }
         }
     }
-    set.into_iter().collect()
+    let non_dot: HashSet<String> = set
+        .iter()
+        .filter(|name| !name.starts_with('.'))
+        .map(|name| name.to_lowercase())
+        .collect();
+    set.into_iter()
+        .filter(|name| !name.starts_with('.') || !non_dot.contains(&name[1..].to_lowercase()))
+        .collect()
+}
+
+fn read_windows_system_font_families() -> Vec<SystemFontFamilyInfo> {
+    if let Ok(list) = read_dwrite_font_families() {
+        if !list.is_empty() {
+            return list;
+        }
+    }
+
+    read_registry_font_families_fallback()
+        .into_iter()
+        .map(|family| {
+            let is_cjk = has_cjk_chars(&family);
+            SystemFontFamilyInfo {
+                label_zh: if is_cjk { family.clone() } else { String::new() },
+                label_tw: String::new(),
+                supports_latin: true,
+                supports_cjk: is_cjk,
+                faces: vec![SystemFontFaceInfo {
+                    weight: 400,
+                    names: vec![family.clone()],
+                }],
+                family,
+            }
+        })
+        .collect()
+}
+
+fn read_dwrite_font_families() -> windows_core::Result<Vec<SystemFontFamilyInfo>> {
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let mut collection: Option<IDWriteFontCollection> = None;
+        factory.GetSystemFontCollection(&mut collection, false)?;
+        let Some(collection) = collection else {
+            return Ok(Vec::new());
+        };
+
+        let count = collection.GetFontFamilyCount();
+        let mut raw_list = Vec::with_capacity(count as usize);
+        let mut seen_families = HashSet::new();
+
+        for idx in 0..count {
+            let Ok(family) = collection.GetFontFamily(idx) else {
+                continue;
+            };
+            let Ok(names) = family.GetFamilyNames() else {
+                continue;
+            };
+            let Some(family_name) = read_dwrite_localized_string(&names, "en-us")
+                .or_else(|| read_dwrite_first_string(&names))
+            else {
+                continue;
+            };
+            if family_name.is_empty() || family_name.starts_with('@') {
+                continue;
+            }
+            let dedup_key = family_name.to_lowercase();
+            if !seen_families.insert(dedup_key) {
+                continue;
+            }
+
+            let probe_font = family
+                .GetFirstMatchingFont(
+                    DWRITE_FONT_WEIGHT_REGULAR,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                )
+                .or_else(|_| family.GetFont(0));
+            let Ok(probe_font) = probe_font else {
+                continue;
+            };
+            if probe_font.IsSymbolFont().as_bool() {
+                continue;
+            }
+
+            let supports_latin = font_has_char(&probe_font, 'A')
+                && font_has_char(&probe_font, 'a')
+                && font_has_char(&probe_font, '0');
+            let supports_cjk = font_has_char(&probe_font, '中')
+                || font_has_char(&probe_font, '的')
+                || font_has_char(&probe_font, '一');
+            if !supports_latin && !supports_cjk {
+                continue;
+            }
+
+            let label_zh = read_dwrite_localized_string(&names, "zh-cn")
+                .or_else(|| read_dwrite_localized_string(&names, "zh-hans"))
+                .unwrap_or_default();
+            let label_tw = read_dwrite_localized_string(&names, "zh-tw")
+                .or_else(|| read_dwrite_localized_string(&names, "zh-hant"))
+                .or_else(|| read_dwrite_localized_string(&names, "zh-hk"))
+                .unwrap_or_default();
+
+            let mut weight_faces: BTreeMap<u16, Vec<String>> = BTreeMap::new();
+            let font_count = family.GetFontCount();
+            for f_idx in 0..font_count {
+                let Ok(font) = family.GetFont(f_idx) else {
+                    continue;
+                };
+                if font.GetStyle() != DWRITE_FONT_STYLE_NORMAL
+                    || font.GetStretch() != DWRITE_FONT_STRETCH_NORMAL
+                {
+                    continue;
+                }
+                let weight = font.GetWeight().0.clamp(100, 950) as u16;
+                let entry = weight_faces.entry(weight).or_default();
+                collect_font_lookup_names(&font, &family_name, &label_zh, weight, entry);
+            }
+
+            if weight_faces.is_empty() {
+                let mut fallback_names = vec![family_name.clone()];
+                if !label_zh.is_empty() && !label_zh.eq_ignore_ascii_case(&family_name) {
+                    fallback_names.push(label_zh.clone());
+                }
+                weight_faces.insert(400, fallback_names);
+            }
+
+            let faces = weight_faces
+                .into_iter()
+                .map(|(weight, names)| SystemFontFaceInfo { weight, names })
+                .collect();
+
+            raw_list.push(SystemFontFamilyInfo {
+                family: family_name,
+                label_zh,
+                label_tw,
+                supports_latin,
+                supports_cjk,
+                faces,
+            });
+        }
+
+        let non_dot: HashSet<String> = raw_list
+            .iter()
+            .filter(|item| !item.family.starts_with('.'))
+            .map(|item| item.family.to_lowercase())
+            .collect();
+
+        let mut filtered: Vec<SystemFontFamilyInfo> = raw_list
+            .into_iter()
+            .filter(|item| {
+                !item.family.starts_with('.') || !non_dot.contains(&item.family[1..].to_lowercase())
+            })
+            .collect();
+
+        filtered.sort_by(|a, b| a.family.to_lowercase().cmp(&b.family.to_lowercase()));
+        Ok(filtered)
+    }
+}
+
+unsafe fn font_has_char(font: &IDWriteFont, ch: char) -> bool {
+    font.HasCharacter(ch as u32)
+        .map(|b| b.as_bool())
+        .unwrap_or(false)
+}
+
+unsafe fn read_dwrite_localized_string(
+    strings: &IDWriteLocalizedStrings,
+    locale: &str,
+) -> Option<String> {
+    let mut wide: Vec<u16> = locale.encode_utf16().collect();
+    wide.push(0);
+    let mut idx = 0u32;
+    let mut exists = BOOL(0);
+    if strings
+        .FindLocaleName(PCWSTR(wide.as_ptr()), &mut idx, &mut exists)
+        .is_err()
+        || !exists.as_bool()
+    {
+        return None;
+    }
+    read_dwrite_string_at(strings, idx)
+}
+
+unsafe fn read_dwrite_first_string(strings: &IDWriteLocalizedStrings) -> Option<String> {
+    if strings.GetCount() == 0 {
+        return None;
+    }
+    read_dwrite_string_at(strings, 0)
+}
+
+unsafe fn read_dwrite_string_at(strings: &IDWriteLocalizedStrings, idx: u32) -> Option<String> {
+    let len = strings.GetStringLength(idx).ok()?;
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    strings.GetString(idx, &mut buf).ok()?;
+    let val = String::from_utf16_lossy(&buf[..len as usize])
+        .trim()
+        .to_string();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+unsafe fn collect_dwrite_all_strings(strings: &IDWriteLocalizedStrings, out: &mut Vec<String>) {
+    let count = strings.GetCount();
+    for idx in 0..count {
+        if let Some(val) = read_dwrite_string_at(strings, idx) {
+            if !out.iter().any(|existing| existing == &val) {
+                out.push(val);
+            }
+        }
+    }
+}
+
+unsafe fn collect_font_lookup_names(
+    font: &IDWriteFont,
+    family_name: &str,
+    label_zh: &str,
+    weight: u16,
+    out: &mut Vec<String>,
+) {
+    for info_id in [
+        DWRITE_INFORMATIONAL_STRING_FULL_NAME,
+        DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME,
+    ] {
+        let mut info_strings: Option<IDWriteLocalizedStrings> = None;
+        let mut exists = BOOL(0);
+        if font
+            .GetInformationalStrings(info_id, &mut info_strings, &mut exists)
+            .is_ok()
+            && exists.as_bool()
+        {
+            if let Some(strings) = info_strings {
+                collect_dwrite_all_strings(&strings, out);
+            }
+        }
+    }
+    if weight == 400 {
+        if !out.iter().any(|s| s == family_name) {
+            out.push(family_name.to_string());
+        }
+        if !label_zh.is_empty() && !out.iter().any(|s| s == label_zh) {
+            out.push(label_zh.to_string());
+        }
+    }
+}
+
+fn has_cjk_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c))
+}
+
+fn strip_font_style_suffix(raw: &str) -> String {
+    const SUFFIXES: &[&str] = &[
+        "ultra light",
+        "extra light",
+        "semi light",
+        "demi light",
+        "semi bold",
+        "demi bold",
+        "extra bold",
+        "ultra bold",
+        "ultralight",
+        "extralight",
+        "semilight",
+        "demilight",
+        "xlight",
+        "semibold",
+        "demibold",
+        "extrabold",
+        "ultrabold",
+        "hairline",
+        "regular",
+        "normal",
+        "medium",
+        "heavy",
+        "black",
+        "light",
+        "thin",
+        "bold",
+        "italic",
+        "oblique",
+        "slanted",
+        "book",
+        "roman",
+        "plain",
+        "常规体",
+        "标准体",
+        "极细体",
+        "纤细体",
+        "特细体",
+        "细体",
+        "中黑体",
+        "中粗体",
+        "特粗体",
+        "粗体",
+        "斜体",
+    ];
+    let mut current = raw.trim().trim_matches('"').trim_start_matches('.').trim().to_string();
+    loop {
+        let lower = current.to_lowercase();
+        let mut matched_len = 0usize;
+        for suffix in SUFFIXES {
+            if lower == *suffix {
+                matched_len = current.len();
+                break;
+            }
+            if lower.ends_with(suffix) && current.len() > suffix.len() {
+                let prefix_len = current.len() - suffix.len();
+                let before = current[..prefix_len].chars().last();
+                if matches!(before, Some(' ' | '-' | '_')) {
+                    matched_len = suffix.len();
+                    break;
+                }
+            }
+        }
+        if matched_len == 0 || matched_len >= current.len() {
+            break;
+        }
+        current = current[..current.len() - matched_len]
+            .trim_end_matches(|c: char| c == ' ' || c == '-' || c == '_')
+            .trim()
+            .to_string();
+    }
+    current
+}
+
+fn match_legacy_font_family<'a>(
+    raw: &str,
+    families: &'a [SystemFontFamilyInfo],
+) -> Option<&'a SystemFontFamilyInfo> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct_candidates = [trimmed.to_string(), strip_font_style_suffix(trimmed)];
+    for candidate in direct_candidates {
+        if candidate.is_empty() {
+            continue;
+        }
+        let lower = candidate.to_lowercase();
+        if let Some(found) = families.iter().find(|f| {
+            f.family.to_lowercase() == lower
+                || (!f.label_zh.is_empty() && f.label_zh.to_lowercase() == lower)
+                || (!f.label_tw.is_empty() && f.label_tw.to_lowercase() == lower)
+        }) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn clean_font_reg_name(raw: &str) -> String {
@@ -1026,6 +1520,120 @@ pub fn trim_backend_memory_sync() {
 }
 
 #[tauri::command]
-pub async fn trim_backend_memory() {
-    trim_backend_memory_sync();
+pub async fn trim_backend_memory(
+    storage: State<'_, std::sync::Arc<AppStorage>>,
+    db: State<'_, std::sync::Arc<crate::storage::db::SqliteDb>>,
+) -> Result<(), String> {
+    storage.trim_memory_with_db(&db);
+    Ok(())
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "lx-portable-test-{}-{}-{}",
+                tag,
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn detect_portable_returns_none_without_marker() {
+        let guard = TempDirGuard::new("none");
+        assert_eq!(detect_portable_data_dir(&guard.0), None);
+    }
+
+    #[test]
+    fn detect_portable_with_portable_file_marker() {
+        let guard = TempDirGuard::new("file");
+        fs::write(guard.0.join("portable"), b"").expect("write marker");
+        assert_eq!(
+            detect_portable_data_dir(&guard.0),
+            Some(guard.0.join("LxDatas"))
+        );
+    }
+
+    #[test]
+    fn detect_portable_with_portable_txt_marker() {
+        let guard = TempDirGuard::new("txt");
+        fs::write(guard.0.join("portable.txt"), b"").expect("write marker");
+        assert_eq!(
+            detect_portable_data_dir(&guard.0),
+            Some(guard.0.join("LxDatas"))
+        );
+    }
+
+    #[test]
+    fn detect_portable_with_existing_lxdatas_dir() {
+        let guard = TempDirGuard::new("dir");
+        fs::create_dir_all(guard.0.join("LxDatas")).expect("create data dir");
+        assert_eq!(
+            detect_portable_data_dir(&guard.0),
+            Some(guard.0.join("LxDatas"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    #[test]
+    fn test_strip_font_style_suffix_and_dwrite_families() {
+        assert_eq!(strip_font_style_suffix("SF Pro Display Heavy"), "SF Pro Display");
+        assert_eq!(strip_font_style_suffix("SF Pro Display Black Italic"), "SF Pro Display");
+        assert_eq!(strip_font_style_suffix(".苹方-简 常规体"), "苹方-简");
+        assert_eq!(strip_font_style_suffix("Microsoft YaHei Bold"), "Microsoft YaHei");
+
+        let families = read_windows_system_font_families();
+        assert!(!families.is_empty());
+        assert!(!families.iter().any(|f| f.family == "SF Pro Display Heavy"));
+
+        if let Some(sf) = families.iter().find(|f| f.family == "SF Pro Display") {
+            assert!(sf.supports_latin);
+            assert!(!sf.supports_cjk);
+            assert!(sf.faces.iter().any(|face| face.weight == 700));
+            assert!(sf.faces.iter().any(|face| face.weight == 900));
+            println!("SF Pro Display faces: {:?}", sf.faces);
+        }
+
+        if let Some(pf) = families.iter().find(|f| f.family == "PingFang SC") {
+            assert!(pf.supports_cjk);
+            assert_eq!(pf.label_zh, "苹方-简");
+            assert!(!families.iter().any(|f| f.family == ".PingFang SC"));
+            println!("PingFang SC faces: {:?}", pf.faces);
+        }
+
+        let mut src = Map::new();
+        src.insert("common.font".to_string(), json!("SF Pro Display Heavy, .苹方-简 常规体"));
+        src.insert("common.fontWeight".to_string(), json!(800));
+        let mut map = default_setting_map();
+        migrate_legacy_lyric_fonts(&src, &mut map);
+        assert_eq!(map.get("common.fontWeightLatin"), Some(&json!(800)));
+        assert_eq!(map.get("common.fontWeightCjk"), Some(&json!(800)));
+        if families.iter().any(|f| f.family == "SF Pro Display") {
+            assert_eq!(map.get("common.fontLatin"), Some(&json!("SF Pro Display")));
+        }
+        if families.iter().any(|f| f.family == "PingFang SC") {
+            assert_eq!(map.get("common.fontCjk"), Some(&json!("PingFang SC")));
+        }
+    }
 }

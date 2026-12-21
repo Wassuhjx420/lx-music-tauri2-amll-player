@@ -1,3 +1,8 @@
+> **[HISTORICAL ARCHIVE — DO NOT FOLLOW]**
+> This document is the initial Electron-to-Tauri2 migration plan (legacy D:\ paths, superseded UI/HLS/desktop-lyric decisions). For active rules and architecture, read ../../AGENTS.md and ../ARCHITECTURE.md, ../PITFALLS.md, ../CURRENT_STATE.md.
+
+---
+
 # LX Music Tauri 2 + Rust 后端迁移优化计划书（三阶段完整实施方案）
 
 > **新独立项目路径**：`D:\lx-music-tauri2-amll-player`（独立仓库，与原 Electron 版彻底隔离）  

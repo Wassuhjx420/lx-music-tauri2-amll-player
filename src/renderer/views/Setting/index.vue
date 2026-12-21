@@ -1,56 +1,78 @@
 <template>
-  <div :class="$style.main">
-    <div class="scroll" :class="$style.toc">
-      <ul :class="$style.tocList" role="toolbar">
-        <li v-for="h2 in tocList" :key="h2.id" :class="$style.tocListItem" role="presentation">
-          <h2
-            :class="[$style.tocH2, {[$style.active]: avtiveComponentName == h2.id }]"
-            role="tab" :aria-selected="avtiveComponentName == h2.id"
-            :aria-label="h2.title" ignore-tip @click="toggleTab(h2.id)"
-          >
-            <transition name="list-active">
-              <svg-icon v-if="avtiveComponentName == h2.id" name="angle-right-solid" :class="$style.activeIcon" />
+  <div :class="$style.settingRoot">
+    <h1 :class="$style.pageHeroTitle">{{ $t('setting') }}</h1>
+    <div :class="$style.main">
+      <div class="scroll" :class="$style.toc">
+        <ul ref="tocListRef" :class="$style.tocList" role="toolbar">
+          <li
+            v-show="tocPillVisible"
+            :class="[$style.tocSlidingPill, { [$style.tocPillAnimate]: tocPillAnimate }]"
+            :style="tocPillStyle"
+            role="presentation"
+            aria-hidden="true"
+          />
+          <li v-for="h2 in tocList" :key="h2.id" :class="$style.tocListItem" role="presentation">
+            <button
+              type="button"
+              :data-indicator-key="h2.id"
+              :class="[$style.tocH2, { [$style.active]: avtiveComponentName == h2.id }]"
+              role="tab"
+              :aria-selected="avtiveComponentName == h2.id"
+              :aria-label="h2.title"
+              ignore-tip
+              @click="toggleTab(h2.id)"
+            >
+              <component
+                :is="h2.icon"
+                :size="16"
+                :stroke-width="avtiveComponentName == h2.id ? 2.15 : 1.85"
+                :class="$style.tocIcon"
+                aria-hidden="true"
+              />
+              <span :class="$style.tocTitle">{{ h2.title }}</span>
+            </button>
+          </li>
+        </ul>
+      </div>
+      <div ref="dom_content_ref" class="scroll" :class="$style.setting">
+        <div :class="$style.settingInner">
+          <dl :class="$style.settingBody">
+            <transition
+              :enter-active-class="$style.panelEnterActive"
+              :enter-from-class="$style.panelEnterFrom"
+            >
+              <component :is="avtiveComponentName" :key="avtiveComponentName" />
             </transition>
-            {{ h2.title }}
-          </h2>
-          <!-- <ul v-if="h2.children.length" :class="$style.tocList">
-            <li v-for="h3 in h2.children" :key="h3.id" :class="$style.tocSubListItem">
-              <h3 :class="[$style.tocH3, toc.activeId == h3.id ? $style.active : null]" :aria-label="h3.title">
-                <a :href="'#' + h3.id" @click.stop="toc.activeId = h3.id">{{ h3.title }}</a>
-              </h3>
-            </li>
-          </ul> -->
-        </li>
-      </ul>
-    </div>
-    <div ref="dom_content_ref" class="scroll" :class="$style.setting">
-      <dl>
-        <component :is="avtiveComponentName" />
-        <!-- <SettingBasic />
-        <SettingPlay />
-        <SettingPlayDetail />
-        <SettingDesktopLyric />
-        <SettingSearch />
-        <SettingList />
-        <SettingDownload />
-        <SettingSync />
-        <SettingHotKey />
-        <SettingNetwork />
-        <SettingOdc />
-        <SettingBackup />
-        <SettingOther />
-        <SettingUpdate />
-        <SettingAbout /> -->
-      </dl>
+          </dl>
+        </div>
+      </div>
     </div>
   </div>
 </template>
 
 <script>
 import { ref, computed, nextTick, defineAsyncComponent } from '@common/utils/vueTools'
-// import { currentStting } from './setting'
 import { useI18n } from '@renderer/plugins/i18n'
 import { useRoute } from '@common/utils/vueRouter'
+import { useSlidingIndicator } from '@renderer/utils/compositions/useSlidingIndicator'
+import {
+  Archive,
+  ArrowUpCircle,
+  Download,
+  FileText,
+  Globe,
+  Info,
+  Keyboard,
+  Layers,
+  ListMusic,
+  Play,
+  Radio,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  Wrench,
+} from '@lucide/vue'
 
 import SettingBasic from './components/SettingBasic.vue'
 
@@ -61,7 +83,6 @@ export default {
     SettingPlay: defineAsyncComponent(async() => import('./components/SettingPlay.vue')),
     SettingLyric: defineAsyncComponent(async() => import('./components/SettingLyric.vue')),
     SettingPlayDetail: defineAsyncComponent(async() => import('./components/SettingPlayDetail.vue')),
-    SettingDesktopLyric: defineAsyncComponent(async() => import('./components/SettingDesktopLyric.vue')),
     SettingSearch: defineAsyncComponent(async() => import('./components/SettingSearch.vue')),
     SettingList: defineAsyncComponent(async() => import('./components/SettingList.vue')),
     SettingDownload: defineAsyncComponent(async() => import('./components/SettingDownload.vue')),
@@ -80,32 +101,41 @@ export default {
     const route = useRoute()
 
     const dom_content_ref = ref(null)
+    const tocListRef = ref(null)
 
     const tocList = computed(() => {
       return [
-        { id: 'SettingBasic', title: t('setting__basic') },
-        { id: 'SettingPlay', title: t('setting__play') },
-        { id: 'SettingLyric', title: t('setting__lyric') },
-        { id: 'SettingPlayDetail', title: t('setting__play_detail') },
-        { id: 'SettingDesktopLyric', title: t('setting__desktop_lyric') },
-        { id: 'SettingSearch', title: t('setting__search') },
-        { id: 'SettingList', title: t('setting__list') },
-        { id: 'SettingDownload', title: t('setting__download') },
-        { id: 'SettingHotKey', title: t('setting__hot_key') },
-        { id: 'SettingSync', title: t('setting__sync') },
-        { id: 'SettingOpenAPI', title: t('setting__open_api') },
-        { id: 'SettingNetwork', title: t('setting__network') },
-        { id: 'SettingOdc', title: t('setting__odc') },
-        { id: 'SettingBackup', title: t('setting__backup') },
-        { id: 'SettingOther', title: t('setting__other') },
-        { id: 'SettingUpdate', title: t('setting__update') },
-        { id: 'SettingAbout', title: t('setting__about') },
+        { id: 'SettingBasic', title: t('setting__basic'), icon: SlidersHorizontal },
+        { id: 'SettingPlay', title: t('setting__play'), icon: Play },
+        { id: 'SettingLyric', title: t('setting__lyric'), icon: FileText },
+        { id: 'SettingPlayDetail', title: t('setting__play_detail'), icon: Sparkles },
+        { id: 'SettingSearch', title: t('setting__search'), icon: Search },
+        { id: 'SettingList', title: t('setting__list'), icon: ListMusic },
+        { id: 'SettingDownload', title: t('setting__download'), icon: Download },
+        { id: 'SettingHotKey', title: t('setting__hot_key'), icon: Keyboard },
+        { id: 'SettingSync', title: t('setting__sync'), icon: RefreshCw },
+        { id: 'SettingOpenAPI', title: t('setting__open_api'), icon: Radio },
+        { id: 'SettingNetwork', title: t('setting__network'), icon: Globe },
+        { id: 'SettingOdc', title: t('setting__odc'), icon: Wrench },
+        { id: 'SettingBackup', title: t('setting__backup'), icon: Archive },
+        { id: 'SettingOther', title: t('setting__other'), icon: Layers },
+        { id: 'SettingUpdate', title: t('setting__update'), icon: ArrowUpCircle },
+        { id: 'SettingAbout', title: t('setting__about'), icon: Info },
       ]
     })
 
     const avtiveComponentName = ref(route.query.name && tocList.value.some(t => t.id == route.query.name)
       ? route.query.name
       : tocList.value[0].id)
+
+    const {
+      pillVisible: tocPillVisible,
+      pillAnimate: tocPillAnimate,
+      pillStyle: tocPillStyle,
+    } = useSlidingIndicator(tocListRef, () => avtiveComponentName.value, {
+      mode: '2d',
+      watchSource: () => tocList.value.length,
+    })
 
     const toggleTab = id => {
       avtiveComponentName.value = id
@@ -119,140 +149,189 @@ export default {
 
     return {
       tocList,
+      tocListRef,
+      tocPillVisible,
+      tocPillAnimate,
+      tocPillStyle,
       avtiveComponentName,
       dom_content_ref,
       toggleTab,
     }
   },
-  // mounted() {
-  //   this.initTOC()
-  // },
-  // methods: {
-  //   initTOC() {
-  //     const list = this.$refs.dom_setting_list.children
-  //     const toc = []
-  //     let prevTitle
-  //     for (const item of list) {
-  //       if (item.tagName == 'DT') {
-  //         prevTitle = {
-  //           title: item.innerText.replace(/[（(].+?[)）]/, ''),
-  //           id: item.getAttribute('id'),
-  //           dom: item,
-  //           children: [],
-  //         }
-  //         toc.push(prevTitle)
-  //         continue
-  //       }
-  //       const h3 = item.querySelector('h3')
-  //       if (h3) {
-  //         prevTitle.children.push({
-  //           title: h3.innerText.replace(/[（(].+?[)）]/, ''),
-  //           id: h3.getAttribute('id'),
-  //           dom: h3,
-  //         })
-  //       }
-  //     }
-  //     console.log(toc)
-  //     this.toc.list = toc
-  //   },
-  //   handleListScroll(event) {
-  //     // console.log(event.target.scrollTop)
-  //   },
-  // },
 }
 </script>
 
 <style lang="less" module>
 @import '@renderer/assets/styles/layout.less';
 
-.main {
+.settingRoot {
   display: flex;
-  flex-flow: row nowrap;
+  flex-direction: column;
   height: 100%;
-  border-top: var(--color-list-header-border-bottom);
-}
-
-.toc {
-  flex: 0 0 17%;
-  min-width: 130px;
-  max-width: 200px;
-  overflow-y: scroll;
-  padding: 10px 6px;
+  overflow: hidden;
+  padding: 0 28px;
   box-sizing: border-box;
 }
 
+.pageHeroTitle {
+  flex: none;
+  margin: 0;
+  padding: 2px 4px 16px;
+  font-size: 34px;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.08;
+  color: var(--ym-ink);
+}
+
+.main {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-flow: row nowrap;
+  gap: 28px;
+}
+
+.toc {
+  flex: 0 0 176px;
+  min-width: 156px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 4px 0 112px;
+  box-sizing: border-box;
+
+  &::-webkit-scrollbar {
+    width: 0;
+  }
+}
+
+.tocList {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tocSlidingPill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: @radius-pill;
+  background-color: var(--ym-glass-raised);
+  pointer-events: none;
+  z-index: 0;
+  transition: none;
+  .mixin-motion-crisp();
+
+  &.tocPillAnimate {
+    transition:
+      transform var(--motion-dur-glide) var(--motion-ease-glide),
+      width var(--motion-dur-fast) var(--motion-ease-snappy),
+      height var(--motion-dur-fast) var(--motion-ease-snappy);
+  }
+}
+
+.tocListItem {
+  position: relative;
+  z-index: 1;
+}
+
 .tocH2 {
-  line-height: 1.4;
-  .mixin-ellipsis-1();
-  font-size: 13px;
-  color: var(--color-font);
-  padding: 8px 12px;
-  margin: 2px 0;
-  border-radius: @radius-sm;
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  border: none;
+  background: transparent;
+  line-height: 1.35;
+  font-size: 13.5px;
+  color: var(--ym-muted);
+  padding: 9px 14px;
+  border-radius: @radius-pill;
   font-weight: 500;
-  transition: background-color @transition-fast, color @transition-fast, transform @spring-press;
+  outline: none;
+  transition: background-color 150ms ease, color 150ms ease;
   user-select: none;
 
   &:not(.active) {
     cursor: pointer;
+
     &:hover {
-      background-color: var(--color-button-background-hover);
+      color: var(--ym-ink);
+      background-color: var(--ym-glass-surface);
     }
   }
 
-  &:active {
-    transform: scale(0.97);
+  &:focus-visible {
+    box-shadow: 0 0 0 2px var(--color-primary-alpha-700);
   }
 
   &.active {
-    color: var(--color-primary);
-    background-color: var(--color-primary-alpha-800);
-    font-weight: 600;
-    box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.25);
+    color: var(--ym-ink);
+    background-color: transparent;
   }
 }
 
-.activeIcon {
-  height: .9em;
-  width: .9em;
-  margin-left: -0.45em;
-  vertical-align: -0.05em;
+.panelEnterActive {
+  transition: opacity var(--motion-dur-quick) var(--motion-ease-out-cubic);
+}
+
+.panelEnterFrom {
+  opacity: 0;
+}
+
+.tocIcon {
+  flex: none;
+}
+
+.tocTitle {
+  flex: auto;
+  .mixin-ellipsis-1();
 }
 
 .setting {
-  padding: 15px 24px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 2px 10px 112px 0;
   font-size: 14px;
   box-sizing: border-box;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   height: 100%;
   position: relative;
-  width: 100%;
+}
+
+.settingInner {
+  max-width: 820px;
+}
+
+.settingBody {
+  margin: 0;
+
+  > div {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+
+    > section {
+      margin-bottom: 0;
+    }
+  }
 
   :global {
     dt {
-      border-left: none;
-      padding: 0;
-      margin: 20px 0 10px 4px;
-      font-size: 15px;
-      font-weight: 600;
-      letter-spacing: -0.01em;
-      color: var(--color-font);
-
-      &:first-child {
-        margin-top: 5px;
-      }
-
-      + dd h3 {
-        margin-top: 0;
-      }
+      display: none;
     }
 
     dd {
-      border-radius: @radius-md;
-      background-color: var(--color-primary-alpha-900);
-      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.2), 0 1px 3px rgba(0, 0, 0, 0.03);
-      padding: 14px 16px;
-      margin-bottom: 18px;
+      grid-column: 1 / -1;
+      border-radius: 18px;
+      background-color: var(--ym-surface);
+      border: 1px solid var(--ym-line);
+      padding: 16px 18px;
+      margin-bottom: 0;
 
       > div {
         padding: 0;
@@ -260,16 +339,16 @@ export default {
     }
 
     h3 {
-      font-size: 12px;
-      margin: 18px 0 10px;
-      font-weight: 600;
-      color: var(--color-font-label);
-      letter-spacing: 0.02em;
+      font-size: 15.5px;
+      margin: 0 0 12px;
+      font-weight: 700;
+      color: var(--ym-ink);
+      letter-spacing: -0.015em;
     }
 
     .p {
       padding: 4px 0;
-      line-height: 1.4;
+      line-height: 1.45;
 
       .btn {
         + .btn {
@@ -286,6 +365,7 @@ export default {
       color: var(--color-button-font);
       cursor: pointer;
       transition: opacity 0.2s ease;
+
       &:hover {
         opacity: 0.7;
       }
@@ -297,4 +377,3 @@ export default {
   }
 }
 </style>
-

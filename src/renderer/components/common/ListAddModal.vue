@@ -5,9 +5,7 @@
       <div class="scroll" :class="$style.btnContent">
         <base-btn v-for="(item, index) in lists" :key="item.id" :class="$style.btn" :aria-label="$t('list_add__btn_title', { name: item.name })" :disabled="item.isExist" @click="handleClick(index)">{{ item.name }}</base-btn>
         <base-btn :class="[$style.btn, $style.newList, isEditing ? $style.editing : null]" :aria-label="$t('lists__new_list_btn')" @click="handleEditing($event)">
-          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" viewBox="0 0 42 42" space="preserve">
-            <use xlink:href="#icon-addTo" />
-          </svg>
+          <Plus :size="15" :stroke-width="2.1" aria-hidden="true" />
           <base-input :class="$style.newListInput" :value="newListName" :placeholder="$t('lists__new_list_input')" @keyup.enter="handleSaveList($event)" @blur="handleSaveList($event)" />
         </base-btn>
         <span v-for="i in spaceNum" :key="i" :class="$style.btn" />
@@ -19,13 +17,18 @@
 <script>
 // import { mapMutations } from 'vuex'
 import { watch, ref, onBeforeUnmount } from '@common/utils/vueTools'
-import { defaultList, loveList, userLists } from '@renderer/store/list/state'
+import { loveList, userLists } from '@renderer/store/list/state'
 import { addListMusics, moveListMusics, createUserList, getMusicExistListIds } from '@renderer/store/list/action'
+import { getPlaylistKind } from '@renderer/store/library'
 import useKeyDown from '@renderer/utils/compositions/useKeyDown'
 import { useI18n } from '@root/lang'
 import { dialog } from '@renderer/plugins/Dialog'
+import { Plus } from '@lucide/vue'
 
 export default {
+  components: {
+    Plus,
+  },
   props: {
     show: {
       type: Boolean,
@@ -84,9 +87,8 @@ export default {
 
     const getList = () => {
       lists.value = [
-        { ...defaultList, name: t(defaultList.name) },
         { ...loveList, name: t(loveList.name) },
-        ...userLists,
+        ...userLists.filter(l => getPlaylistKind(l) === 'created'),
       ].filter(l => !props.excludeListId.includes(l.id)).map(l => ({ ...l, isExist: false }))
       checkMusicExist(currentMusicInfo.value)
     }
@@ -176,7 +178,7 @@ export default {
       if (!name || (
         userLists.some(l => l.name == name) && !(await dialog.confirm(window.i18n.t('list_duplicate_tip'))))
       ) return
-      void createUserList({ name })
+      void createUserList({ name, kind: 'created' })
     },
   },
 }
@@ -234,13 +236,15 @@ export default {
 
 .newList {
   border: 1px dashed var(--color-primary-font-hover);
-  // background-color: var(--color-main-background);
   color: var(--color-primary-font-hover);
-  opacity: .7;
+  opacity: .75;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 
   svg {
-    height: 18px;
-    margin-top: 9px;
+    width: 16px;
+    height: 16px;
   }
 
   &.editing {

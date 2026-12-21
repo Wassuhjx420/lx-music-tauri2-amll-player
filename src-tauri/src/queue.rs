@@ -154,7 +154,7 @@ impl BackgroundQueueController {
 
     pub fn sync_from_frontend(&self, payload: QueueSyncPayload) {
         let mut metadata_changed = false;
-        let snapshot_meta = {
+        let (snapshot_meta, has_track) = {
             let mut st = self.state.lock();
             let is_empty_boot_probe = payload.current_track.is_none()
                 && payload.list_revision == Some(0)
@@ -211,7 +211,8 @@ impl BackgroundQueueController {
             if let Some(ql) = payload.quality_list {
                 st.quality_list = ql;
             }
-            if metadata_changed {
+            let has_track = st.current_track.is_some();
+            let snapshot_meta = if metadata_changed {
                 st.current_track.as_ref().map(|t| {
                     (
                         t.name.clone(),
@@ -227,8 +228,14 @@ impl BackgroundQueueController {
                 })
             } else {
                 None
-            }
+            };
+            (snapshot_meta, has_track)
         };
+
+        if let Some(app) = self.app.lock().clone() {
+            app.state::<Arc<crate::platform::taskbar::TaskbarController>>()
+                .update_state(&app, Some(has_track), None, None);
+        }
 
         if let Some((title, artist, album, pic, dur_hint_ms)) = snapshot_meta {
             let dur = {
@@ -436,6 +443,8 @@ impl BackgroundQueueController {
                         AudioInternalEvent::Playing { .. } => {
                             if let Some(app) = self.app.lock().clone() {
                                 app.state::<Arc<WindowState>>().is_playing.store(true, Ordering::Relaxed);
+                                app.state::<Arc<crate::platform::taskbar::TaskbarController>>()
+                                    .update_state(&app, None, Some(true), None);
                             }
                             let pos = self.audio.snapshot().position_ms;
                             self.smtc.update_playback(SmtcPlayState::Playing, pos);
@@ -443,6 +452,8 @@ impl BackgroundQueueController {
                         AudioInternalEvent::Paused { .. } => {
                             if let Some(app) = self.app.lock().clone() {
                                 app.state::<Arc<WindowState>>().is_playing.store(false, Ordering::Relaxed);
+                                app.state::<Arc<crate::platform::taskbar::TaskbarController>>()
+                                    .update_state(&app, None, Some(false), None);
                             }
                             let pos = self.audio.snapshot().position_ms;
                             self.smtc.update_playback(SmtcPlayState::Paused, pos);
@@ -450,6 +461,8 @@ impl BackgroundQueueController {
                         AudioInternalEvent::Emptied { .. } => {
                             if let Some(app) = self.app.lock().clone() {
                                 app.state::<Arc<WindowState>>().is_playing.store(false, Ordering::Relaxed);
+                                app.state::<Arc<crate::platform::taskbar::TaskbarController>>()
+                                    .update_state(&app, None, Some(false), None);
                             }
                             self.smtc.update_playback(SmtcPlayState::Stopped, 0);
                         }
@@ -478,6 +491,8 @@ impl BackgroundQueueController {
                         AudioInternalEvent::Ended { .. } => {
                             if let Some(app) = self.app.lock().clone() {
                                 app.state::<Arc<WindowState>>().is_playing.store(false, Ordering::Relaxed);
+                                app.state::<Arc<crate::platform::taskbar::TaskbarController>>()
+                                    .update_state(&app, None, Some(false), None);
                             }
                             if !has_main {
                                 let me = Arc::clone(&self);
@@ -489,6 +504,8 @@ impl BackgroundQueueController {
                         AudioInternalEvent::Error { .. } => {
                             if let Some(app) = self.app.lock().clone() {
                                 app.state::<Arc<WindowState>>().is_playing.store(false, Ordering::Relaxed);
+                                app.state::<Arc<crate::platform::taskbar::TaskbarController>>()
+                                    .update_state(&app, None, Some(false), None);
                             }
                             if !has_main {
                                 let me = Arc::clone(&self);

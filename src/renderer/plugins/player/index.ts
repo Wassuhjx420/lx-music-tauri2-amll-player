@@ -60,12 +60,25 @@ type SpectrumListener = (bins: Uint8Array) => void
 let created = false
 let tauriUnlistens: UnlistenFn[] = []
 
+// Serialized audio control queue with generation superseding:
+// prevents delayed stop/pause/seek from landing after a newer load.
+let controlChain: Promise<void> = Promise.resolve()
+let controlGen = 0
+const enqueueControl = (task: () => Promise<void> | void) => {
+  controlChain = controlChain
+    .then(async() => {
+      await task()
+    })
+    .catch(() => {})
+}
+
 let currentSrc = ''
 let activeEpoch = 0
 let playing = false
 let paused = true
 let hasLoaded = false
 let seekGuardUntilPerfMs = 0
+let seekSeq = 0
 let muted = false
 let volume = 1
 let playbackRate = 1
@@ -496,6 +509,18 @@ export const setMaxOutputChannelCount = (enable: boolean) => {
   })
 }
 
+export interface ExclusiveModeResult {
+  exclusiveRequested: boolean
+  exclusiveActive: boolean
+  sampleRate: number
+  fallbackReason: string | null
+}
+
+export const setWasapiExclusive = async(enabled: boolean): Promise<ExclusiveModeResult | null> => {
+  if (!hasTauri()) return null
+  return invoke<ExclusiveModeResult>('audio_set_exclusive_mode', { enabled })
+}
+
 export const getAnalyser = (): AnalyserNode | null => {
   if (analyserShim) return analyserShim
   analyserShim = {
@@ -651,46 +676,62 @@ export const setResource = (src: string) => {
   lastErrorCode = undefined
   freezeClock(0)
   if (!hasTauri()) return
+  controlGen += 1
+  const myGen = controlGen
 
   if (!src) {
-    void invoke('audio_stop').catch(() => {})
+    enqueueControl(async() => {
+      if (myGen !== controlGen) return
+      await invoke('audio_stop').catch(() => {})
+    })
     return
   }
 
   activeEpoch += 1
   const localReqEpoch = activeEpoch
-  void invoke<number>('audio_load', {
-    src,
-    proxy: null,
-    headers: null,
-    autoPlay: true,
-  })
-    .then((serverEpoch) => {
+  enqueueControl(async() => {
+    if (myGen !== controlGen) return
+    try {
+      const serverEpoch = await invoke<number>('audio_load', {
+        src,
+        proxy: null,
+        headers: null,
+        autoPlay: true,
+      })
       if (typeof serverEpoch === 'number' && serverEpoch > activeEpoch) {
         activeEpoch = serverEpoch
       } else if (typeof serverEpoch === 'number' && localReqEpoch === activeEpoch) {
         activeEpoch = serverEpoch
       }
-    })
-    .catch((err) => {
+    } catch (err) {
+      if (myGen !== controlGen) return
       console.error('[player] audio_load failed:', err)
       lastErrorCode = 4
       emitCallbacks('error')
-    })
+    }
+  })
 }
 
 export const setPlay = () => {
   if (!currentSrc) return
   if (!hasTauri()) return
-  void invoke('audio_play').catch((err) => {
-    console.error('[player] audio_play failed:', err)
+  const myGen = controlGen
+  enqueueControl(async() => {
+    if (myGen !== controlGen) return
+    await invoke('audio_play').catch((err) => {
+      console.error('[player] audio_play failed:', err)
+    })
   })
 }
 
 export const setPause = () => {
   if (!hasTauri()) return
-  void invoke('audio_pause').catch((err) => {
-    console.error('[player] audio_pause failed:', err)
+  const myGen = controlGen
+  enqueueControl(async() => {
+    if (myGen !== controlGen) return
+    await invoke('audio_pause').catch((err) => {
+      console.error('[player] audio_pause failed:', err)
+    })
   })
 }
 
@@ -704,9 +745,14 @@ export const setStop = () => {
   lastErrorCode = undefined
   freezeClock(0)
   if (!hasTauri()) return
+  controlGen += 1
+  const myGen = controlGen
   activeEpoch += 1
-  void invoke('audio_stop').catch((err) => {
-    console.error('[player] audio_stop failed:', err)
+  enqueueControl(async() => {
+    if (myGen !== controlGen) return
+    await invoke('audio_stop').catch((err) => {
+      console.error('[player] audio_stop failed:', err)
+    })
   })
 }
 
@@ -763,10 +809,15 @@ export const setCurrentTime = (time: number) => {
   syncedPosSec = clamped
   syncedAtPerfMs = performance.now()
   if (!currentSrc || !hasTauri()) return
-  seekGuardUntilPerfMs = performance.now() + 450
-  void invoke('audio_seek', { timeSec: clamped }).catch((err) => {
-    seekGuardUntilPerfMs = 0
-    console.error('[player] audio_seek failed:', err)
+  seekGuardUntilPerfMs = performance.now() + 1500
+  const myGen = controlGen
+  const mySeekSeq = ++seekSeq
+  enqueueControl(async() => {
+    if (myGen !== controlGen || mySeekSeq !== seekSeq) return
+    await invoke('audio_seek', { timeSec: clamped }).catch((err) => {
+      if (myGen === controlGen && mySeekSeq === seekSeq) seekGuardUntilPerfMs = 0
+      console.error('[player] audio_seek failed:', err)
+    })
   })
 }
 

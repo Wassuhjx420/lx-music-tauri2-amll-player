@@ -62,7 +62,7 @@ export const DEFAULT_SETTING = {
   search: {
     temp_source: 'kw',
     source: 'all',
-    type: 'music',
+    type: 'all',
   },
 
   viewPrevState: {

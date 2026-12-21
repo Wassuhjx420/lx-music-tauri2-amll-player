@@ -16,8 +16,8 @@
         "create": false,
         "label": "main",
         "title": "LX Music",
-        "width": 1114,
-        "height": 718,
+        "width": 1360,
+        "height": 860,
         "minWidth": 828,
         "minHeight": 540,
         "resizable": true,
@@ -27,7 +27,7 @@
         "shadow": true,
         "center": true,
         "visible": true,
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,SpareRendererForSitePerProcess,TranslateUI --disk-cache-size=52428800 --enable-gpu-rasterization"
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,SpareRendererForSitePerProcess,TranslateUI --disk-cache-size=52428800 --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-print-preview --js-flags=--max-old-space-size=512"
       }
     ],
     "security": {
@@ -50,6 +50,12 @@
     "windows": {
       "webviewInstallMode": {
         "type": "skip"
+      },
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "installMode": "currentUser",
+        "compression": "lzma"
       }
     }
   }

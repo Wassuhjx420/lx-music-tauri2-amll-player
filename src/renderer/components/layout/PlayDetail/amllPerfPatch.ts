@@ -1,181 +1,373 @@
 import { LyricPlayer } from '@applemusic-like-lyrics/core'
 
-const WINDOW_LOOKBEHIND = 6
-const WINDOW_LOOKAHEAD = 10
-const EVICT_MARGIN = 6
-const PREWARM_SLICE_BUDGET_MS = 2.0
-const PREWARM_MAX_PER_SLICE = 1
-const EVICT_MAX_PER_SLICE = 2
-const PREWARM_LAYOUT_BATCH_SIZE = 6
-const HEIGHT_DIFF_THRESHOLD_PX = 2
+/**
+ * Minimal performance / correctness patch layer for
+ * `@applemusic-like-lyrics/core@0.7.2`.
+ *
+ * `0.7.2` already ships native dirty-checked group styling, off-screen DOM
+ * attach/detach, duet wrapper classes and a mostly clean `dispose()`. Only the
+ * remaining gaps are patched here:
+ *
+ * 1. `DomLyricPlayer.dispose()` still leaks `resizeObserver` & `currentLyricGroups`.
+ * 2. `BottomLineEl` writes `innerHTML` every frame even when already empty.
+ * 3. Background vocal lines start sweeping before their own first word timestamp.
+ * 4. Upstream PR #653: reversed word float / emphasize animations keep running
+ *    after `disable()`.
+ * 5. `0.7.2` core has no zero-size guard: when the container becomes
+ *    `display: none` (`0×0`), its ResizeObserver stamps `heights[i] = 0` /
+ *    `isMeasured[i] = 1`, collapses `prefixSums`, clamps `scrollEngine.offset`
+ *    at `containerHeight = 0` and detaches every line via `isInRenderRange()`.
+ *    All size-sensitive entry points are therefore guarded here and an explicit
+ *    visibility restore helper is exported.
+ * 6. `0.7.2` writes literal `blur(0.00px)` on zero-blur line wrappers, forcing a
+ *    redundant Chromium GPU filter RenderPass for every visible line.
+ */
 
-const patchedPlayerProtos = new WeakSet<object>()
-const patchedGroupProtos = new WeakSet<object>()
-const patchedLineProtos = new WeakSet<object>()
-const patchedBottomElements = new WeakSet<Element>()
+const ACTIVE_CLASS = 'FmKaba_active'
+const FLOAT_WORD_ID = 'float-word'
+const EMPHASIZE_FLOAT_ID = 'emphasize-word-float-only'
+const EMPHASIZE_WORD_ID = 'emphasize-word'
+const EMPHASIZE_REVERSE_DURATION_MS = 250
+const MAX_SETTLE_MS = 1200
+const BACKGROUND_OVERSCAN_PX = 240
 
-interface PlayerPerfState {
-  layoutEpoch: number
-  prewarmToken: number
-  prewarmTimer: number
-  prewarmIdleId: number
-  useSoftHide: boolean
-  lastWindowAnchor: number
-}
+type TimerId = ReturnType<typeof setTimeout>
 
-const playerStates = new WeakMap<object, PlayerPerfState>()
-
-interface PatchedLineWordInternal {
+interface LineWordInternal {
   elementAnimations?: Animation[]
-  maskAnimations?: Animation[]
 }
 
-interface PatchedLineInternal {
+interface MaskAnimatorInternal {
+  setCurrentTime: (time: number, shouldPlay?: boolean) => void
+  pause: () => void
+}
+
+interface LyricLineInternal {
   element: HTMLElement
   lyricPlayer: {
-    getEnableSpring: () => boolean
     getCurrentTime: () => number
-    getIsPlaying?: () => boolean
-    size: [number, number]
   }
   lyricLine?: {
     startTime: number
     isBG?: boolean
     words?: Array<{ startTime: number }>
   }
-  splittedWords?: PatchedLineWordInternal[]
+  splittedWords?: LineWordInternal[]
   isEnabled?: boolean
-  lineTransforms: {
-    scale: {
-      getCurrentPosition: () => number
+  maskAnimator?: MaskAnimatorInternal
+}
+
+interface LayoutCalculatorInternal {
+  setLineHeight?: (index: number, height: number) => void
+  updateUnmeasuredHeights?: (defaultHeight: number) => void
+}
+
+interface LineGroupInternal {
+  element?: HTMLElement
+}
+
+interface PlayerInternal {
+  currentLyricGroups: Array<{ mainLine?: object }>
+  resizeObserver?: ResizeObserver
+  getBottomLineElement?: () => HTMLElement
+  getElement?: () => HTMLElement
+  size?: [number, number]
+  isPageVisible?: boolean
+  defaultLineHeight?: number
+  layoutCalculator?: LayoutCalculatorInternal
+  calcLayout?: (reason: unknown) => void
+  onResize?: () => void
+  update?: (delta?: number) => void
+}
+
+const patchedLineProtos = new WeakSet<object>()
+const patchedGroupProtos = new WeakSet<object>()
+const patchedBottomElements = new WeakSet<Element>()
+const patchedCalculatorProtos = new WeakSet<object>()
+const patchedPlayerMethods = new WeakMap<object, Set<string>>()
+
+/** Walk the prototype chain and return the exact prototype owning `methodName`. */
+const findMethodOwner = (instance: object, methodName: string): Record<string, any> | null => {
+  let proto = Object.getPrototypeOf(instance) as object | null
+  while (proto && proto !== Object.prototype) {
+    if (Object.prototype.hasOwnProperty.call(proto, methodName)) return proto as Record<string, any>
+    proto = Object.getPrototypeOf(proto) as object | null
+  }
+  return null
+}
+
+const hasRenderableSize = (player: object): boolean => {
+  const size = (player as PlayerInternal).size
+  return Boolean(size && Number.isFinite(size[0]) && Number.isFinite(size[1]) && size[0] > 0 && size[1] > 0)
+}
+
+const lineCleanupTimers = new WeakMap<object, TimerId>()
+const playerCleanupTimers = new WeakMap<object, Set<TimerId>>()
+
+const cancelLineCleanup = (line: LyricLineInternal) => {
+  const timer = lineCleanupTimers.get(line)
+  if (timer === undefined) return
+  clearTimeout(timer)
+  lineCleanupTimers.delete(line)
+  playerCleanupTimers.get(line.lyricPlayer as unknown as object)?.delete(timer)
+}
+
+const scheduleLineCleanup = (
+  line: LyricLineInternal,
+  delayMs: number,
+  reversed: Animation[],
+) => {
+  cancelLineCleanup(line)
+  const player = line.lyricPlayer as unknown as object
+  const timer = setTimeout(() => {
+    if (lineCleanupTimers.get(line) === timer) lineCleanupTimers.delete(line)
+    playerCleanupTimers.get(player)?.delete(timer)
+    if (line.isEnabled) return
+    for (const animation of reversed) {
+      if (animation.playState !== 'running') continue
+      animation.cancel()
+    }
+  }, delayMs)
+
+  lineCleanupTimers.set(line, timer)
+  let timers = playerCleanupTimers.get(player)
+  if (!timers) {
+    timers = new Set<TimerId>()
+    playerCleanupTimers.set(player, timers)
+  }
+  timers.add(timer)
+}
+
+const clearPlayerCleanupTimers = (player: object) => {
+  const timers = playerCleanupTimers.get(player)
+  if (!timers) return
+  for (const timer of timers) clearTimeout(timer)
+  timers.clear()
+  playerCleanupTimers.delete(player)
+}
+
+const getBgLineStartTime = (line: LyricLineInternal): number | null => {
+  if (!line.lyricLine?.isBG) return null
+  return line.lyricLine.words?.[0]?.startTime ?? line.lyricLine.startTime ?? null
+}
+
+const freezeBgLineBeforeStart = (line: LyricLineInternal) => {
+  line.element.classList.remove(ACTIVE_CLASS)
+  line.element.firstElementChild?.classList.remove(ACTIVE_CLASS)
+
+  for (const word of line.splittedWords ?? []) {
+    for (const animation of word.elementAnimations ?? []) {
+      const delay = animation.effect?.getComputedTiming().delay
+      if (typeof delay === 'number' && delay < 0) animation.effect?.updateTiming({ delay: 0 })
+      animation.pause()
+      animation.currentTime = 0
     }
   }
-  blur: number
-  delay: number
-  built: boolean
-  currentBrightAlpha: number
-  currentDarkAlpha: number
-  targetBrightAlpha: number
-  targetDarkAlpha: number
-  show: () => void
-  pause: () => void
-  teardownContent: () => void
-  enable: (maskAnimationTime?: number, shouldPlay?: boolean) => void
-  resume?: () => void
-  update: (delta?: number) => void
-  updateMaskImageSync: () => void
-  __lastBrightAlphaStr?: string
-  __lastDarkAlphaStr?: string
-  __lastScaleStr?: string
-  __lastFilterStr?: string
-  __lastDelayStr?: string
-  __bgFrozenBeforeStart?: boolean
+
+  line.maskAnimator?.setCurrentTime(0, false)
+  line.maskAnimator?.pause()
 }
 
-interface PatchedPlayerInternal {
-  getElement: () => HTMLElement
-  size: [number, number]
-  currentLyricGroups: PatchedGroupInternal[]
-  lyricGroupSize: WeakMap<object, [number, number]>
-  currentLyricLines?: unknown[]
-  processedLines?: unknown[]
-  scrolledHandler?: ReturnType<typeof setTimeout>
-  onPageShow?: EventListener
-  onPageHide?: EventListener
-  resizeObserver: ResizeObserver
-  getOverscanPx: () => number
-  getEnableSpring: () => boolean
-  getIsPlaying: () => boolean
-  getCurrentTime: () => number
-  getAlwaysPostpositionBackground: () => boolean
-  dispose?: () => void
-  timelineState?: {
-    scrollToIndex?: number
-    hotGroups?: Set<unknown>
-    bufferedGroups?: Set<unknown>
-  }
-}
+/** Upstream PR #653 backport: settle reversed animations on a disabled line. */
+const settleDisabledAnimations = (line: LyricLineInternal) => {
+  const reversed: Animation[] = []
+  let maxSettleMs = 0
 
-interface PatchedGroupInternal {
-  element: HTMLElement
-  bgWrapper?: HTMLElement
-  mainLine: PatchedLineInternal
-  bgLine?: PatchedLineInternal
-  lyricPlayer: PatchedPlayerInternal
-  posY: {
-    getCurrentPosition: () => number
-    update: (delta: number) => void
-  }
-  bgSlideY: {
-    getCurrentPosition: () => number
-    update: (delta: number) => void
-  }
-  isActive: boolean
-  lastIsActive?: boolean
-  opacity: number
-  blur: number
-  delay: number
-  isBgFirst: boolean
-  isInSight: boolean
-  show: () => void
-  hide: () => void
-  renderStyles: () => void
-  onLineSizeChange: (size: [number, number]) => void
-  __softHidden?: boolean
-  __layoutEpoch?: number
-  __lastYStr?: string
-  __lastOpacityStr?: string
-  __lastBlurStr?: string
-  __lastDelayStr?: string
-  __lastBgTransformStr?: string
-  __lastBgMarginTopStr?: string
-  __lastBgHidden?: boolean
-  __cachedBgHeight?: number
-}
+  for (const word of line.splittedWords ?? []) {
+    for (const animation of word.elementAnimations ?? []) {
+      const timing = animation.effect?.getComputedTiming()
+      const delay = Number(timing?.delay ?? 0)
+      const currentTime = Number(animation.currentTime ?? 0)
+      const animationId = animation.id ?? ''
 
-const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v)
+      // Already finished: nothing to settle.
+      if (animation.playState === 'finished') continue
 
-const resetLineStyleCache = (line?: PatchedLineInternal) => {
-  if (!line) return
-  line.__lastBrightAlphaStr = undefined
-  line.__lastDarkAlphaStr = undefined
-  line.__lastScaleStr = undefined
-  line.__lastFilterStr = undefined
-  line.__lastDelayStr = undefined
-}
+      // Never visibly started: drop it immediately instead of animating invisible frames.
+      if (animation.playState === 'idle' || currentTime <= delay) {
+        animation.cancel()
+        continue
+      }
 
-const resetGroupStyleCache = (group: PatchedGroupInternal) => {
-  group.__softHidden = false
-  group.__lastYStr = undefined
-  group.__lastOpacityStr = undefined
-  group.__lastBlurStr = undefined
-  group.__lastDelayStr = undefined
-  group.__lastBgTransformStr = undefined
-  group.__lastBgMarginTopStr = undefined
-  group.__lastBgHidden = undefined
-  group.__cachedBgHeight = 0
-  resetLineStyleCache(group.mainLine)
-  resetLineStyleCache(group.bgLine)
-}
+      if (animationId === FLOAT_WORD_ID || animationId.includes(EMPHASIZE_FLOAT_ID)) {
+        // Core already reversed these; it only needs to sink back to its start point.
+        maxSettleMs = Math.max(maxSettleMs, currentTime - delay)
+        reversed.push(animation)
+        continue
+      }
 
-const getOrCreateState = (player: object): PlayerPerfState => {
-  let state = playerStates.get(player)
-  if (!state) {
-    state = {
-      layoutEpoch: 1,
-      prewarmToken: 0,
-      prewarmTimer: 0,
-      prewarmIdleId: 0,
-      useSoftHide: true,
-      lastWindowAnchor: -1,
+      if (animationId.includes(EMPHASIZE_WORD_ID) && animation.playState === 'running') {
+        const visible = Math.max(0, currentTime - delay)
+        animation.playbackRate = -Math.max(1, visible / EMPHASIZE_REVERSE_DURATION_MS)
+        animation.play()
+        maxSettleMs = Math.max(maxSettleMs, EMPHASIZE_REVERSE_DURATION_MS)
+        reversed.push(animation)
+      }
     }
-    playerStates.set(player, state)
   }
-  return state
+
+  if (!reversed.length) return
+  scheduleLineCleanup(line, Math.min(MAX_SETTLE_MS, Math.ceil(maxSettleMs) + 32), reversed)
+}
+
+const patchLinePrototype = (lineProto: Record<string, any>) => {
+  if (patchedLineProtos.has(lineProto)) return
+  patchedLineProtos.add(lineProto)
+
+  const origEnable = lineProto.enable as ((time?: number, shouldPlay?: boolean) => unknown) | undefined
+  const origResume = lineProto.resume as (() => unknown) | undefined
+  const origDisable = lineProto.disable as (() => void) | undefined
+  const origDispose = lineProto.dispose as (() => void) | undefined
+  const origOnLineSizeChange = lineProto.onLineSizeChange as ((size: [number, number]) => void) | undefined
+
+  // 5. Never record a `0×0` line size (it corrupts `lastLineSize` and the mask).
+  if (typeof origOnLineSizeChange === 'function') {
+    lineProto.onLineSizeChange = function(this: LyricLineInternal, size: [number, number]) {
+      if (!size || !Number.isFinite(size[0]) || !Number.isFinite(size[1]) || size[0] <= 0 || size[1] <= 0) return
+      origOnLineSizeChange.call(this, size)
+    }
+  }
+
+  // 1. Never sweep a background vocal line before its own first word timestamp.
+  if (typeof origEnable === 'function') {
+    lineProto.enable = function(this: LyricLineInternal, maskAnimationTime?: number, shouldPlay?: boolean) {
+      cancelLineCleanup(this)
+      const bgStartTime = getBgLineStartTime(this)
+      if (bgStartTime != null) {
+        const effectiveTime = maskAnimationTime ?? this.lyricPlayer.getCurrentTime()
+        if (effectiveTime < bgStartTime) {
+          const result = origEnable.call(this, maskAnimationTime, false)
+          freezeBgLineBeforeStart(this)
+          return result
+        }
+      }
+      return origEnable.call(this, maskAnimationTime, shouldPlay)
+    }
+  }
+
+  if (typeof origResume === 'function') {
+    lineProto.resume = function(this: LyricLineInternal) {
+      const bgStartTime = getBgLineStartTime(this)
+      if (bgStartTime != null && this.lyricPlayer.getCurrentTime() < bgStartTime) {
+        freezeBgLineBeforeStart(this)
+        return undefined
+      }
+      return origResume.call(this)
+    }
+  }
+
+  // 2. Upstream PR #653: stop lingering float / emphasize animations on disabled lines.
+  if (typeof origDisable === 'function') {
+    lineProto.disable = function(this: LyricLineInternal) {
+      cancelLineCleanup(this)
+      origDisable.call(this)
+      settleDisabledAnimations(this)
+    }
+  }
+
+  if (typeof origDispose === 'function') {
+    lineProto.dispose = function(this: LyricLineInternal) {
+      cancelLineCleanup(this)
+      origDispose.call(this)
+    }
+  }
+}
+
+/** 6. Drop the literal `blur(0.00px)` AMLL writes on zero-blur line wrappers. */
+const patchGroupPrototype = (groupProto: Record<string, any>) => {
+  if (patchedGroupProtos.has(groupProto)) return
+  patchedGroupProtos.add(groupProto)
+
+  const origRenderStyles = groupProto.renderStyles as ((...args: any[]) => unknown) | undefined
+  if (typeof origRenderStyles !== 'function') return
+
+  groupProto.renderStyles = function(this: LineGroupInternal) {
+    origRenderStyles.call(this)
+    const style = this.element?.style
+    if (style && style.filter === 'blur(0.00px)') style.filter = ''
+  }
+}
+
+type MethodWrapper = (orig: (...args: any[]) => any) => (...args: any[]) => any
+
+const patchPlayerMethod = (instance: object, methodName: string, wrap: MethodWrapper) => {
+  const owner = findMethodOwner(instance, methodName)
+  if (!owner) return
+  let patched = patchedPlayerMethods.get(owner)
+  if (!patched) {
+    patched = new Set<string>()
+    patchedPlayerMethods.set(owner, patched)
+  }
+  if (patched.has(methodName)) return
+  const orig = owner[methodName] as ((...args: any[]) => any) | undefined
+  if (typeof orig !== 'function') return
+  patched.add(methodName)
+  owner[methodName] = wrap(orig)
+}
+
+/** Guard `LayoutCalculator` against zero / non-finite measurements (patched once). */
+const patchLayoutCalculator = (player: LyricPlayer) => {
+  const calculator = (player as unknown as PlayerInternal).layoutCalculator
+  if (!calculator) return
+  const calcProto = Object.getPrototypeOf(calculator) as Record<string, any> | null
+  if (!calcProto || patchedCalculatorProtos.has(calcProto)) return
+  patchedCalculatorProtos.add(calcProto)
+
+  const origSetLineHeight = calcProto.setLineHeight as ((index: number, height: number) => void) | undefined
+  if (typeof origSetLineHeight === 'function') {
+    calcProto.setLineHeight = function(index: number, height: number) {
+      // A `0` height permanently stamps `heights[i] = 0; isMeasured[i] = 1`.
+      if (!Number.isFinite(height) || height <= 0) return
+      origSetLineHeight.call(this, index, height)
+    }
+  }
+
+  const origUpdateUnmeasured = calcProto.updateUnmeasuredHeights as ((defaultHeight: number) => void) | undefined
+  if (typeof origUpdateUnmeasured === 'function') {
+    calcProto.updateUnmeasuredHeights = function(defaultHeight: number) {
+      if (!Number.isFinite(defaultHeight) || defaultHeight <= 0) return
+      origUpdateUnmeasured.call(this, defaultHeight)
+    }
+  }
+}
+
+const patchPlayerPrototype = (player: object) => {
+  // 3. 0.7.2 dispose() forgets the resizeObserver & currentLyricGroups teardown.
+  patchPlayerMethod(player, 'dispose', orig => function(this: PlayerInternal) {
+    try {
+      orig.call(this)
+    } finally {
+      clearPlayerCleanupTimers(this)
+      try {
+        this.resizeObserver?.disconnect()
+      } catch {}
+      this.currentLyricGroups = []
+    }
+  })
+
+  // 5. Never run layout math against a `0×0` (`display: none`) container.
+  patchPlayerMethod(player, 'calcLayout', orig => function(this: PlayerInternal, reason: unknown) {
+    if (!hasRenderableSize(this)) return undefined
+    return orig.call(this, reason)
+  })
+
+  patchPlayerMethod(player, 'onResize', orig => function(this: PlayerInternal) {
+    if (!hasRenderableSize(this)) return undefined
+    return orig.call(this)
+  })
+
+  patchPlayerMethod(player, 'update', orig => function(this: PlayerInternal, delta?: number) {
+    if (!hasRenderableSize(this)) return undefined
+    // Self-heal a stale page-visibility flag when the document is visible again.
+    if (this.isPageVisible === false && typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      this.isPageVisible = true
+    }
+    return orig.call(this, delta)
+  })
 }
 
 const patchBottomLineInnerHtml = (player: LyricPlayer) => {
-  const bottomEl = player.getBottomLineElement?.()
+  const bottomEl = (player as unknown as PlayerInternal).getBottomLineElement?.()
   if (!bottomEl || patchedBottomElements.has(bottomEl)) return
   const desc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML')
   if (!desc?.get || !desc?.set) return
@@ -194,389 +386,14 @@ const patchBottomLineInnerHtml = (player: LyricPlayer) => {
   patchedBottomElements.add(bottomEl)
 }
 
-const freezeBgLineBeforeStart = (line: PatchedLineInternal) => {
-  line.element.classList.remove('FmKaba_active')
-  line.element.firstElementChild?.classList.remove('FmKaba_active')
-  for (const word of line.splittedWords ?? []) {
-    for (const animation of word.elementAnimations ?? []) {
-      const delay = animation.effect?.getComputedTiming().delay
-      if (typeof delay === 'number' && delay < 0) animation.effect?.updateTiming({ delay: 0 })
-      animation.pause()
-      animation.currentTime = 0
-    }
-    for (const animation of word.maskAnimations ?? []) {
-      animation.pause()
-      animation.currentTime = 0
-    }
-  }
-  line.__bgFrozenBeforeStart = true
-}
-
-const getBgLineStartTime = (line: PatchedLineInternal) => {
-  if (!line.lyricLine?.isBG) return null
-  return line.lyricLine.words?.[0]?.startTime ?? line.lyricLine.startTime
-}
-
-const patchLinePrototype = (lineProto: Record<string, any>) => {
-  if (patchedLineProtos.has(lineProto)) return
-  patchedLineProtos.add(lineProto)
-
-  const origSetTransform = lineProto.setTransform as (...args: any[]) => void
-  const origEnable = lineProto.enable as ((maskAnimationTime?: number, shouldPlay?: boolean) => void) | undefined
-  const origResume = lineProto.resume as (() => void) | undefined
-
-  // 0. Prevent TTML/LRC background vocal lines from sweeping before their own first word timestamp
-  if (typeof origEnable === 'function') {
-    lineProto.enable = function(this: PatchedLineInternal, maskAnimationTime?: number, shouldPlay?: boolean) {
-      const bgStartTime = getBgLineStartTime(this)
-      if (bgStartTime != null) {
-        const effectiveTime = maskAnimationTime ?? this.lyricPlayer.getCurrentTime()
-        if (effectiveTime < bgStartTime) {
-          origEnable.call(this, maskAnimationTime, false)
-          freezeBgLineBeforeStart(this)
-          return
-        }
-        this.__bgFrozenBeforeStart = false
-      }
-      origEnable.call(this, maskAnimationTime, shouldPlay)
-    }
-  }
-
-  if (typeof origResume === 'function') {
-    lineProto.resume = function(this: PatchedLineInternal) {
-      const bgStartTime = getBgLineStartTime(this)
-      if (bgStartTime != null && this.lyricPlayer.getCurrentTime() < bgStartTime) {
-        freezeBgLineBeforeStart(this)
-        return
-      }
-      origResume.call(this)
-    }
-  }
-
-  // 1. Dirty-checked rebuildStyle without setAttribute('style') clobbering & without dead blur(0px)
-  lineProto.rebuildStyle = function(this: PatchedLineInternal) {
-    const scaleStr = (this.lineTransforms.scale.getCurrentPosition() / 100).toFixed(4)
-    if (this.__lastScaleStr !== scaleStr) {
-      this.__lastScaleStr = scaleStr
-      this.element.style.transform = `scale(${scaleStr})`
-    }
-
-    if (!this.lyricPlayer.getEnableSpring()) {
-      const delayStr = `${this.delay}ms`
-      if (this.__lastDelayStr !== delayStr) {
-        this.__lastDelayStr = delayStr
-        this.element.style.transitionDelay = delayStr
-      }
-    } else if (this.__lastDelayStr) {
-      this.__lastDelayStr = ''
-      this.element.style.transitionDelay = ''
-    }
-
-    // LyricLineEl.blur is 0 in AMLL 0.5.2 (group wrapper handles blur).
-    // Clearing filter when blur <= 0.01 eliminates a redundant GPU Filter RenderPass per line.
-    const clampedBlur = Math.min(5, this.blur || 0)
-    const filterStr = clampedBlur > 0.01 ? `blur(${clampedBlur.toFixed(2)}px)` : ''
-    if (this.__lastFilterStr !== filterStr) {
-      this.__lastFilterStr = filterStr
-      this.element.style.filter = filterStr
-    }
-  }
-
-  // 2. Dirty-checked applyAlphaToDom (0 CSS variable writes/sec once converged)
-  lineProto.applyAlphaToDom = function(this: PatchedLineInternal, delta: number) {
-    const dt = delta || 0.016
-    const ATTACK_SPEED = 50
-    const RELEASE_SPEED = 7
-
-    const brightDiff = this.targetBrightAlpha - this.currentBrightAlpha
-    if (Math.abs(brightDiff) < 0.001) {
-      this.currentBrightAlpha = this.targetBrightAlpha
-    } else {
-      const brightSpeed = brightDiff > 0 ? ATTACK_SPEED : RELEASE_SPEED
-      const brightFactor = 1 - Math.exp(-brightSpeed * dt)
-      this.currentBrightAlpha += brightDiff * brightFactor
-    }
-
-    const darkDiff = this.targetDarkAlpha - this.currentDarkAlpha
-    if (Math.abs(darkDiff) < 0.001) {
-      this.currentDarkAlpha = this.targetDarkAlpha
-    } else {
-      const darkSpeed = darkDiff > 0 ? ATTACK_SPEED : RELEASE_SPEED
-      const darkFactor = 1 - Math.exp(-darkSpeed * dt)
-      this.currentDarkAlpha += darkDiff * darkFactor
-    }
-
-    const brightStr = this.currentBrightAlpha.toFixed(3)
-    if (this.__lastBrightAlphaStr !== brightStr) {
-      this.__lastBrightAlphaStr = brightStr
-      this.element.style.setProperty('--bright-mask-alpha', brightStr)
-    }
-
-    const darkStr = this.currentDarkAlpha.toFixed(3)
-    if (this.__lastDarkAlphaStr !== darkStr) {
-      this.__lastDarkAlphaStr = darkStr
-      this.element.style.setProperty('--dark-mask-alpha', darkStr)
-    }
-  }
-
-  // 3. Keep cached alpha/filter strings synced when setTransform runs
-  lineProto.setTransform = function(this: PatchedLineInternal, ...args: any[]) {
-    const force = Boolean(args[3])
-    const blur = Number(args[2] ?? this.blur ?? 0)
-    const enableSpring = this.lyricPlayer.getEnableSpring()
-
-    origSetTransform.apply(this, args)
-
-    if (force || !enableSpring) {
-      this.__lastBrightAlphaStr = String(this.currentBrightAlpha)
-      this.__lastDarkAlphaStr = String(this.currentDarkAlpha)
-    } else {
-      const clampedBlur = Math.min(5, blur)
-      const filterStr = clampedBlur > 0.01 ? `blur(${clampedBlur.toFixed(2)}px)` : ''
-      if (this.__lastFilterStr !== filterStr) {
-        this.__lastFilterStr = filterStr
-        this.element.style.filter = filterStr
-      }
-    }
-  }
-}
-
-const insertGroupInOrder = (group: PatchedGroupInternal) => {
-  if (group.element.parentElement) return
-  const playerEl = group.lyricPlayer.getElement()
-  const groups = group.lyricPlayer.currentLyricGroups
-  const myIndex = groups.indexOf(group)
-  let referenceNode: Node | null = null
-  if (myIndex !== -1) {
-    for (let i = myIndex + 1; i < groups.length; i++) {
-      if (groups[i].element.parentElement === playerEl) {
-        referenceNode = groups[i].element
-        break
-      }
-    }
-  }
-  playerEl.insertBefore(group.element, referenceNode)
-}
-
-const patchGroupPrototype = (groupProto: Record<string, any>) => {
-  if (patchedGroupProtos.has(groupProto)) return
-  patchedGroupProtos.add(groupProto)
-
-  const origShow = groupProto.show as () => void
-  const origHide = groupProto.hide as () => void
-  const origOnLineSizeChange = groupProto.onLineSizeChange as (size: [number, number]) => void
-
-  // 1. Safe isInSight getter: never read clientHeight on disconnected or soft-hidden elements
-  Object.defineProperty(groupProto, 'isInSight', {
-    configurable: true,
-    get(this: PatchedGroupInternal) {
-      const t = this.posY.getCurrentPosition()
-      let h = this.lyricPlayer.lyricGroupSize?.get(this)?.[1]
-      if (h === undefined || h === 0) {
-        if (this.element.isConnected && !this.__softHidden) {
-          h = this.element.clientHeight || 0
-        } else {
-          h = this.lyricPlayer.size[1] / 5 || 80
-        }
-      }
-      const pb = this.lyricPlayer.size[1]
-      const ov = this.lyricPlayer.getOverscanPx()
-      return !(t > pb + h + ov || t < -h - ov)
-    },
-  })
-
-  // 2. Soft-show: instant visibility restore without rebuilding DOM or WAAPI animations
-  groupProto.show = function(this: PatchedGroupInternal) {
-    const state = getOrCreateState(this.lyricPlayer)
-    if (this.__softHidden) {
-      this.__softHidden = false
-      this.element.style.contentVisibility = ''
-      this.element.style.visibility = ''
-      if (this.element.parentElement) {
-        this.lyricPlayer.resizeObserver.observe(this.element)
-      }
-      if (this.__layoutEpoch !== state.layoutEpoch) {
-        this.__layoutEpoch = state.layoutEpoch
-        this.__cachedBgHeight = 0
-        if (this.mainLine.built) this.mainLine.updateMaskImageSync()
-        if (this.bgLine?.built) this.bgLine.updateMaskImageSync()
-      }
-      this.renderStyles()
-      if (this.isActive && this.lyricPlayer.getIsPlaying()) {
-        const now = this.lyricPlayer.getCurrentTime()
-        this.mainLine.enable(now, true)
-        this.bgLine?.enable(now, true)
-      }
-      return
-    }
-
-    const wasBuilt = this.mainLine.built
-    origShow.call(this)
-    if (!wasBuilt && this.mainLine.built) {
-      this.__layoutEpoch = state.layoutEpoch
-    }
-  }
-
-  // 3. Soft-hide: keep built DOM & masks alive off-screen via content-visibility: hidden
-  groupProto.hide = function(this: PatchedGroupInternal) {
-    const state = getOrCreateState(this.lyricPlayer)
-    if (!state.useSoftHide) {
-      origHide.call(this)
-      return
-    }
-    if (!this.element.parentElement || this.__softHidden) return
-
-    // CRITICAL: unobserve BEFORE hiding so ResizeObserver never records height = 0
-    this.lyricPlayer.resizeObserver.unobserve(this.element)
-    this.mainLine.pause()
-    this.bgLine?.pause()
-    this.element.style.contentVisibility = 'hidden'
-    this.element.style.visibility = 'hidden'
-    this.__softHidden = true
-  }
-
-  // 4. Skip style/alpha work on soft-hidden off-screen groups
-  groupProto.update = function(this: PatchedGroupInternal, delta: number) {
-    if (this.isInSight) {
-      this.show()
-    } else {
-      this.hide()
-    }
-
-    if (this.__softHidden) {
-      if (this.lyricPlayer.getEnableSpring()) {
-        this.posY.update(delta)
-      }
-      return
-    }
-
-    if (this.lyricPlayer.getEnableSpring()) {
-      this.posY.update(delta)
-      this.bgSlideY.update(delta)
-      this.renderStyles()
-    }
-    this.mainLine.update(delta)
-    this.bgLine?.update(delta)
-  }
-
-  // 5. Dirty-checked renderStyles + cached bgWrapper height (zero layout thrash)
-  groupProto.renderStyles = function(this: PatchedGroupInternal) {
-    const yStr = this.posY.getCurrentPosition().toFixed(1)
-    if (this.__lastYStr !== yStr) {
-      this.__lastYStr = yStr
-      this.element.style.transform = `translateY(${yStr}px)`
-    }
-
-    const opacityStr = this.opacity.toFixed(3)
-    if (this.__lastOpacityStr !== opacityStr) {
-      this.__lastOpacityStr = opacityStr
-      this.element.style.opacity = opacityStr
-    }
-
-    const blurVal = Math.min(5, this.blur)
-    const blurStr = blurVal > 0.05 ? `blur(${blurVal.toFixed(2)}px)` : ''
-    if (this.__lastBlurStr !== blurStr) {
-      this.__lastBlurStr = blurStr
-      this.element.style.filter = blurStr
-    }
-
-    if (!this.lyricPlayer.getEnableSpring()) {
-      const delayStr = `${this.delay}ms`
-      if (this.__lastDelayStr !== delayStr) {
-        this.__lastDelayStr = delayStr
-        this.element.style.transitionDelay = delayStr
-      }
-    } else if (this.__lastDelayStr) {
-      this.__lastDelayStr = ''
-      this.element.style.transitionDelay = ''
-    }
-
-    if (this.bgWrapper) {
-      if (this.lastIsActive !== this.isActive) {
-        this.lastIsActive = this.isActive
-        this.bgWrapper.classList.toggle('FmKaba_bgWrapperActive', this.isActive)
-      }
-
-      const slideY = this.bgSlideY.getCurrentPosition()
-      const slideYStr = slideY.toFixed(1)
-      const activeProgress = clamp01(1 - Math.abs(slideY) / 80)
-      const scaleStr = (0.8 + activeProgress * 0.2).toFixed(3)
-      const bgTransformStr = `translateY(${slideYStr}%) scale(${scaleStr})`
-      if (this.__lastBgTransformStr !== bgTransformStr) {
-        this.__lastBgTransformStr = bgTransformStr
-        this.bgWrapper.style.transform = bgTransformStr
-      }
-
-      const shouldBgFirst = !this.lyricPlayer.getAlwaysPostpositionBackground() && this.isBgFirst
-      if (shouldBgFirst) {
-        if (!this.__cachedBgHeight && !this.__softHidden) {
-          const measured = this.bgWrapper.clientHeight
-          if (measured > 0) this.__cachedBgHeight = measured
-        }
-        const currentMarginTop = -(this.__cachedBgHeight ?? 0) * (1 - activeProgress)
-        const marginTopStr = `${currentMarginTop.toFixed(1)}px`
-        if (this.__lastBgMarginTopStr !== marginTopStr) {
-          this.__lastBgMarginTopStr = marginTopStr
-          this.bgWrapper.style.marginTop = marginTopStr
-        }
-      } else if (this.__lastBgMarginTopStr !== '') {
-        this.__lastBgMarginTopStr = ''
-        this.bgWrapper.style.marginTop = ''
-      }
-
-      const isHidden = slideYStr === (shouldBgFirst ? '80.0' : '-80.0') && !this.isActive
-      if (this.__lastBgHidden !== isHidden) {
-        this.__lastBgHidden = isHidden
-        this.bgWrapper.classList.toggle('FmKaba_bgWrapperHidden', isHidden)
-      }
-    }
-  }
-
-  // 6. Reset cached bgWrapper height when group size changes
-  groupProto.onLineSizeChange = function(this: PatchedGroupInternal, size: [number, number]) {
-    this.__cachedBgHeight = 0
-    origOnLineSizeChange.call(this, size)
-  }
-}
-
-const patchPlayerPrototype = (playerProto: object) => {
-  if (patchedPlayerProtos.has(playerProto)) return
-  patchedPlayerProtos.add(playerProto)
-
-  const pProto = playerProto as Partial<PatchedPlayerInternal>
-  const origDispose = pProto.dispose
-  if (typeof origDispose === 'function') {
-    pProto.dispose = function(this: PatchedPlayerInternal) {
-      cancelLyricPrewarm(this as unknown as LyricPlayer)
-      try {
-        origDispose.call(this)
-      } finally {
-        if (this.onPageShow) window.removeEventListener('pageshow', this.onPageShow)
-        if (this.onPageHide) window.removeEventListener('pagehide', this.onPageHide)
-        try { this.resizeObserver?.disconnect() } catch {}
-        if (this.scrolledHandler != null) {
-          clearTimeout(this.scrolledHandler)
-          this.scrolledHandler = undefined
-        }
-        this.currentLyricGroups = []
-        if (Array.isArray(this.currentLyricLines)) this.currentLyricLines = []
-        if (Array.isArray(this.processedLines)) this.processedLines = []
-        this.lyricGroupSize = new WeakMap()
-        if (this.timelineState?.hotGroups instanceof Set) this.timelineState.hotGroups.clear()
-        if (this.timelineState?.bufferedGroups instanceof Set) this.timelineState.bufferedGroups.clear()
-        playerStates.delete(this)
-      }
-    }
-  }
-}
-
 let probedOnce = false
-const tryProbeInternalPrototypes = () => {
+const probeInternalPrototypes = () => {
   if (probedOnce) return
   probedOnce = true
   try {
     const probe = new LyricPlayer()
-    patchPlayerPrototype(Object.getPrototypeOf(probe))
+    patchPlayerPrototype(probe)
+    patchLayoutCalculator(probe)
     probe.setLyricLines([{
       words: [{ word: ' ', startTime: 0, endTime: 100 }],
       translatedLyric: '',
@@ -586,256 +403,64 @@ const tryProbeInternalPrototypes = () => {
       isBG: false,
       isDuet: false,
     }], 0)
-    const firstGroup = probe.currentLyricGroups[0]
-    if (firstGroup) {
-      patchGroupPrototype(Object.getPrototypeOf(firstGroup))
-      patchLinePrototype(Object.getPrototypeOf(firstGroup.mainLine))
-    }
+    const firstLine = (probe as unknown as PlayerInternal).currentLyricGroups[0]?.mainLine
+    if (firstLine) patchLinePrototype(Object.getPrototypeOf(firstLine))
+    const firstGroup = (probe as unknown as PlayerInternal).currentLyricGroups[0]
+    if (firstGroup) patchGroupPrototype(Object.getPrototypeOf(firstGroup))
     probe.dispose()
   } catch {
-    // Fallback: prototypes will be patched on first real setLyricLines call
+    // Fallback: prototypes are patched lazily from prepareAmllLyricGroups()
   }
 }
 
-/**
- * Install performance patches for a LyricPlayer instance.
- * Call once right after `new LyricPlayer()`.
- */
+/** Install performance patches for a LyricPlayer instance (call right after `new LyricPlayer()`). */
 export const installAmllPerfPatch = (player: LyricPlayer) => {
-  patchPlayerPrototype(Object.getPrototypeOf(player))
-  tryProbeInternalPrototypes()
-  getOrCreateState(player)
+  patchPlayerPrototype(player)
+  patchLayoutCalculator(player)
+  probeInternalPrototypes()
   patchBottomLineInnerHtml(player)
 }
 
 /**
- * Call immediately after `player.setLyricLines(...)` to:
- * 1) ensure internal prototypes are patched,
- * 2) enable sliding-window soft-hide mode across all song lengths,
- * 3) stamp static `.amll-duet-wrapper` classes to eliminate `:has()` CSS scans.
+ * Heal a player that was laid out while hidden (`display: none` → `0×0`).
+ *
+ * @returns `true` when the container has real dimensions and core state was resynced.
  */
+export const restoreAmllPlayerVisibility = (player: LyricPlayer): boolean => {
+  if (!player) return false
+  const p = player as unknown as PlayerInternal
+  p.isPageVisible = true
+
+  const element = p.getElement?.()
+  if (!element) return false
+  let width = element.clientWidth
+  let height = element.clientHeight
+  if (width <= 0 || height <= 0) {
+    const rect = element.getBoundingClientRect()
+    width = rect.width
+    height = rect.height
+  }
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return false
+
+  const size = p.size
+  if (size) {
+    size[0] = width
+    size[1] = height
+  }
+  p.onResize?.()
+  const defaultLineHeight = p.defaultLineHeight
+  const fallbackHeight = typeof defaultLineHeight === 'number' && Number.isFinite(defaultLineHeight) && defaultLineHeight > 0
+    ? defaultLineHeight
+    : height / 5
+  p.layoutCalculator?.updateUnmeasuredHeights?.(fallbackHeight)
+  return true
+}
+
+/** Call right after `player.setLyricLines(...)`. */
 export const prepareAmllLyricGroups = (player: LyricPlayer) => {
-  const state = getOrCreateState(player)
-  cancelLyricPrewarm(player)
-
-  const groups = player.currentLyricGroups as unknown as PatchedGroupInternal[]
-  if (groups.length > 0) {
-    patchGroupPrototype(Object.getPrototypeOf(groups[0]))
-    patchLinePrototype(Object.getPrototypeOf(groups[0].mainLine))
-  }
-
-  state.useSoftHide = true
-  state.lastWindowAnchor = -1
-  player.setOverscanPx(450)
-
-  for (const group of groups) {
-    const isDuet = group.mainLine.element.classList.contains('FmKaba_lyricDuetLine')
-    if (isDuet) group.element.classList.add('amll-duet-wrapper')
-  }
-}
-
-/**
- * Notify patch layer that container width or fontSize changed so hidden lines
- * refresh their mask & line breaks lazily on re-entry.
- */
-export const bumpAmllLayoutEpoch = (player: LyricPlayer) => {
-  const state = getOrCreateState(player)
-  state.layoutEpoch++
-}
-
-export const cancelLyricPrewarm = (player: LyricPlayer) => {
-  const state = playerStates.get(player)
-  if (!state) return
-  state.prewarmToken++
-  if (state.prewarmTimer) {
-    window.clearTimeout(state.prewarmTimer)
-    state.prewarmTimer = 0
-  }
-  if (state.prewarmIdleId && typeof window.cancelIdleCallback === 'function') {
-    window.cancelIdleCallback(state.prewarmIdleId)
-    state.prewarmIdleId = 0
-  }
-}
-
-const evictGroup = (p: PatchedPlayerInternal, group: PatchedGroupInternal) => {
-  if (!group.mainLine.built && !group.element.parentElement) return
-  p.resizeObserver.unobserve(group.element)
-  group.mainLine.teardownContent()
-  group.bgLine?.teardownContent()
-  if (group.element.parentElement) group.element.remove()
-  group.element.style.contentVisibility = ''
-  group.element.style.visibility = ''
-  // Intentionally preserve p.lyricGroupSize.get(group) so scroll heights remain accurate.
-  resetGroupStyleCache(group)
-}
-
-/**
- * Sliding-window idle pre-warmer & far-line evictor:
- * - Pre-warms [anchor - WINDOW_LOOKBEHIND, anchor + WINDOW_LOOKAHEAD] in <2.4ms idle slices.
- * - Evicts groups outside [anchor - WINDOW_LOOKBEHIND - EVICT_MARGIN, anchor + WINDOW_LOOKAHEAD + EVICT_MARGIN]
- *   in <1.5ms idle slices to keep resident DOM & WAAPI animations bounded to ~20-25 lines.
- */
-export const startLyricPrewarm = (player: LyricPlayer, initialDelayMs = 160) => {
-  const state = getOrCreateState(player)
-  cancelLyricPrewarm(player)
-
-  const token = state.prewarmToken
-  const p = player as unknown as PatchedPlayerInternal
-  const groups = p.currentLyricGroups
-  if (!groups.length) return
-
-  const anchor = Math.max(0, Math.min(groups.length - 1, p.timelineState?.scrollToIndex ?? 0))
-  state.lastWindowAnchor = anchor
-
-  const prewarmStart = Math.max(0, anchor - WINDOW_LOOKBEHIND)
-  const prewarmEnd = Math.min(groups.length - 1, anchor + WINDOW_LOOKAHEAD)
-  const keepStart = Math.max(0, anchor - WINDOW_LOOKBEHIND - EVICT_MARGIN)
-  const keepEnd = Math.min(groups.length - 1, anchor + WINDOW_LOOKAHEAD + EVICT_MARGIN)
-
-  const buildQueue: PatchedGroupInternal[] = []
-  for (let i = anchor; i <= prewarmEnd; i++) {
-    if (!groups[i].mainLine.built) buildQueue.push(groups[i])
-  }
-  for (let i = anchor - 1; i >= prewarmStart; i--) {
-    if (!groups[i].mainLine.built) buildQueue.push(groups[i])
-  }
-
-  const evictQueue: PatchedGroupInternal[] = []
-  for (let i = 0; i < groups.length; i++) {
-    if (i >= keepStart && i <= keepEnd) continue
-    const g = groups[i]
-    if ((g.mainLine.built || g.element.parentElement) && !g.isInSight && !g.isActive) {
-      evictQueue.push(g)
-    }
-  }
-
-  if (!buildQueue.length && !evictQueue.length) return
-
-  let buildCursor = 0
-  let evictCursor = 0
-  let dirtyHeightsSinceLayout = 0
-
-  const scheduleNext = () => {
-    if (state.prewarmToken !== token) return
-    if (buildCursor >= buildQueue.length && evictCursor >= evictQueue.length) {
-      if (dirtyHeightsSinceLayout > 0) {
-        dirtyHeightsSinceLayout = 0
-        void player.calcLayout(false, false)
-      }
-      return
-    }
-    if (typeof window.requestIdleCallback === 'function') {
-      state.prewarmTimer = window.setTimeout(() => {
-        state.prewarmTimer = 0
-        if (state.prewarmToken !== token) return
-        state.prewarmIdleId = window.requestIdleCallback(runSlice, { timeout: 180 })
-      }, 28)
-    } else {
-      state.prewarmTimer = window.setTimeout(() => { runSlice() }, 44)
-    }
-  }
-
-  const runSlice = (deadline?: IdleDeadline) => {
-    state.prewarmIdleId = 0
-    state.prewarmTimer = 0
-    if (state.prewarmToken !== token) return
-    if (document.hidden) return
-
-    const sliceStart = performance.now()
-    let builtInSlice = 0
-    const fallbackHeight = p.size[1] / 5 || 80
-
-    // Phase A: prewarm upcoming lines first
-    while (buildCursor < buildQueue.length && builtInSlice < PREWARM_MAX_PER_SLICE) {
-      const elapsed = performance.now() - sliceStart
-      if (elapsed >= PREWARM_SLICE_BUDGET_MS) break
-      if (deadline && !deadline.didTimeout && deadline.timeRemaining() < 3 && builtInSlice > 0) break
-
-      const group = buildQueue[buildCursor++]
-      if (group.mainLine.built) continue
-
-      const wasMounted = Boolean(group.element.parentElement)
-      if (!wasMounted) {
-        group.element.style.visibility = 'hidden'
-        group.element.style.contentVisibility = ''
-        insertGroupInOrder(group)
-      } else if (group.__softHidden) {
-        group.element.style.visibility = 'hidden'
-        group.element.style.contentVisibility = ''
-      }
-
-      group.mainLine.show()
-      group.bgLine?.show()
-      group.__layoutEpoch = state.layoutEpoch
-
-      const w = group.element.clientWidth
-      const h = group.element.clientHeight
-      if (h > 0) {
-        const prev = p.lyricGroupSize.get(group)
-        const prevH = prev?.[1] ?? fallbackHeight
-        p.lyricGroupSize.set(group, [w, h])
-        if (Math.abs(h - prevH) > HEIGHT_DIFF_THRESHOLD_PX) {
-          dirtyHeightsSinceLayout++
-        }
-      }
-
-      if (group.isInSight) {
-        group.__softHidden = false
-        group.element.style.contentVisibility = ''
-        group.element.style.visibility = ''
-        p.resizeObserver.observe(group.element)
-        group.renderStyles()
-      } else {
-        p.resizeObserver.unobserve(group.element)
-        group.mainLine.pause()
-        group.bgLine?.pause()
-        group.element.style.contentVisibility = 'hidden'
-        group.element.style.visibility = 'hidden'
-        group.__softHidden = true
-      }
-
-      builtInSlice++
-    }
-
-    // Phase B: evict far off-screen lines after prewarm slice if budget permits
-    let evictedInSlice = 0
-    while (
-      buildCursor >= buildQueue.length &&
-      evictCursor < evictQueue.length &&
-      evictedInSlice < EVICT_MAX_PER_SLICE
-    ) {
-      const elapsed = performance.now() - sliceStart
-      if (elapsed >= 1.5) break
-      const group = evictQueue[evictCursor++]
-      if (group.isInSight || group.isActive) continue
-      evictGroup(p, group)
-      evictedInSlice++
-    }
-
-    if (dirtyHeightsSinceLayout >= PREWARM_LAYOUT_BATCH_SIZE) {
-      dirtyHeightsSinceLayout = 0
-      void player.calcLayout(false, false)
-    }
-
-    scheduleNext()
-  }
-
-  if (initialDelayMs > 0) {
-    state.prewarmTimer = window.setTimeout(scheduleNext, initialDelayMs)
-  } else {
-    scheduleNext()
-  }
-}
-
-/**
- * O(1) per-frame check called in animationTick.
- * Triggers an incremental sliding-window prewarm/evict whenever active lyric index advances.
- */
-export const syncLyricSlidingWindow = (player: LyricPlayer) => {
-  const state = playerStates.get(player)
-  if (!state) return
-  const p = player as unknown as PatchedPlayerInternal
-  const anchor = p.timelineState?.scrollToIndex ?? 0
-  if (anchor === state.lastWindowAnchor) return
-  startLyricPrewarm(player, 0)
+  const firstGroup = (player as unknown as PlayerInternal).currentLyricGroups[0]
+  const firstLine = firstGroup?.mainLine
+  if (firstLine) patchLinePrototype(Object.getPrototypeOf(firstLine))
+  if (firstGroup) patchGroupPrototype(Object.getPrototypeOf(firstGroup))
+  player.setOverscanPx(BACKGROUND_OVERSCAN_PX)
 }

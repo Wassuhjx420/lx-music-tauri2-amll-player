@@ -199,6 +199,8 @@ function clampInt(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.round(value)))
 }
 
+const SOFTWARE_WEBGL_RENDERER_RE = /swiftshader|microsoft basic render|llvmpipe|software adapter/i
+
 function acquireWebGLContext(canvas: HTMLCanvasElement): WebGLRenderingContext | null {
   const fastOpts: WebGLContextAttributes = {
     alpha: false,
@@ -207,12 +209,27 @@ function acquireWebGLContext(canvas: HTMLCanvasElement): WebGLRenderingContext |
     stencil: false,
     preserveDrawingBuffer: false,
   }
-  return (
+  const gl = (
     canvas.getContext('webgl', fastOpts) ??
     (canvas.getContext('experimental-webgl', fastOpts) as WebGLRenderingContext | null) ??
     canvas.getContext('webgl') ??
     (canvas.getContext('webgl2', fastOpts) as WebGLRenderingContext | null)
   )
+  if (!gl) return null
+
+  // A software rasterizer (SwiftShader / Basic Render Driver / llvmpipe) cannot
+  // run the procedural shader without burning the CPU: reject it so the caller
+  // falls back to the lightweight CSS gradient.
+  const debugExt = gl.getExtension('WEBGL_debug_renderer_info')
+  const renderer = debugExt
+    ? String(gl.getParameter(debugExt.UNMASKED_RENDERER_WEBGL) ?? '')
+    : String(gl.getParameter(gl.RENDERER) ?? '')
+  if (SOFTWARE_WEBGL_RENDERER_RE.test(renderer)) {
+    gl.getExtension('WEBGL_lose_context')?.loseContext()
+    throw new Error('Software WebGL renderer rejected')
+  }
+
+  return gl
 }
 
 export interface IsolationBgCallbacks {
@@ -752,14 +769,23 @@ export interface LoadedAmllCover {
 
 const nonCorsCoverHosts = new Set<string>(['y.gtimg.cn', 'qpic.cn'])
 let coverHttpReqId = 1000000
+const POOLED_BG_IDLE_DISPOSE_MS = 30_000
 let pooledBackground: AmllIsolationBackground | null = null
 let pooledUsers = 0
+let pooledIdleTimer: ReturnType<typeof setTimeout> | null = null
 let deepSleepPoolHookRegistered = false
+
+const clearPooledIdleTimer = () => {
+  if (pooledIdleTimer === null) return
+  clearTimeout(pooledIdleTimer)
+  pooledIdleTimer = null
+}
 
 const ensureDeepSleepPoolCleanup = () => {
   if (deepSleepPoolHookRegistered) return
   deepSleepPoolHookRegistered = true
   onWindowDeepSleep(() => {
+    clearPooledIdleTimer()
     if (pooledUsers === 0 && pooledBackground) {
       pooledBackground.dispose()
       pooledBackground = null
@@ -769,6 +795,7 @@ const ensureDeepSleepPoolCleanup = () => {
 
 export const acquirePooledBackground = (callbacks: IsolationBgCallbacks): AmllIsolationBackground => {
   ensureDeepSleepPoolCleanup()
+  clearPooledIdleTimer()
   pooledUsers++
   if (pooledBackground?.isHealthy()) {
     pooledBackground.setCallbacks(callbacks)
@@ -784,11 +811,22 @@ export const acquirePooledBackground = (callbacks: IsolationBgCallbacks): AmllIs
 
 export const releasePooledBackground = (bg: AmllIsolationBackground | null, forceDispose: boolean): void => {
   if (!bg) return
+  clearPooledIdleTimer()
   if (pooledUsers > 0) pooledUsers--
   bg.detach()
   if (forceDispose && pooledUsers === 0) {
     if (pooledBackground === bg) pooledBackground = null
     bg.dispose()
+    return
+  }
+  if (!forceDispose && pooledUsers === 0 && pooledBackground) {
+    pooledIdleTimer = setTimeout(() => {
+      pooledIdleTimer = null
+      if (pooledUsers === 0 && pooledBackground) {
+        pooledBackground.dispose()
+        pooledBackground = null
+      }
+    }, POOLED_BG_IDLE_DISPOSE_MS)
   }
 }
 
