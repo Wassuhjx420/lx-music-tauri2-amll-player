@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { onWindowFocus, onWindowWake } from '@renderer/core/windowLifecycle'
 
 const hasTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
@@ -91,6 +92,13 @@ let lastErrorCode: number | undefined
 let syncedPosSec = 0
 let syncedAtPerfMs = 0
 let clockAdvancing = false
+// Slight rate trim (<1.0..>1.0 around 1) that eases tiny audio/IPC drift without ever rewinding the clock
+let clockRateCorrection = 1
+// First progress frame after a resume/seek adopts the audio position directly instead of interpolating
+let clockProgressAnchored = false
+// Guards against stale opposite playing/paused IPC events during rapid optimistic play/pause clicks
+let playToggleSeq = 0
+let inFlightPlayToggle = false
 
 // Sound effects local mirror
 const eqGains = new Array<number>(freqs.length).fill(0)
@@ -146,6 +154,8 @@ const freezeClock = (posSec?: number) => {
   syncedPosSec = Math.max(0, Number.isFinite(cur) ? cur : 0)
   syncedAtPerfMs = performance.now()
   clockAdvancing = false
+  clockRateCorrection = 1
+  clockProgressAnchored = false
 }
 
 const resumeClock = (posSec?: number) => {
@@ -154,6 +164,8 @@ const resumeClock = (posSec?: number) => {
   }
   syncedAtPerfMs = performance.now()
   clockAdvancing = true
+  clockRateCorrection = 1
+  clockProgressAnchored = false
 }
 
 const syncSpectrumSubscription = () => {
@@ -312,9 +324,11 @@ const handleAudioEventPayload = (payload: Record<string, any> | null | undefined
     if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
     if (typeof d?.epoch === 'number') activeEpoch = d.epoch
     hasLoaded = true
+    lastErrorCode = undefined
+    if (inFlightPlayToggle && paused) return
+    if (playing && !paused) return
     playing = true
     paused = false
-    lastErrorCode = undefined
     resumeClock()
     emitCallbacks('playing')
     return
@@ -323,8 +337,13 @@ const handleAudioEventPayload = (payload: Record<string, any> | null | undefined
   if ('paused' in payload) {
     const d = payload.paused as { epoch?: number }
     if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
+    if (typeof d?.epoch === 'number') activeEpoch = d.epoch
+    if (inFlightPlayToggle && playing && !paused) return
+    if (!playing && paused) return
     playing = false
     paused = true
+    clockRateCorrection = 1
+    clockProgressAnchored = false
     freezeClock()
     emitCallbacks('pause')
     return
@@ -334,6 +353,8 @@ const handleAudioEventPayload = (payload: Record<string, any> | null | undefined
     const d = payload.waiting as { epoch?: number }
     if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
     playing = false
+    clockRateCorrection = 1
+    clockProgressAnchored = false
     freezeClock()
     emitCallbacks('waiting')
     return
@@ -345,6 +366,8 @@ const handleAudioEventPayload = (payload: Record<string, any> | null | undefined
     playing = false
     paused = true
     seekGuardUntilPerfMs = 0
+    clockRateCorrection = 1
+    clockProgressAnchored = false
     freezeClock(durationSec > 0 ? durationSec : undefined)
     if (loopPlay && currentSrc) {
       setCurrentTime(0)
@@ -364,6 +387,8 @@ const handleAudioEventPayload = (payload: Record<string, any> | null | undefined
     seekGuardUntilPerfMs = 0
     currentSrc = ''
     durationSec = 0
+    clockRateCorrection = 1
+    clockProgressAnchored = false
     freezeClock(0)
     emitCallbacks('emptied')
     return
@@ -375,6 +400,8 @@ const handleAudioEventPayload = (payload: Record<string, any> | null | undefined
     playing = false
     paused = true
     lastErrorCode = typeof d?.code === 'number' ? d.code : 4
+    clockRateCorrection = 1
+    clockProgressAnchored = false
     freezeClock()
     if (d?.message) {
       console.error('[rust-audio] playback error:', d.message)
@@ -393,9 +420,13 @@ const handleAudioProgressPayload = (payload: Record<string, any> | null | undefi
       duration_ms?: number
       playbackRate?: number
       playback_rate?: number
+      sentUnixMs?: number
+      sent_unix_ms?: number
     }
     | undefined
   if (!prog) return
+  const sentUnixMs = prog.sentUnixMs ?? prog.sent_unix_ms
+  if (typeof sentUnixMs === 'number' && sentUnixMs > 0 && Date.now() - sentUnixMs > 1200) return
   if (typeof prog.epoch === 'number' && prog.epoch < activeEpoch) return
 
   const durMs = prog.durationMs ?? prog.duration_ms
@@ -409,15 +440,84 @@ const handleAudioProgressPayload = (payload: Record<string, any> | null | undefi
   const posMs = prog.positionMs ?? prog.position_ms ?? 0
   const posSec = Math.max(0, posMs / 1000)
   const clampedPos = durationSec > 0 ? Math.min(posSec, durationSec) : posSec
+  const transitMs = typeof sentUnixMs === 'number' && sentUnixMs > 0
+    ? Math.min(800, Math.max(0, Date.now() - sentUnixMs))
+    : 0
+  const rawCompensated = clampedPos + (clockAdvancing && playing ? (transitMs / 1000) * playbackRate : 0)
+  const effectivePos = durationSec > 0 ? Math.min(rawCompensated, durationSec) : rawCompensated
   const now = performance.now()
-  if (now < seekGuardUntilPerfMs && Math.abs(clampedPos - syncedPosSec) > 0.75) {
+  if (now < seekGuardUntilPerfMs && Math.abs(effectivePos - syncedPosSec) > 0.75) {
     emitCallbacks('timeupdate')
     return
   }
   seekGuardUntilPerfMs = 0
-  syncedPosSec = clampedPos
+
+  if (clockAdvancing && playing && clockProgressAnchored) {
+    const estNow = getCurrentTime()
+    const drift = effectivePos - estNow
+    if (Math.abs(drift) <= 0.35) {
+      // Never rewind the smooth clock for normal progress jitter; trim the rate instead.
+      syncedPosSec = estNow
+      syncedAtPerfMs = now
+      if (Math.abs(drift) <= 0.04) {
+        clockRateCorrection = 1
+      } else {
+        clockRateCorrection = Math.max(0.94, Math.min(1.06, 1 + drift * 0.25))
+      }
+      emitCallbacks('timeupdate')
+      return
+    }
+  }
+
+  syncedPosSec = effectivePos
   syncedAtPerfMs = now
+  clockRateCorrection = 1
+  clockProgressAnchored = true
   emitCallbacks('timeupdate')
+}
+
+let snapshotSyncInFlight = false
+let lastSnapshotSyncAt = Number.NEGATIVE_INFINITY
+
+export const syncAudioClockFromSnapshot = async(force = false): Promise<void> => {
+  if (!hasTauri() || !currentSrc) return
+  if (snapshotSyncInFlight && !force) return
+  const now = performance.now()
+  if (!force && now - lastSnapshotSyncAt < 500) return
+  snapshotSyncInFlight = true
+  lastSnapshotSyncAt = now
+  try {
+    const snapshot = await invoke<RustAudioSnapshot>('audio_get_snapshot')
+    if (!snapshot || !currentSrc) return
+    durationSec = Math.max(0, snapshot.durationMs / 1000)
+    playbackRate = snapshot.playbackRate > 0 ? snapshot.playbackRate : 1
+    const rawPosSec = Math.max(0, snapshot.positionMs / 1000)
+    const posSec = durationSec > 0 ? Math.min(rawPosSec, durationSec) : rawPosSec
+    syncedPosSec = posSec
+    syncedAtPerfMs = performance.now()
+    clockRateCorrection = 1
+    clockProgressAnchored = false
+    if (snapshot.status === 'playing') {
+      clockAdvancing = true
+      if (!playing || paused) {
+        playing = true
+        paused = false
+        emitCallbacks('playing')
+      }
+      emitCallbacks('timeupdate')
+    } else if (snapshot.status === 'paused') {
+      clockAdvancing = false
+      if (playing || !paused) {
+        playing = false
+        paused = true
+        emitCallbacks('pause')
+      }
+    }
+  } catch {
+  } finally {
+    // eslint-disable-next-line require-atomic-updates
+    snapshotSyncInFlight = false
+  }
 }
 
 export const createAudio = () => {
@@ -430,6 +530,12 @@ export const createAudio = () => {
     handleAudioEventPayload(evt.payload)
   }).then((unlisten) => {
     tauriUnlistens.push(unlisten)
+  })
+  onWindowWake(() => {
+    void syncAudioClockFromSnapshot()
+  })
+  onWindowFocus(() => {
+    void syncAudioClockFromSnapshot()
   })
   void listen<Record<string, any>>('audio_progress', (evt) => {
     handleAudioProgressPayload(evt.payload)
@@ -487,6 +593,8 @@ export const hydrateAudioSnapshot = (snapshot: RustAudioSnapshot | null | undefi
   lastErrorCode = snapshot.errorCode ?? undefined
 
   const posSec = Math.max(0, snapshot.positionMs / 1000)
+  clockRateCorrection = 1
+  clockProgressAnchored = false
   if (snapshot.status === 'playing') {
     playing = true
     paused = false
@@ -715,6 +823,32 @@ export const setResource = (src: string) => {
 export const setPlay = () => {
   if (!currentSrc) return
   if (!hasTauri()) return
+  if (hasLoaded) {
+    const seq = ++playToggleSeq
+    inFlightPlayToggle = true
+    if (paused) {
+      playing = true
+      paused = false
+      clockRateCorrection = 1
+      clockProgressAnchored = false
+      resumeClock()
+      emitCallbacks('playing')
+    }
+    // Once loaded, play/pause bypasses the serialized control queue so clicks
+    // never wait behind queued seeks or other non-critical audio controls.
+    void invoke('audio_play')
+      .then(() => {
+        if (seq === playToggleSeq) inFlightPlayToggle = false
+      })
+      .catch((err) => {
+        console.error('[player] audio_play failed:', err)
+        if (seq === playToggleSeq) {
+          inFlightPlayToggle = false
+          void syncAudioClockFromSnapshot(true)
+        }
+      })
+    return
+  }
   const myGen = controlGen
   enqueueControl(async() => {
     if (myGen !== controlGen) return
@@ -725,7 +859,33 @@ export const setPlay = () => {
 }
 
 export const setPause = () => {
+  if (hasLoaded && playing && !paused) {
+    playing = false
+    paused = true
+    clockRateCorrection = 1
+    clockProgressAnchored = false
+    freezeClock()
+    emitCallbacks('pause')
+  } else if (playing && !paused) {
+    freezeClock()
+  }
   if (!hasTauri()) return
+  if (hasLoaded) {
+    const seq = ++playToggleSeq
+    inFlightPlayToggle = true
+    void invoke('audio_pause')
+      .then(() => {
+        if (seq === playToggleSeq) inFlightPlayToggle = false
+      })
+      .catch((err) => {
+        console.error('[player] audio_pause failed:', err)
+        if (seq === playToggleSeq) {
+          inFlightPlayToggle = false
+          void syncAudioClockFromSnapshot(true)
+        }
+      })
+    return
+  }
   const myGen = controlGen
   enqueueControl(async() => {
     if (myGen !== controlGen) return
@@ -736,6 +896,8 @@ export const setPause = () => {
 }
 
 export const setStop = () => {
+  inFlightPlayToggle = false
+  playToggleSeq += 1
   currentSrc = ''
   playing = false
   paused = true
@@ -743,6 +905,8 @@ export const setStop = () => {
   seekGuardUntilPerfMs = 0
   durationSec = 0
   lastErrorCode = undefined
+  clockRateCorrection = 1
+  clockProgressAnchored = false
   freezeClock(0)
   if (!hasTauri()) return
   controlGen += 1
@@ -774,6 +938,8 @@ export const setPlaybackRate = (rate: number) => {
     syncedPosSec = getCurrentTime()
     syncedAtPerfMs = performance.now()
   }
+  clockRateCorrection = 1
+  clockProgressAnchored = false
   playbackRate = safe
   if (!hasTauri()) return
   void invoke('audio_set_playback_rate', { rate: safe }).catch(() => {})
@@ -798,7 +964,7 @@ export const setMute = (isMute: boolean) => {
 export const getCurrentTime = () => {
   if (!currentSrc) return syncedPosSec || 0
   if (!clockAdvancing) return syncedPosSec || 0
-  const elapsedSec = Math.max(0, (performance.now() - syncedAtPerfMs) / 1000) * playbackRate
+  const elapsedSec = Math.max(0, (performance.now() - syncedAtPerfMs) / 1000) * playbackRate * clockRateCorrection
   const est = syncedPosSec + elapsedSec
   return durationSec > 0 ? Math.min(est, durationSec) : est
 }
@@ -808,6 +974,8 @@ export const setCurrentTime = (time: number) => {
   const clamped = durationSec > 0 ? Math.min(t, durationSec) : t
   syncedPosSec = clamped
   syncedAtPerfMs = performance.now()
+  clockRateCorrection = 1
+  clockProgressAnchored = false
   if (!currentSrc || !hasTauri()) return
   seekGuardUntilPerfMs = performance.now() + 1500
   const myGen = controlGen

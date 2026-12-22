@@ -27,7 +27,7 @@ use audio::{
     audio_set_playback_rate, audio_set_preserves_pitch, audio_set_spectrum_mode, audio_set_volume,
     audio_stop,
 };
-use audio::engine::AudioEngine;
+use audio::engine::{AudioEngine, PlaybackStatus};
 use audio_proxy::{audio_prefetch_source, audio_register_source, AudioProxy};
 use download::{
     download_pause, download_remove, download_start, download_update_url, download_write_meta,
@@ -168,6 +168,8 @@ pub fn run() {
             fs_read_lx_config,
             window_set_dwm_dark,
             window_set_memory_target_low,
+            window_renderer_heartbeat,
+            window_set_frontend_visibility,
             lyric_offset_get,
             lyric_offset_set,
             detect_legacy_lx_data,
@@ -240,8 +242,20 @@ pub fn run() {
                         .swap(minimized, Ordering::Relaxed);
                     if minimized != prev_min {
                         let visible = window.is_visible().unwrap_or(!minimized) && !minimized;
+                        win_state_events
+                            .frontend_visible
+                            .store(visible, Ordering::Relaxed);
                         if visible {
+                            win_state_events
+                                .window_hidden
+                                .store(false, Ordering::Relaxed);
                             tray_lifecycle_events.cancel_destroy();
+                            win_state_events.touch_renderer_heartbeat();
+                            if let Some(payload) =
+                                latest_audio_progress_payload(&window.app_handle())
+                            {
+                                let _ = window.emit("audio_progress", payload);
+                            }
                         }
                         if minimized {
                             set_main_webview_memory_target_low(window, true);
@@ -262,7 +276,19 @@ pub fn run() {
                         let _ = window.emit("winMain_focus", Value::Null);
                         let minimized = window.is_minimized().unwrap_or(false);
                         if !minimized && window.is_visible().unwrap_or(true) {
+                            win_state_events
+                                .window_hidden
+                                .store(false, Ordering::Relaxed);
                             win_state_events.last_minimized.store(false, Ordering::Relaxed);
+                            win_state_events
+                                .frontend_visible
+                                .store(true, Ordering::Relaxed);
+                            win_state_events.touch_renderer_heartbeat();
+                            if let Some(payload) =
+                                latest_audio_progress_payload(&window.app_handle())
+                            {
+                                let _ = window.emit("audio_progress", payload);
+                            }
                             let _ = window.emit(
                                 "winMain_window_visibility_change",
                                 json!({ "visible": true, "minimized": false }),
@@ -275,6 +301,12 @@ pub fn run() {
                         && win_state_events.tray_icon.lock().is_some()
                     {
                         api.prevent_close();
+                        win_state_events
+                            .window_hidden
+                            .store(true, Ordering::Relaxed);
+                        win_state_events
+                            .frontend_visible
+                            .store(false, Ordering::Relaxed);
                         let _ = window.emit(
                             "winMain_window_visibility_change",
                             json!({ "visible": false, "minimized": false }),
@@ -321,6 +353,42 @@ fn set_main_webview_memory_target_low(window: &tauri::Window, low: bool) {
 fn window_set_memory_target_low(app: AppHandle, low: bool) {
     if let Some(win) = app.get_webview_window("main") {
         windows::set_webview_memory_target_low(&win, low);
+    }
+}
+
+fn latest_audio_progress_payload(app: &AppHandle) -> Option<Value> {
+    let snap = app.state::<Arc<AudioEngine>>().snapshot();
+    if snap.status != PlaybackStatus::Playing && !snap.has_source {
+        return None;
+    }
+    Some(json!({
+        "progress": {
+            "positionMs": snap.position_ms,
+            "durationMs": snap.duration_ms,
+            "playbackRate": snap.playback_rate,
+            "sentUnixMs": crate::ipc_router::now_unix_ms(),
+        }
+    }))
+}
+
+#[tauri::command]
+fn window_renderer_heartbeat(app: AppHandle) {
+    app.state::<Arc<WindowState>>().touch_renderer_heartbeat();
+}
+
+#[tauri::command]
+fn window_set_frontend_visibility(app: AppHandle, visible: bool) {
+    let win_state = app.state::<Arc<WindowState>>();
+    win_state
+        .frontend_visible
+        .store(visible, Ordering::Relaxed);
+    if visible {
+        win_state.touch_renderer_heartbeat();
+        if let Some(win) = app.get_webview_window("main") {
+            if let Some(payload) = latest_audio_progress_payload(&app) {
+                let _ = win.emit("audio_progress", payload);
+            }
+        }
     }
 }
 

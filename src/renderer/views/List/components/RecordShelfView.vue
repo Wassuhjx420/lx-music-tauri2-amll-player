@@ -176,7 +176,7 @@
                     <p :class="$style.openSub" :style="{ color: slot.palette.muted }">
                       <span :class="$style.openArtist">{{ slot.record.artist }}</span>
                       <span v-if="slot.record.yearLabel" :class="$style.openMetaExtra">{{ slot.record.yearLabel }}</span>
-                      <span :class="$style.openMetaExtra">{{ $t('list__shelf_track_count', { count: slot.record.tracks.length }) }}</span>
+                      <span v-if="slot.trackCount != null" :class="$style.openMetaExtra">{{ $t('list__shelf_track_count', { count: slot.trackCount }) }}</span>
                     </p>
 
                     <div :class="$style.openActions">
@@ -245,6 +245,9 @@
           <div :class="$style.albumMenuHead">
             <span :class="$style.albumMenuTitle">{{ activeRecord?.title }}</span>
             <span :class="$style.albumMenuArtist">{{ activeRecord?.artist }}</span>
+            <span v-if="activeRecordTrackCount != null" :class="$style.albumMenuArtist">
+              {{ $t('list__shelf_track_count', { count: activeRecordTrackCount }) }}
+            </span>
           </div>
           <div :class="$style.albumMenuActions">
             <button
@@ -279,7 +282,7 @@
             </button>
           </div>
           <template v-if="(activeRecord?.tracks.length ?? 0) > 0">
-            <div :class="$style.albumTracksLabel">已喜欢的收录曲目</div>
+            <div :class="$style.albumTracksLabel">已喜欢的收录曲目（{{ activeRecord?.tracks.length ?? 0 }}）</div>
             <div class="scroll" data-tracks-scroll :class="$style.tracksScroll">
               <div
                 v-for="(entry, idx) in (activeRecord?.tracks ?? [])"
@@ -303,6 +306,7 @@
               </div>
             </div>
           </template>
+          <div v-else :class="$style.albumTracksLabel">暂无已喜欢的收录曲目</div>
         </template>
         <template v-else>
           <div :class="$style.tracksPopoverHead">
@@ -415,7 +419,8 @@ import { playList, togglePlay } from '@renderer/core/player/action'
 import { addTempPlayList } from '@renderer/store/player/action'
 import { isPlay, playMusicInfo } from '@renderer/store/player/state'
 import { tempListMeta } from '@renderer/store/list/state'
-import { removeLibraryAlbum, savedAlbums, toggleLibraryAlbum } from '@renderer/store/library'
+import { removeLibraryAlbum, resolveAlbumDisplayTrackCount, savedAlbums, toggleLibraryAlbum } from '@renderer/store/library'
+import { queueAlbumCountEnrichment } from '@renderer/store/library/albumCountEnrichment'
 import { playAlbumDetail } from '@renderer/views/album/Detail/action'
 import { useI18n } from '@root/lang'
 import useAlbumLink from '@renderer/utils/useAlbumLink'
@@ -481,6 +486,7 @@ const { canOpenAlbum, toAlbum } = useAlbumLink()
 
 interface ShelfRecord extends Omit<LibraryRecordGroup, 'leadTrack'> {
   leadTrack: LX.Music.MusicInfo | null
+  songCount?: number | null
   picUrl: string
   isSaved: boolean
   publishTime: string
@@ -714,6 +720,7 @@ const groupedRecords = computed<ShelfRecord[]>(() => {
         firstIndex,
         orderIndex: index,
         yearLabel: album.yearLabel,
+        songCount: album.songCount ?? null,
         publishTime: album.publishTime ?? '',
         isSaved: album.isSaved,
         picUrl,
@@ -728,6 +735,7 @@ const groupedRecords = computed<ShelfRecord[]>(() => {
   return (props.records ?? buildLibraryRecordGroups(props.tracks)).map((record): ShelfRecord => ({
     ...record,
     leadTrack: record.leadTrack ?? null,
+    songCount: record.songCount ?? null,
     picUrl: '',
     isSaved: false,
     publishTime: '',
@@ -742,6 +750,12 @@ const sortedRecords = computed<ShelfRecord[]>(() => {
   return sortLibraryRecordGroups(list as unknown as LibraryRecordGroup[], mode) as ShelfRecord[]
 })
 const activeRecord = computed<ShelfRecord | null>(() => sortedRecords.value[activeIndex.value] ?? null)
+
+const activeRecordTrackCount = computed<number | null>(() => {
+  const record = activeRecord.value
+  if (!record) return null
+  return resolveAlbumDisplayTrackCount(record.songCount, record.tracks.length)
+})
 
 interface ShelfGeometry {
   spines: number[]
@@ -786,6 +800,7 @@ interface VisibleShelfSlot extends VisibleShelfItem {
   isLight: boolean
   spineThumbUrl: string
   openCoverUrl: string
+  trackCount: number | null
 }
 
 const visibleWindow = computed<VisibleShelfItem[]>(() => {
@@ -817,6 +832,7 @@ const visibleSlots = computed<VisibleShelfSlot[]>(() => {
       isLight: tone?.isLightCard ?? (palette.fg === '#111115'),
       spineThumbUrl: rawUrl ? toThumbPicUrl(rawUrl, 90) : '',
       openCoverUrl: rawUrl && Math.abs(index - center) <= 2 ? toThumbPicUrl(rawUrl, 500) : '',
+      trackCount: resolveAlbumDisplayTrackCount(record.songCount, record.tracks.length),
     }
   })
 })
@@ -1229,6 +1245,49 @@ watch(() => props.listId, () => {
   invalidatePaintCaches()
 })
 
+const queueVisibleMissingAlbumCounts = () => {
+  if (!props.active || props.albums === undefined) return
+  const center = windowCenter.value
+  const nearby = [...visibleWindow.value]
+    .sort((a, b) => Math.abs(a.index - center) - Math.abs(b.index - center))
+  for (const { record } of nearby) {
+    if (!record.isSaved) continue
+    queueAlbumCountEnrichment({
+      id: record.key,
+      source: record.source,
+      albumId: record.albumId,
+      songCount: record.songCount,
+    })
+  }
+}
+
+const queueAllMissingAlbumCounts = () => {
+  if (!props.active || props.albums === undefined) return
+  queueVisibleMissingAlbumCounts()
+  for (const album of props.albums) {
+    if (!album.isSaved) continue
+    queueAlbumCountEnrichment(album)
+  }
+}
+
+watch(
+  [() => props.active, () => props.albums],
+  ([active]) => {
+    if (!active || props.albums === undefined) return
+    queueAllMissingAlbumCounts()
+  },
+  { immediate: true },
+)
+
+watch(
+  [() => props.active, windowCenter],
+  ([active]) => {
+    if (!active || props.albums === undefined) return
+    queueVisibleMissingAlbumCounts()
+  },
+  { immediate: true },
+)
+
 const selectIndex = (idx: number, velocity?: number) => {
   const max = Math.max(0, sortedRecords.value.length - 1)
   const clamped = Math.max(0, Math.min(max, idx))
@@ -1360,6 +1419,7 @@ const handleToggleAlbumSaved = async(record: ShelfRecord): Promise<void> => {
     artist: record.artist === 'Unknown Artist' ? '' : record.artist,
     picUrl: record.picUrl || null,
     publishTime: record.publishTime || null,
+    songCount: record.songCount ?? null,
     addedAt: Date.now(),
   })
 }

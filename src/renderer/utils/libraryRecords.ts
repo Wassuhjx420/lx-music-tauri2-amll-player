@@ -22,6 +22,7 @@ export interface LibraryRecordGroup {
   artist: string
   albumId: string | null
   source: LX.Source
+  songCount?: number | null
   firstIndex: number
   orderIndex: number
   yearLabel: string | null

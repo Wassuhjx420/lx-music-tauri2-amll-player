@@ -46,8 +46,13 @@ const deleteRunningTask = (id: string) => {
 //   downloadList.splice(0, downloadList.length, ...list)
 // }
 
+let getDownloadListPromise: Promise<LX.Download.ListItem[]> | null = null
+
 export const getDownloadList = async(): Promise<LX.Download.ListItem[]> => {
-  if (!downloadList.length) {
+  if (downloadList.length) return downloadList
+  if (getDownloadListPromise) return getDownloadListPromise
+
+  const promise = (async() => {
     const list = await downloadTasksGet()
     for (const downloadInfo of list) {
       markRaw(downloadInfo.metadata)
@@ -60,9 +65,21 @@ export const getDownloadList = async(): Promise<LX.Download.ListItem[]> => {
           break
       }
     }
-    arrPush(downloadList, list)
+    const existingIds = new Set(downloadList.map(item => item.id))
+    const uniqueList = list.filter(item => {
+      if (existingIds.has(item.id)) return false
+      existingIds.add(item.id)
+      return true
+    })
+    arrPush(downloadList, uniqueList)
+    return downloadList
+  })()
+  getDownloadListPromise = promise
+  try {
+    return await promise
+  } finally {
+    if (getDownloadListPromise === promise) getDownloadListPromise = null
   }
-  return downloadList
 }
 
 const addTasks = async(list: LX.Download.ListItem[]) => {
@@ -70,10 +87,18 @@ const addTasks = async(list: LX.Download.ListItem[]) => {
 
   await downloadTasksCreate(list.map(i => toRaw(i)), addMusicLocationType)
 
-  if (addMusicLocationType === 'top') {
-    arrUnshift(downloadList, list)
-  } else {
-    arrPush(downloadList, list)
+  const existingIds = new Set(downloadList.map(item => item.id))
+  const uniqueList = list.filter(item => {
+    if (existingIds.has(item.id)) return false
+    existingIds.add(item.id)
+    return true
+  })
+  if (uniqueList.length) {
+    if (addMusicLocationType === 'top') {
+      arrUnshift(downloadList, uniqueList)
+    } else {
+      arrPush(downloadList, uniqueList)
+    }
   }
   window.app_event.downloadListUpdate()
 }

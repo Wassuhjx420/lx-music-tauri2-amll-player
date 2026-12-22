@@ -19,6 +19,7 @@ Read the relevant section before modifying any of these areas to avoid reintrodu
    - `AmllBackground.vue` must never hold two live WebGL contexts simultaneously when switching `'dynamic' | 'titanium' | 'static'`.
    - `amllIsolationBg.ts` and `amllTitaniumBg.ts` reject software WebGL renderers (`SwiftShader`, `Microsoft Basic Render`, `llvmpipe`, `Software Adapter`) and fall back to lightweight CSS gradients.
    - Do not mount a hidden duplicate `AppleMusicCover` in PlayDetail's secondary column (gate with `v-if="!isPrimaryView && playMusicInfo.musicInfo"`). Keep `preload="metadata"` and `hls.js` `enableWorker: true`.
+7. **AMLL `measureWords()` first-word padding trap**: `0.7.2` `measureWords()` reads only `words[0].mainElement`'s `paddingLeft` and applies it to every word; mixed padding (non-emphasized `.4em` vs emphasized `1em`) collapses later words' `height`/`width` and breaks word masking. `amllPerfPatch.ts` patches `lineProto.measureWords` to measure each word's own padding/size (computed style cached per `className` per call).
 
 ## B. WebView2, Windows Rendering & Motion
 1. **Forbidden CSS**: ZERO `backdrop-filter: blur(...)` and ZERO `transition: all` anywhere in `src/renderer/`.
@@ -28,6 +29,7 @@ Read the relevant section before modifying any of these areas to avoid reintrodu
 5. **WebView2 flags (`src-tauri/tauri.conf.json`)**:
    - NEVER add `--enable-zero-copy`.
    - Keep `transparent: false` on `main` window for 120Hz DirectFlip.
+   - Keep `--disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding` so visible/occluded desktop windows are not throttled into lag; only trigger deep sleep / `SetMemoryUsageTargetLevel(LOW)` when truly minimized or hidden to tray (`hiddenByBackend` in `windowLifecycle.ts`).
    - JS heap cap is `--js-flags=--max-old-space-size=512`.
 
 ## C. Vue 3.3, TypeScript, ESLint & UI Interaction Quirks
@@ -40,7 +42,7 @@ Read the relevant section before modifying any of these areas to avoid reintrodu
 
 ## D. Rust Audio Engine, IPC & Builds
 1. **Seek consistency**: In `src-tauri/src/audio/engine.rs`, `apply_active_seek` must only reset the pipeline, flush `cons_pcm`, and update `position_us` when `active.seek(sec)` succeeds (`true`); skip `Progress` ticks while `seeking == true`. Frontend `plugins/player/index.ts` guards stale progress for `1500ms` (cleared immediately on confirming `Progress` within `0.75s`) and supersedes stale seeks via `seekSeq`.
-2. **LowFreq IPC throttling**: Throttle `LowFreq`-only events in `engine.rs` (`>= 48ms`, `delta > 0.01`) so IPC never floods WebView2.
+2. **LowFreq IPC throttling & lock-free background emission**: Throttle `LowFreq`-only events in `engine.rs` (`>= 48ms`, `delta > 0.01`), coalesce `Progress`/`LowFreq`/`Spectrum` in `queue.rs`, and NEVER call `win.is_visible()`/`win.is_minimized()` or hold `self.app.lock()` across `emit` on background threads (Tauri's `is_visible`/`is_minimized` synchronously blocks on the Win32 UI thread). Gate live streams via lock-free atomics (`WindowState::can_emit_live_stream`) + renderer rAF heartbeats.
 3. **`rquickjs` on Windows MSVC**: Do NOT enable the `bindgen` feature (uses pre-generated bindings, no LLVM required).
 4. **Cargo target bloat**: Keep `[lib] crate-type = ["rlib"]`, `[profile.dev] debug = "line-tables-only"`, and `[profile.dev.package."*"] debug = false` in `src-tauri/Cargo.toml`. If `src-tauri/target` grows large from old hashes, `cargo clean --manifest-path src-tauri/Cargo.toml --profile dev` (or `--profile release`) safely reclaims space.
 5. **Known skipped Rust test**: Always run `cargo test --manifest-path src-tauri/Cargo.toml -- --skip rsa_spki_and_dev_user_apis_load_in_quickjs`.

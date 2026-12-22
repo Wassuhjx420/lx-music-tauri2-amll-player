@@ -20,7 +20,7 @@
     <layout-play-detail />
     <common-play-list-panel />
     <YmToast />
-    <FpsMonitor v-if="appSetting['common.showFpsMonitor'] && isWindowVisible && !isPlayerDetailCovered" />
+    <FpsMonitor v-if="appSetting['common.showFpsMonitor'] && isWindowVisible" />
   </div>
 </template>
 
@@ -303,7 +303,7 @@ html.theme-has-bg .ym-ambient-backdrop {
   opacity: .9;
   transition: opacity @transition-normal;
 }
-#view.show-modal > .view-container {
+#view.show-modal > .routeHost > .view-container {
   opacity: .2;
   transition: opacity @transition-normal;
 }

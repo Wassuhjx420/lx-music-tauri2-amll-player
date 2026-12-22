@@ -437,32 +437,44 @@ impl BackgroundQueueController {
         let mut last_smtc_pos_sync = std::time::Instant::now();
         loop {
             tokio::select! {
-                Some(evt) = audio_rx.recv() => {
-                    let has_main = self.main_window().is_some();
+                Some(first_evt) = audio_rx.recv() => {
+                    let mut batch = vec![first_evt];
+                    while let Ok(more) = audio_rx.try_recv() {
+                        batch.push(more);
+                    }
+                    for evt in coalesce_audio_events(batch) {
+                    // Clone the AppHandle and release `self.app` lock BEFORE any cross-thread
+                    // state queries or emits. Holding the mutex across emit / Win32 marshalling
+                    // can stall the background audio loop when the window is hidden or occluded.
+                    let app_handle = self.app.lock().clone();
+                    let main_win = app_handle
+                        .as_ref()
+                        .and_then(|app| app.get_webview_window("main"));
+                    let has_main = main_win.is_some();
                     match &evt {
                         AudioInternalEvent::Playing { .. } => {
-                            if let Some(app) = self.app.lock().clone() {
+                            if let Some(app) = app_handle.as_ref() {
                                 app.state::<Arc<WindowState>>().is_playing.store(true, Ordering::Relaxed);
                                 app.state::<Arc<crate::platform::taskbar::TaskbarController>>()
-                                    .update_state(&app, None, Some(true), None);
+                                    .update_state(app, None, Some(true), None);
                             }
                             let pos = self.audio.snapshot().position_ms;
                             self.smtc.update_playback(SmtcPlayState::Playing, pos);
                         }
                         AudioInternalEvent::Paused { .. } => {
-                            if let Some(app) = self.app.lock().clone() {
+                            if let Some(app) = app_handle.as_ref() {
                                 app.state::<Arc<WindowState>>().is_playing.store(false, Ordering::Relaxed);
                                 app.state::<Arc<crate::platform::taskbar::TaskbarController>>()
-                                    .update_state(&app, None, Some(false), None);
+                                    .update_state(app, None, Some(false), None);
                             }
                             let pos = self.audio.snapshot().position_ms;
                             self.smtc.update_playback(SmtcPlayState::Paused, pos);
                         }
                         AudioInternalEvent::Emptied { .. } => {
-                            if let Some(app) = self.app.lock().clone() {
+                            if let Some(app) = app_handle.as_ref() {
                                 app.state::<Arc<WindowState>>().is_playing.store(false, Ordering::Relaxed);
                                 app.state::<Arc<crate::platform::taskbar::TaskbarController>>()
-                                    .update_state(&app, None, Some(false), None);
+                                    .update_state(app, None, Some(false), None);
                             }
                             self.smtc.update_playback(SmtcPlayState::Stopped, 0);
                         }
@@ -489,10 +501,10 @@ impl BackgroundQueueController {
                             }
                         }
                         AudioInternalEvent::Ended { .. } => {
-                            if let Some(app) = self.app.lock().clone() {
+                            if let Some(app) = app_handle.as_ref() {
                                 app.state::<Arc<WindowState>>().is_playing.store(false, Ordering::Relaxed);
                                 app.state::<Arc<crate::platform::taskbar::TaskbarController>>()
-                                    .update_state(&app, None, Some(false), None);
+                                    .update_state(app, None, Some(false), None);
                             }
                             if !has_main {
                                 let me = Arc::clone(&self);
@@ -502,10 +514,10 @@ impl BackgroundQueueController {
                             }
                         }
                         AudioInternalEvent::Error { .. } => {
-                            if let Some(app) = self.app.lock().clone() {
+                            if let Some(app) = app_handle.as_ref() {
                                 app.state::<Arc<WindowState>>().is_playing.store(false, Ordering::Relaxed);
                                 app.state::<Arc<crate::platform::taskbar::TaskbarController>>()
-                                    .update_state(&app, None, Some(false), None);
+                                    .update_state(app, None, Some(false), None);
                             }
                             if !has_main {
                                 let me = Arc::clone(&self);
@@ -517,18 +529,26 @@ impl BackgroundQueueController {
                         _ => {}
                     }
 
-                    if let Some(win) = self.main_window() {
+                    if let Some(win) = main_win {
+                        let can_emit_live = app_handle
+                            .as_ref()
+                            .map(|app| {
+                                app.state::<Arc<WindowState>>().can_emit_live_stream()
+                            })
+                            .unwrap_or(false);
                         match evt {
                             AudioInternalEvent::Progress { .. } => {
-                                let _ = win.emit("audio_progress", &evt);
+                                if can_emit_live {
+                                    let _ = win.emit("audio_progress", &evt);
+                                }
                             }
                             AudioInternalEvent::LowFreq { value } => {
-                                if win.is_visible().unwrap_or(false) {
+                                if can_emit_live {
                                     let _ = win.emit("audio_low_freq", value);
                                 }
                             }
                             AudioInternalEvent::Spectrum { bins } => {
-                                if win.is_visible().unwrap_or(false) {
+                                if can_emit_live {
                                     let _ = win.emit("audio_spectrum", bins);
                                 }
                             }
@@ -539,6 +559,7 @@ impl BackgroundQueueController {
                                 let _ = win.emit("audio_event", &other);
                             }
                         }
+                    }
                     }
                 }
                 Some(act) = smtc_rx.recv() => {
@@ -824,6 +845,36 @@ impl BackgroundQueueController {
             );
         }
     }
+}
+
+fn is_coalescable_stream_pair(a: &AudioInternalEvent, b: &AudioInternalEvent) -> bool {
+    matches!(
+        (a, b),
+        (
+            AudioInternalEvent::Progress { .. },
+            AudioInternalEvent::Progress { .. }
+        ) | (
+            AudioInternalEvent::LowFreq { .. },
+            AudioInternalEvent::LowFreq { .. }
+        ) | (
+            AudioInternalEvent::Spectrum { .. },
+            AudioInternalEvent::Spectrum { .. }
+        )
+    )
+}
+
+fn coalesce_audio_events(events: Vec<AudioInternalEvent>) -> Vec<AudioInternalEvent> {
+    let mut out: Vec<AudioInternalEvent> = Vec::with_capacity(events.len());
+    for evt in events {
+        let replace = out
+            .last()
+            .is_some_and(|last| is_coalescable_stream_pair(last, &evt));
+        if replace {
+            out.pop();
+        }
+        out.push(evt);
+    }
+    out
 }
 
 fn parse_interval_ms(interval: &str) -> u64 {

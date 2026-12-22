@@ -1,10 +1,31 @@
 import {
   makeArtistAvatarCacheKey,
-  makeLibraryAlbumId,
   makeLibraryArtistId,
 } from './state'
 
 const normalizeName = (name: string) => name.trim().toLowerCase()
+
+/**
+ * 把曲目数归一化为正整数；0、负数、NaN 等无效值统一返回 null。
+ */
+export const normalizeSongCount = (value: unknown): number | null => {
+  if (value == null) return null
+  const count = Number(value)
+  return Number.isFinite(count) && count > 0 ? Math.trunc(count) : null
+}
+
+/**
+ * 展示用曲目数：优先取有效的 songCount（> 0），否则回退到曲目列表长度。
+ * 两者都不可用时返回 null，让 UI 隐藏计数而不是显示误导性的 0。
+ */
+export const resolveAlbumDisplayTrackCount = (
+  songCount: number | string | null | undefined,
+  fallbackTrackCount: number,
+): number | null => {
+  const normalized = normalizeSongCount(songCount)
+  if (normalized != null) return normalized
+  return normalizeSongCount(fallbackTrackCount)
+}
 
 const YEAR_REGEXP = /\b(19\d{2}|20\d{2})\b/
 
@@ -38,11 +59,11 @@ const getTrackAddedAt = (track: LX.Music.MusicInfo): number => {
 }
 
 /**
- * 混合专辑选择器：显式收藏的专辑 + 收藏歌曲派生出的专辑。
+ * 专辑选择器：仅返回显式收藏的专辑（savedAlbums），不从未收藏歌曲派生新专辑。
  *
- * - 已收藏专辑保留其完整元数据（封面、发行时间、歌曲数、艺人），
- *   同时把收藏歌曲归并进同一张专辑的 tracks。
- * - 收藏歌曲里没有显式专辑信息的（albumName 为空）会被跳过，避免派生出空名专辑。
+ * - 已收藏专辑保留其完整元数据（封面、发行时间、歌曲数、艺人）。
+ * - 收藏歌曲只会归并到已显式收藏的同一张专辑的 tracks 中，供专辑抽屉查看
+ *   已喜欢的收录曲目或兜底封面；匹配不到已收藏专辑时直接跳过。
  * - 匹配时优先 `source + albumId`，找不到再退回 `source + normalizedName`。
  */
 export const buildResolvedLibraryAlbums = (
@@ -52,7 +73,6 @@ export const buildResolvedLibraryAlbums = (
   const byIdKey = new Map<string, LX.Library.ResolvedLibraryAlbum>()
   const byNameKey = new Map<string, LX.Library.ResolvedLibraryAlbum>()
   const savedList: LX.Library.ResolvedLibraryAlbum[] = []
-  const derivedList: LX.Library.ResolvedLibraryAlbum[] = []
 
   const albumIdKey = (source: LX.Source, albumId: string) => `${source}::id::${albumId}`
   const albumNameKey = (source: LX.Source, albumName: string) => `${source}::name::${normalizeName(albumName)}`
@@ -93,51 +113,28 @@ export const buildResolvedLibraryAlbums = (
 
   for (const track of loveTracks) {
     const albumName = (track.meta?.albumName ?? '').trim()
-    // 没有专辑名的歌曲不参与专辑派生
+    // 没有专辑名的歌曲不参与专辑归并
     if (!albumName) continue
     const albumId = getTrackAlbumId(track)
-    let entry = findEntry(track.source, albumId, albumName)
-    if (!entry) {
-      const derived: LX.Library.ResolvedLibraryAlbum = {
-        id: makeLibraryAlbumId(track.source, albumId ?? `name:${normalizeName(albumName)}`),
-        source: track.source,
-        albumId: albumId ?? '',
-        name: albumName,
-        artist: track.singer || '',
-        artistId: null,
-        picUrl: null,
-        publishTime: null,
-        songCount: null,
-        addedAt: 0,
-        isSaved: false,
-        tracks: [],
-        leadTrack: null,
-        yearLabel: extractYearLabel(null, albumName),
-      }
-      entry = derived
-      derivedList.push(entry)
-      registerEntry(entry)
-    }
+    const entry = findEntry(track.source, albumId, albumName)
+    // 只把歌曲归并到已显式收藏的专辑，未命中时绝不派生新专辑
+    if (!entry) continue
 
     entry.tracks.push(track)
-    const addedAt = getTrackAddedAt(track)
-    if (!entry.isSaved && addedAt > entry.addedAt) entry.addedAt = addedAt
     const picUrl = (track.meta?.picUrl ?? '').trim()
     if (!(entry.picUrl ?? '').trim() && picUrl) entry.picUrl = picUrl
     if (!entry.artist && track.singer) entry.artist = track.singer
   }
 
-  for (const entry of [...savedList, ...derivedList]) {
+  for (const entry of savedList) {
     entry.leadTrack = pickLeadTrack(entry.tracks)
-    if (entry.isSaved && (entry.picUrl ?? '').trim() === '') {
+    if ((entry.picUrl ?? '').trim() === '') {
       const leadPic = (entry.leadTrack?.meta?.picUrl ?? '').trim()
       if (leadPic) entry.picUrl = leadPic
     }
   }
 
-  const sortedSaved = [...savedList].sort((a, b) => b.addedAt - a.addedAt)
-  const sortedDerived = derivedList.sort((a, b) => b.addedAt - a.addedAt || a.name.localeCompare(b.name))
-  return [...sortedSaved, ...sortedDerived]
+  return [...savedList].sort((a, b) => b.addedAt - a.addedAt)
 }
 
 // 与 src/renderer/utils/useSingerLink.ts 的 splitSingers 保持一致：

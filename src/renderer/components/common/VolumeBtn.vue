@@ -34,10 +34,20 @@
       <span :class="[$style.volNumber, { [$style.volNumberOnFill]: onCover && effectiveVolume > 0.72 }]" aria-hidden="true">
         {{ isMutedEffective ? '0' : volumePercent }}
       </span>
+      <div :class="$style.volMuteSlot">
+        <button
+          type="button"
+          :class="$style.volMuteBtn"
+          data-vol-mute
+          :aria-label="isMute ? $t('player__volume_muted') : $t('player__volume_mute_label')"
+          :aria-pressed="isMute"
+          @pointerdown.stop
+          @click.stop="toggleMute"
+        >
+          <svg-icon :name="icon" />
+        </button>
+      </div>
     </div>
-    <span :class="$style.volIconLayer" aria-hidden="true">
-      <svg-icon :name="icon" />
-    </span>
     <span
       v-if="onCover"
       :class="[$style.volIconInverted, { [$style.volIconInvertedDragging]: isDragging }]"
@@ -79,7 +89,18 @@ import { saveVolumeIsMute } from '@renderer/store/setting'
 import { volume, isMute } from '@renderer/store/player/volume'
 import { bindDrag } from '@renderer/utils/springMotion'
 
+const BASE_ROOT_FONT_SIZE = 16
 const CAPSULE_EXPANDED_HEIGHT = 160
+
+const getRootFontSize = () => {
+  if (typeof document === 'undefined') return BASE_ROOT_FONT_SIZE
+  const fontSize = parseFloat(getComputedStyle(document.documentElement).fontSize)
+  return Number.isFinite(fontSize) && fontSize > 0 ? fontSize : BASE_ROOT_FONT_SIZE
+}
+
+// CSS 160px in this SFC is compiled to 10rem by postcss-pxtorem (rootValue 16), so the
+// rendered expanded height scales with the root font-size set by the global font-size setting.
+const getExpandedHeightPx = () => CAPSULE_EXPANDED_HEIGHT * (getRootFontSize() / BASE_ROOT_FONT_SIZE)
 
 const props = defineProps({
   pill: {
@@ -114,10 +135,14 @@ const setVolumeFromClientY = (clientY) => {
   const el = capsuleRef.value
   if (!el) return
   const rect = el.getBoundingClientRect()
-  const height = isDragging.value ? CAPSULE_EXPANDED_HEIGHT : rect.height
+  const height = getExpandedHeightPx()
   if (height <= 0) return
   const ratio = (rect.bottom - clientY) / height
   setClampedVolume(ratio)
+}
+
+const toggleMute = () => {
+  saveVolumeIsMute(!isMute.value)
 }
 
 const handlePointerEnter = () => {
@@ -134,6 +159,14 @@ const handleWheel = (event) => {
 }
 
 const handleKeydown = (event) => {
+  const target = event.target
+  if (
+    (event.key === ' ' || event.key === 'Enter') &&
+    target instanceof Element &&
+    target.closest('[data-vol-mute]')
+  ) {
+    return
+  }
   if (event.key === 'ArrowUp' || event.key === 'ArrowRight') {
     event.preventDefault()
     setClampedVolume(effectiveVolume.value + 0.05)
@@ -142,7 +175,7 @@ const handleKeydown = (event) => {
     setClampedVolume(effectiveVolume.value - 0.05)
   } else if (event.key === ' ' || event.key === 'Enter' || event.key === 'm' || event.key === 'M') {
     event.preventDefault()
-    saveVolumeIsMute(!isMute.value)
+    toggleMute()
   }
 }
 
@@ -159,6 +192,7 @@ const setupCapsuleDrag = () => {
   disposeDrag = bindDrag(capsuleRef.value, {
     axis: 'y',
     focusOnStart: false,
+    ignoreSelector: '[data-vol-mute]',
     start(event) {
       moved = false
       downClientY = event.clientY
@@ -173,15 +207,8 @@ const setupCapsuleDrag = () => {
       if (!info.released) return
       const el = capsuleRef.value
       if (!moved && el) {
-        const rect = el.getBoundingClientRect()
-        const parentRect = el.parentElement?.getBoundingClientRect()
-        const baseHeight = parentRect?.height || 64
         const releaseY = 'clientY' in event && typeof event.clientY === 'number' ? event.clientY : downClientY
-        if (releaseY >= rect.bottom - baseHeight) {
-          saveVolumeIsMute(!isMute.value)
-        } else {
-          setVolumeFromClientY(releaseY)
-        }
+        setVolumeFromClientY(releaseY)
       }
     },
   })
@@ -206,7 +233,7 @@ const fillStyle = computed(() => ({
 }))
 
 const dragLineStyle = computed(() => {
-  const h = capsuleRef.value?.clientHeight || CAPSULE_EXPANDED_HEIGHT
+  const h = getExpandedHeightPx()
   return {
     transform: `translate3d(0, ${(-effectiveVolume.value * h).toFixed(1)}px, 0)`,
   }
@@ -214,7 +241,7 @@ const dragLineStyle = computed(() => {
 
 const invertedIconClipStyle = computed(() => {
   const baseH = pillWrapRef.value?.clientHeight || baseHeight.value
-  const targetH = isExpanded.value ? CAPSULE_EXPANDED_HEIGHT : baseH
+  const targetH = isExpanded.value ? getExpandedHeightPx() : baseH
   const fillH = targetH * effectiveVolume.value
   const topInset = Math.max(0, baseH - fillH)
   return {
@@ -295,6 +322,20 @@ const icon = computed(() => {
     height: 160px;
     background-color: var(--ym-surface);
     box-shadow: var(--ui-shadow-playbar);
+
+    .volBaseTrigger {
+      pointer-events: none;
+    }
+
+    .volMuteBtn {
+      &:hover {
+        background-color: var(--ui-hover-surface);
+      }
+
+      &:active {
+        background-color: var(--ui-active-surface);
+      }
+    }
   }
 
   &:focus-visible {
@@ -318,6 +359,16 @@ const icon = computed(() => {
     &.expanded {
       background-color: var(--pd-dock-pill-hover, rgba(255, 255, 255, 0.22));
       box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+
+      .volMuteBtn {
+        &:hover {
+          background-color: rgba(255, 255, 255, 0.18);
+        }
+
+        &:active {
+          background-color: rgba(255, 255, 255, 0.26);
+        }
+      }
     }
 
     .volFill {
@@ -394,7 +445,48 @@ const icon = computed(() => {
   }
 }
 
-.volIconLayer,
+.volMuteSlot {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--ym-dock-height, 4rem);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.volMuteBtn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background-color: transparent;
+  color: inherit;
+  pointer-events: auto;
+  cursor: pointer;
+  outline: none;
+  transition:
+    background-color var(--motion-dur-fast-xs) ease,
+    color var(--motion-dur-fast-xs) ease,
+    opacity var(--motion-dur-fast-xs) ease;
+
+  svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  &:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--color-primary-alpha-600);
+  }
+}
+
 .volIconInverted {
   position: absolute;
   inset: 0;
@@ -403,30 +495,14 @@ const icon = computed(() => {
   justify-content: center;
   pointer-events: none;
   transform: translate3d(0, 0, 0);
+  z-index: 3;
+  color: #101014;
+  transition: clip-path var(--motion-dur-seg) var(--motion-spring-12);
 
   svg {
     width: 20px;
     height: 20px;
   }
-}
-
-.volIconLayer {
-  z-index: 2;
-  color: var(--ym-ink);
-}
-
-.pillWrapMuted .volIconLayer {
-  color: var(--ym-muted);
-}
-
-.pillWrapCover .volIconLayer {
-  color: #ffffff;
-}
-
-.volIconInverted {
-  z-index: 3;
-  color: #101014;
-  transition: clip-path var(--motion-dur-seg) var(--motion-spring-12);
 
   &.volIconInvertedDragging {
     transition: none;

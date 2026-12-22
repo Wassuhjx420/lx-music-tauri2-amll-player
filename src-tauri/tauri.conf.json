@@ -27,7 +27,7 @@
         "shadow": true,
         "center": true,
         "visible": true,
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,SpareRendererForSitePerProcess,TranslateUI --disk-cache-size=52428800 --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-print-preview --js-flags=--max-old-space-size=512"
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,SpareRendererForSitePerProcess,TranslateUI --disk-cache-size=52428800 --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-print-preview --js-flags=--max-old-space-size=512 --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding"
       }
     ],
     "security": {

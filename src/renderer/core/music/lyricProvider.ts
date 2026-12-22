@@ -26,8 +26,8 @@ export const lyricProviderPriority: LX.Music.LyricProviderId[] = [
   'legacy',
 ]
 
-const searchableProviderIds = ['amll', 'apple', 'tx', 'wy', 'kg', 'kw', 'mg'] as const
-type SearchableProviderId = typeof searchableProviderIds[number]
+export const searchableProviderIds = ['amll', 'apple', 'tx', 'wy', 'kg', 'kw', 'mg'] as const
+export type SearchableProviderId = typeof searchableProviderIds[number]
 type MusicProviderId = Exclude<SearchableProviderId, 'apple' | 'amll'>
 
 export interface LyricSearchQuery {
@@ -51,11 +51,17 @@ export interface LyricSearchResult {
   musicInfo?: LX.Music.MusicInfoOnline
 }
 
+export interface LyricProviderFetchOptions {
+  automatic?: boolean
+  timeoutMs?: number
+  bypassAmllBreaker?: boolean
+}
+
 export interface LyricProvider {
   id: SearchableProviderId
   label: string
-  search: (query: LyricSearchQuery) => Promise<LyricSearchResult[]>
-  getLyric: (result: LyricSearchResult) => Promise<LX.Music.LyricInfo>
+  search: (query: LyricSearchQuery, options?: LyricProviderFetchOptions) => Promise<LyricSearchResult[]>
+  getLyric: (result: LyricSearchResult, options?: LyricProviderFetchOptions) => Promise<LX.Music.LyricInfo>
 }
 
 export interface LyricSearchGroup {
@@ -81,6 +87,105 @@ const normalizeText = (value?: string | null) => {
     .toLowerCase()
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[^\p{L}\p{N}]+/gu, '')
+}
+
+const albumVersionTagRx = /(?:\(|\[|（|【)\s*(?:deluxe(?:\s+edition|\s+version)?|explicit|clean|expanded(?:\s+edition)?|complete(?:\s+edition)?|bonus\s+track(?:\s+version)?|special\s+edition|remaster(?:ed)?(?:\s+\d{4})?|anniversary\s+edition|\d+\s*(?:st|nd|rd|th)\s+anniversary\s+edition|collector'?s\s+edition|platinum\s+edition|super\s+deluxe|standard\s+edition)\s*(?:\)|\]|）|】)/giu
+
+export const normalizeAlbumForCompare = (album?: string | null) => {
+  let text = (album ?? '').trim()
+  let previous = ''
+  while (text && text != previous) {
+    previous = text
+    text = text.replace(albumVersionTagRx, ' ').replace(/\s+/g, ' ').trim()
+  }
+  return normalizeText(text)
+}
+
+export const isSingleOrEpAlbum = (album?: string | null) => {
+  const text = (album ?? '').trim()
+  if (!text) return false
+  return /\s*[-–—]\s*(?:single|ep)\s*$/i.test(text) ||
+    /(?:\(|\[)\s*(?:single|ep)\s*(?:\)|\])\s*$/i.test(text)
+}
+
+export const isCompilationAlbum = (album?: string | null) => {
+  const text = (album ?? '').toLowerCase()
+  if (!text) return false
+  return /\bgreatest\s+hits\b/.test(text) ||
+    /\bbest\s+of\b/.test(text) ||
+    /\bnow\s+that'?s\s+what\s+i\s+call\b/.test(text) ||
+    /\bessential\b/.test(text) ||
+    /\banthology\b/.test(text) ||
+    /\bcollection\b/.test(text) ||
+    /\bcompilation\b/.test(text) ||
+    /\bvarious\s+artists\b/.test(text) ||
+    text.includes('精选') ||
+    text.includes('合辑') ||
+    text.includes('合集')
+}
+
+interface VersionQualifierRule {
+  rx: RegExp
+  penalty: number
+  reject?: boolean
+}
+
+const versionQualifierRules: VersionQualifierRule[] = [
+  // Strong exclusions: accompaniment, covers, novelty versions.
+  { rx: /\binstrumental\b/i, penalty: 0, reject: true },
+  { rx: /\bkaraoke\b/i, penalty: 0, reject: true },
+  { rx: /伴奏/, penalty: 0, reject: true },
+  { rx: /纯音乐/, penalty: 0, reject: true },
+  { rx: /\boff\s*vocal\b/i, penalty: 0, reject: true },
+  { rx: /\bacapella\b/i, penalty: 0, reject: true },
+  { rx: /\ba\s+cappella\b/i, penalty: 0, reject: true },
+  { rx: /\btribute\b/i, penalty: 0, reject: true },
+  { rx: /\bcover\b/i, penalty: 0, reject: true },
+  { rx: /翻唱/, penalty: 0, reject: true },
+  { rx: /\b8d\b/i, penalty: 0, reject: true },
+  { rx: /\bringtone\b/i, penalty: 0, reject: true },
+  { rx: /\blullaby\b/i, penalty: 0, reject: true },
+  { rx: /\bpiano\s+version\b/i, penalty: 0, reject: true },
+  { rx: /\bmusic\s+box\b/i, penalty: 0, reject: true },
+  // Derivative versions: penalize when the query did not ask for them.
+  { rx: /\blive\b/i, penalty: -28 },
+  { rx: /现场/, penalty: -28 },
+  { rx: /\bremix(?:ed|es)?\b/i, penalty: -28 },
+  { rx: /\bsped\s*up\b/i, penalty: -28 },
+  { rx: /\bspeed\s*up\b/i, penalty: -28 },
+  { rx: /\bslowed\b/i, penalty: -28 },
+  { rx: /\breverb\b/i, penalty: -28 },
+  { rx: /\bnightcore\b/i, penalty: -28 },
+  { rx: /\bacoustic\b/i, penalty: -28 },
+  { rx: /\bunplugged\b/i, penalty: -28 },
+  { rx: /\bradio\s+edit\b/i, penalty: -28 },
+  { rx: /\bdemo\b/i, penalty: -28 },
+  { rx: /\bmashup\b/i, penalty: -28 },
+  { rx: /\bdj\b/i, penalty: -28 },
+  { rx: /\bclub\s+mix\b/i, penalty: -28 },
+  { rx: /\bextended\s+mix\b/i, penalty: -28 },
+  { rx: /\bclean\b/i, penalty: -28 },
+  { rx: /\bedited\b/i, penalty: -28 },
+]
+
+const normalizeQualifierText = (value?: string | null) => {
+  return (value ?? '')
+    .normalize('NFKC')
+    .toLowerCase()
+}
+
+const queryRequestsCleanOrEdited = (query: LyricSearchQuery) => {
+  const text = normalizeQualifierText(`${query.name} ${query.album}`)
+  return /\bclean\b/i.test(text) || /\bedited\b/i.test(text)
+}
+
+const normalizeAmllSearchText = (value?: string | null) => {
+  return (value ?? '')
+    .replace(/[’‘]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/？/g, '?')
+    .replace(/！/g, '!')
+    .replace(/\u3000/g, ' ')
 }
 
 const trailingTitleContextRx = /\s*(?:\([^()]*\)|\[[^[\]]*\]|（[^（）]*）|【[^【】]*】)\s*$/u
@@ -238,7 +343,35 @@ const getStringList = (value: unknown) => {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item == 'string' && Boolean(item.trim())).map(item => item.trim()) : []
 }
 
-const requestAmll = async(path: string, params: Record<string, string | number> = {}) => {
+const AMLL_BREAKER_THRESHOLD = 2
+const AMLL_BREAKER_COOLDOWN_MS = 45_000
+let amllConsecutiveFailures = 0
+let amllBreakerOpenUntil = 0
+
+const isAmllBreakerOpen = () => Date.now() < amllBreakerOpenUntil
+
+const recordAmllFailure = () => {
+  amllConsecutiveFailures++
+  if (amllConsecutiveFailures >= AMLL_BREAKER_THRESHOLD) {
+    amllBreakerOpenUntil = Date.now() + AMLL_BREAKER_COOLDOWN_MS
+  }
+}
+
+const resetAmllBreaker = () => {
+  amllConsecutiveFailures = 0
+  amllBreakerOpenUntil = 0
+}
+
+const requestAmll = async(
+  path: string,
+  params: Record<string, string | number> = {},
+  timeoutMs = 5_000,
+  automatic = false,
+  bypassBreaker = false,
+) => {
+  if (automatic && !bypassBreaker && isAmllBreakerOpen()) {
+    throw new Error('AMLL TTML DB temporarily skipped after repeated failures')
+  }
   const search = new URLSearchParams()
   for (const [key, value] of Object.entries(params)) search.set(key, String(value))
   const query = search.size ? `?${search.toString()}` : ''
@@ -246,17 +379,25 @@ const requestAmll = async(path: string, params: Record<string, string | number> 
     headers: {
       Accept: 'application/json',
     },
-    timeout: 5_000,
+    timeout: timeoutMs,
   }) as unknown as { promise: Promise<{ statusCode?: number, body?: unknown }> }
-  const response = await request.promise
+  let response: { statusCode?: number, body?: unknown }
+  try {
+    response = await request.promise
+  } catch (error) {
+    if (automatic && !bypassBreaker) recordAmllFailure()
+    throw error
+  }
   const body = response?.body
   if (response?.statusCode != null && response.statusCode >= 400) {
     const message = isRecord(body) && typeof body.message == 'string' ? body.message : 'AMLL TTML DB request failed'
     throw new Error(`${message}${response.statusCode ? ` (${response.statusCode})` : ''}`)
   }
   if (!isRecord(body) || body.status != 200 || !isRecord(body.data)) {
+    if (automatic && !bypassBreaker) recordAmllFailure()
     throw new Error('AMLL TTML DB returned an invalid response')
   }
+  resetAmllBreaker()
   return body.data
 }
 
@@ -305,15 +446,19 @@ const toAmllSearchResult = (item: AmllSongItem, isDirectMatch = false): LyricSea
 const amllProvider: LyricProvider = {
   id: 'amll',
   label: providerLabels.amll,
-  async search(query) {
-    // 1. Platform IDs are supported by `/get`, not `/search`.
+  async search(query, options) {
+    const automatic = options?.automatic ?? false
+    const bypassBreaker = options?.bypassAmllBreaker ?? false
+    const timeoutMs = options?.timeoutMs ?? (automatic ? 2_000 : 5_000)
+
     const platformParams = getAmllPlatformParams(query)
-    if (platformParams) {
+    const fetchPlatformResult = async(): Promise<LyricSearchResult[] | null> => {
+      if (!platformParams) return null
       try {
         const data = await requestAmll('/v1/lyrics/get', {
           ...platformParams,
           format: 'ttml',
-        })
+        }, timeoutMs, automatic, bypassBreaker)
         if (isRecord(data) && data.id != null) {
           const result = toAmllSearchResult(data as AmllSongItem, true)
           if (result) return [result]
@@ -321,18 +466,20 @@ const amllProvider: LyricProvider = {
       } catch {
         // Fall back to metadata search when a source ID is stale or unmapped.
       }
+      return null
     }
 
-    const rawTitle = query.name.trim()
+    const rawTitle = normalizeAmllSearchText(query.name).trim()
     let cleanTitle = rawTitle
     let previous = ''
     while (cleanTitle && cleanTitle != previous) {
       previous = cleanTitle
       cleanTitle = cleanTitle.replace(trailingTitleContextRx, '').trim()
     }
+    const titleWithoutTrailingEnd = cleanTitle.replace(/[?!]+\s*$/u, '').trim()
 
     const primarySinger = query.singer
-      ? query.singer.split(/[/,、&|;]|(?:\s+(?:feat\.?|ft\.?|with)\s+)/i)[0]?.trim() || ''
+      ? normalizeAmllSearchText(query.singer.split(/[/,、&|;]|(?:\s+(?:feat\.?|ft\.?|with)\s+)/i)[0]?.trim() || '')
       : ''
 
     const querySearch = async(params: Record<string, string>) => {
@@ -341,7 +488,7 @@ const amllProvider: LyricProvider = {
           ...params,
           page: 1,
           pageSize: 25,
-        })
+        }, timeoutMs, automatic, bypassBreaker)
         if (!isRecord(data) || !Array.isArray(data.items)) return []
         return data.items
           .filter(isRecord)
@@ -352,34 +499,48 @@ const amllProvider: LyricProvider = {
       }
     }
 
-    let results: LyricSearchResult[] = []
-    if (cleanTitle && primarySinger) {
-      results = await querySearch({ musicName: cleanTitle, artistName: primarySinger })
-    }
-
-    if (!results.length && rawTitle && rawTitle != cleanTitle && primarySinger) {
-      results = await querySearch({ musicName: rawTitle, artistName: primarySinger })
-    }
-
-    // Never drop artistName if primarySinger exists
-    if (!results.length && !primarySinger && cleanTitle) {
-      results = await querySearch({ musicName: cleanTitle })
-    }
-
-    if (!results.length && !primarySinger && rawTitle && rawTitle != cleanTitle) {
-      results = await querySearch({ musicName: rawTitle })
-    }
-
-    if (primarySinger) {
-      results = results.filter(item => {
+    const filterByArtist = (list: LyricSearchResult[]) => {
+      if (!primarySinger) return list
+      return list.filter(item => {
         const handle = item.handle as (AmllSongItem & { artistNames?: string[] }) | undefined
         return getArtistMatchScore(query.singer, item.singer, handle?.artistNames ?? []) > 0
       })
     }
 
-    return results
+    if (automatic && platformParams && cleanTitle && primarySinger) {
+      // Auto mode: fire platform lookup and metadata search together so a
+      // missing source ID never serializes two full network round trips.
+      const [platformResults, searchResults] = await Promise.all([
+        fetchPlatformResult(),
+        querySearch({ musicName: cleanTitle, artistName: primarySinger }),
+      ])
+      if (platformResults) return platformResults
+      let results = filterByArtist(searchResults)
+      if (!results.length && titleWithoutTrailingEnd && titleWithoutTrailingEnd != cleanTitle) {
+        results = filterByArtist(await querySearch({ musicName: titleWithoutTrailingEnd, artistName: primarySinger }))
+      }
+      if (!results.length && rawTitle && rawTitle != cleanTitle && rawTitle != titleWithoutTrailingEnd) {
+        results = filterByArtist(await querySearch({ musicName: rawTitle, artistName: primarySinger }))
+      }
+      return results
+    }
+
+    const platformResults = await fetchPlatformResult()
+    if (platformResults) return platformResults
+
+    const searchTitles = [cleanTitle, titleWithoutTrailingEnd, rawTitle]
+      .filter((title, index, values) => Boolean(title) && values.indexOf(title) == index)
+    let results: LyricSearchResult[] = []
+    for (const title of searchTitles) {
+      results = await querySearch(primarySinger
+        ? { musicName: title, artistName: primarySinger }
+        : { musicName: title })
+      if (results.length) break
+    }
+
+    return filterByArtist(results)
   },
-  async getLyric(result) {
+  async getLyric(result, options) {
     const cachedItem = result.handle as AmllSongItem | undefined
     if (cachedItem && typeof cachedItem.lyrics == 'string' && cachedItem.lyrics.trim()) {
       return {
@@ -388,10 +549,13 @@ const amllProvider: LyricProvider = {
         provider: 'amll',
       }
     }
+    const automatic = options?.automatic ?? false
+    const bypassBreaker = options?.bypassAmllBreaker ?? false
+    const timeoutMs = options?.timeoutMs ?? (automatic ? 2_000 : 5_000)
     const data = await requestAmll('/v1/lyrics/get', {
       id: result.id,
       format: 'ttml',
-    })
+    }, timeoutMs, automatic, bypassBreaker)
     if (!isRecord(data) || typeof data.lyrics != 'string' || !data.lyrics.trim()) {
       throw new Error(`${providerLabels.amll} returned no playable lyric`)
     }
@@ -462,7 +626,7 @@ const getAppleCredentials = () => {
   return { authorization, mediaUserToken, storefront }
 }
 
-const requestApple = async(path: string, params: Record<string, string | number> = {}, allowNotFound = false) => {
+const requestApple = async(path: string, params: Record<string, string | number> = {}, allowNotFound = false, timeoutMs = 4_000) => {
   const { authorization, mediaUserToken, storefront } = getAppleCredentials()
   const search = new URLSearchParams()
   for (const [key, value] of Object.entries(params)) search.set(key, String(value))
@@ -477,7 +641,7 @@ const requestApple = async(path: string, params: Record<string, string | number>
       'Accept-Language': 'zh-Hans-CN,zh-Hans;q=0.9,zh;q=0.8,en-US;q=0.7,en;q=0.6',
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
     },
-    timeout: 4_000,
+    timeout: timeoutMs,
   }) as unknown as { promise: Promise<{ statusCode?: number, body?: unknown }> }
   const response = await request.promise
 
@@ -930,32 +1094,159 @@ export const getTranslationFromLyric = (lyricInfo?: Partial<LX.Music.LyricInfo |
   return null
 }
 
+const MAX_APPLE_SONG_CATALOG_CACHE = 600
+const appleSongCatalogCache = new Map<string, LyricSearchResult>()
+const appleSongCatalogBuckets = new Map<string, Set<string>>()
+
+const removeAppleSongCatalogEntry = (id: string) => {
+  const existing = appleSongCatalogCache.get(id)
+  appleSongCatalogCache.delete(id)
+  if (!existing) return
+  for (const key of getTitleVariants(existing.name)) {
+    const bucket = appleSongCatalogBuckets.get(key)
+    if (!bucket) continue
+    bucket.delete(id)
+    if (!bucket.size) appleSongCatalogBuckets.delete(key)
+  }
+}
+
+const trimAppleSongCatalogCache = () => {
+  while (appleSongCatalogCache.size > MAX_APPLE_SONG_CATALOG_CACHE) {
+    const oldestId = appleSongCatalogCache.keys().next().value
+    if (oldestId === undefined) break
+    removeAppleSongCatalogEntry(oldestId)
+  }
+}
+
+const clearAppleSongCatalogCache = () => {
+  appleSongCatalogCache.clear()
+  appleSongCatalogBuckets.clear()
+}
+
+export const indexAppleCatalogSongs = (items: unknown[]) => {
+  if (!Array.isArray(items) || !items.length) return
+  for (const item of items) {
+    if (!isRecord(item)) continue
+    const rawId = item.id
+    if (typeof rawId != 'string' && typeof rawId != 'number') continue
+    const id = String(rawId)
+    if (!id || id == 'undefined' || id == 'null') continue
+    const attributes = item.attributes
+    if (!isRecord(attributes)) continue
+    const name = typeof attributes.name == 'string' ? attributes.name : ''
+    if (!name.trim()) continue
+    const durationInMillis = attributes.durationInMillis
+    const result: LyricSearchResult = {
+      provider: 'apple',
+      id,
+      name,
+      singer: typeof attributes.artistName == 'string' ? attributes.artistName : '',
+      album: typeof attributes.albumName == 'string' ? attributes.albumName : '',
+      duration: typeof durationInMillis == 'number' && Number.isFinite(durationInMillis) ? durationInMillis / 1000 : null,
+      handle: item,
+    }
+    removeAppleSongCatalogEntry(id)
+    appleSongCatalogCache.set(id, result)
+    for (const key of getTitleVariants(name)) {
+      let bucket = appleSongCatalogBuckets.get(key)
+      if (!bucket) {
+        bucket = new Set()
+        appleSongCatalogBuckets.set(key, bucket)
+      }
+      bucket.add(id)
+    }
+  }
+  trimAppleSongCatalogCache()
+}
+
+export const lookupCachedAppleSong = (query: LyricSearchQuery): LyricSearchResult | null => {
+  if (!appleSongCatalogCache.size) return null
+  const candidates: LyricSearchResult[] = []
+  const seen = new Set<string>()
+  for (const titleKey of getTitleVariants(query.name)) {
+    const bucket = appleSongCatalogBuckets.get(titleKey)
+    if (!bucket) continue
+    for (const id of bucket) {
+      if (seen.has(id)) continue
+      seen.add(id)
+      const cached = appleSongCatalogCache.get(id)
+      if (cached) candidates.push(cached)
+    }
+  }
+  if (!candidates.length) return null
+  const sorted = getSortedLyricCandidates(query, candidates)
+  if (!sorted.length) return null
+  const best = sorted[0]
+  if (getMatchScore(query, best) < 92) return null
+  if (appleSongCatalogCache.delete(best.id)) appleSongCatalogCache.set(best.id, best)
+  return best
+}
+
 const appleProvider: LyricProvider = {
   id: 'apple',
   label: providerLabels.apple,
-  async search(query) {
+  async search(query, options) {
     if (!isAppleMusicConfigured()) return []
+    const automatic = options?.automatic ?? false
+    const timeoutMs = options?.timeoutMs ?? (automatic ? 2_000 : 4_000)
+    const limit = automatic ? 15 : 25
     const singer = query.appleSinger ?? query.singer
     const term = buildSearchQueryText(query, singer)
     let body = await requestApple('/search', {
       term,
       types: 'songs',
-      limit: 25,
-      extend: 'attributes',
-    })
-    let data = body?.results?.songs?.data ?? []
+      limit,
+    }, false, timeoutMs)
+    let data: any[] = body?.results?.songs?.data ?? []
+    indexAppleCatalogSongs(data)
     if (!data.length && singer) {
       const primarySinger = splitArtists(singer)[0]
       if (primarySinger && primarySinger !== singer) {
         body = await requestApple('/search', {
           term: `${sanitizeSearchQuery(query.name)} ${primarySinger}`.trim(),
           types: 'songs',
-          limit: 25,
-          extend: 'attributes',
-        })
+          limit,
+        }, false, timeoutMs)
         data = body?.results?.songs?.data ?? []
+        indexAppleCatalogSongs(data)
       }
     }
+
+    const queryAlbumNorm = normalizeAlbumForCompare(query.album)
+    const hasAlbumHit = (items: any[]) => {
+      if (!queryAlbumNorm) return true
+      return items.some(item => {
+        const resultAlbumNorm = normalizeAlbumForCompare(item?.attributes?.albumName)
+        return Boolean(resultAlbumNorm) && (
+          resultAlbumNorm == queryAlbumNorm ||
+          resultAlbumNorm.includes(queryAlbumNorm) ||
+          queryAlbumNorm.includes(resultAlbumNorm)
+        )
+      })
+    }
+
+    if (!automatic && queryAlbumNorm && !hasAlbumHit(data)) {
+      try {
+        const albumTerm = `${sanitizeSearchQuery(query.name)} ${sanitizeSearchQuery(query.album)}`.trim()
+        const albumBody = await requestApple('/search', {
+          term: albumTerm,
+          types: 'songs',
+          limit,
+        }, false, timeoutMs)
+        const extra: any[] = albumBody?.results?.songs?.data ?? []
+        indexAppleCatalogSongs(extra)
+        const seenIds = new Set(data.map(item => String(item?.id)))
+        for (const item of extra) {
+          const id = String(item?.id)
+          if (!id || id === 'undefined' || seenIds.has(id)) continue
+          seenIds.add(id)
+          data.push(item)
+        }
+      } catch {
+        // Supplemental album query is best-effort; keep primary results.
+      }
+    }
+
     return data.map((item: any): LyricSearchResult => {
       const attributes = item.attributes ?? {}
       return {
@@ -969,84 +1260,38 @@ const appleProvider: LyricProvider = {
       }
     })
   },
-  async getLyric(result) {
+  async getLyric(result, options) {
+    const automatic = options?.automatic ?? false
+    const timeoutMs = options?.timeoutMs ?? (automatic ? 2_000 : 4_000)
     const songId = encodeURIComponent(result.id)
 
-    // Concurrently fetch syllable-lyrics (word timing) and lyrics (line timing)
-    // Avoid serial 404 waits when tracks lack syllable-lyrics
-    const fetchSyllable = async() => {
+    // Fetch syllable-lyrics (word timing) and lyrics (line timing) together.
+    // Only retry once without localization when the endpoint is 404 (null);
+    // English-only tracks should not serialize 4 fallback requests.
+    const fetchAppleLyricEndpoint = async(endpoint: 'syllable-lyrics' | 'lyrics') => {
       try {
-        let body = await requestApple(`/songs/${songId}/syllable-lyrics`, { extend: 'ttmlLocalizations', l: 'zh-Hans-CN' }, true)
-        if (!body) {
-          body = await requestApple(`/songs/${songId}/syllable-lyrics`, { extend: 'ttmlLocalizations', l: 'zh-Hans' }, true)
+        let body = await requestApple(`/songs/${songId}/${endpoint}`, {
+          extend: 'ttmlLocalizations',
+          l: 'zh-Hans-CN',
+        }, true, timeoutMs)
+        if (body == null) {
+          body = await requestApple(`/songs/${songId}/${endpoint}`, {}, true, timeoutMs)
         }
-        if (!body) {
-          body = await requestApple(`/songs/${songId}/syllable-lyrics`, { extend: 'ttmlLocalizations' }, true)
-        }
-        if (!body) {
-          body = await requestApple(`/songs/${songId}/syllable-lyrics`, {}, true)
-        }
-        if (body) {
-          const attributes = body.data?.[0]?.attributes ?? {}
-          const mainTtml = findTtml(attributes.ttml) ?? findTtml(attributes['syllable-lyrics'])
-          const localizationTtml = extractLocalizationTtml(attributes.ttmlLocalizations)
-          if (mainTtml) return { ttml: mainTtml, localTtml: localizationTtml }
-          const fallbackTtml = findTtml(attributes.ttmlLocalizations)
-          if (fallbackTtml) return { ttml: fallbackTtml, localTtml: null }
-        }
+        if (!body) return null
+        const attributes = body.data?.[0]?.attributes ?? {}
+        const mainTtml = findTtml(attributes.ttml) ?? findTtml(attributes['syllable-lyrics'])
+        const localizationTtml = extractLocalizationTtml(attributes.ttmlLocalizations)
+        if (mainTtml) return { ttml: mainTtml, localTtml: localizationTtml }
+        const fallbackTtml = findTtml(attributes.ttmlLocalizations)
+        if (fallbackTtml) return { ttml: fallbackTtml, localTtml: null }
       } catch {}
       return null
     }
 
-    const fetchLyrics = async() => {
-      try {
-        let body = await requestApple(`/songs/${songId}/lyrics`, { extend: 'ttmlLocalizations', l: 'zh-Hans-CN' }, true)
-        let loc = body ? extractLocalizationTtml(body.data?.[0]?.attributes?.ttmlLocalizations) : null
-        if (!body || !loc) {
-          const altBody = await requestApple(`/songs/${songId}/lyrics`, { extend: 'ttmlLocalizations', l: 'zh-Hans' }, true)
-          if (altBody) {
-            body = altBody
-            loc = extractLocalizationTtml(altBody.data?.[0]?.attributes?.ttmlLocalizations)
-          }
-        }
-        if (!body || !loc) {
-          const altBody = await requestApple(`/songs/${songId}/lyrics`, { extend: 'ttmlLocalizations' }, true)
-          if (altBody) {
-            body = altBody
-            loc = extractLocalizationTtml(altBody.data?.[0]?.attributes?.ttmlLocalizations)
-          }
-        }
-        if (!body) {
-          body = await requestApple(`/songs/${songId}/lyrics`, {}, true)
-        }
-        if (body) {
-          const attributes = body.data?.[0]?.attributes ?? {}
-          const mainTtml = findTtml(attributes.ttml) ?? findTtml(attributes['syllable-lyrics'])
-          const localizationTtml = loc ?? extractLocalizationTtml(attributes.ttmlLocalizations)
-          if (mainTtml) return { ttml: mainTtml, localTtml: localizationTtml }
-          const fallbackTtml = findTtml(attributes.ttmlLocalizations)
-          if (fallbackTtml) return { ttml: fallbackTtml, localTtml: null }
-        }
-      } catch {}
-      return null
-    }
-
-    const [syllableResult, lyricsResult] = await Promise.all([fetchSyllable(), fetchLyrics()])
-
-    const mainTtml = syllableResult?.ttml ?? lyricsResult?.ttml ?? null
-    let localTtml = syllableResult?.localTtml ?? lyricsResult?.localTtml ?? null
-
-    // If syllableResult has no translations, but lyricsResult does (either in localTtml or in its ttml),
-    // cross-merge lyricsResult's translation into syllableResult's mainTtml!
-    if (syllableResult?.ttml && !/<translations[\s>]|<translation[\s>]/i.test(syllableResult.ttml)) {
-      if (lyricsResult?.localTtml) {
-        localTtml = lyricsResult.localTtml
-      } else if (lyricsResult?.ttml && /<translations[\s>]|<translation[\s>]/i.test(lyricsResult.ttml)) {
-        localTtml = lyricsResult.ttml
-      }
-    }
-
-    if (mainTtml) {
+    const buildAppleLyricInfo = (
+      mainTtml: string,
+      localTtml: string | null,
+    ): LX.Music.LyricInfo => {
       let finalTtml = mainTtml
       let tlyric: string | null = null
       if (localTtml) {
@@ -1062,6 +1307,53 @@ const appleProvider: LyricProvider = {
         ttml: finalTtml,
         provider: 'apple',
       }
+    }
+
+    const applyLyricsTranslation = (
+      localTtml: string | null,
+      lyricsResult: { ttml: string | null, localTtml: string | null } | null,
+    ): string | null => {
+      if (localTtml) return localTtml
+      if (lyricsResult?.localTtml) return lyricsResult.localTtml
+      if (lyricsResult?.ttml && /<translations[\s>]|<translation[\s>]/i.test(lyricsResult.ttml)) {
+        return lyricsResult.ttml
+      }
+      return null
+    }
+
+    const syllablePromise = fetchAppleLyricEndpoint('syllable-lyrics')
+    const lyricsPromise = fetchAppleLyricEndpoint('lyrics').catch(() => null)
+
+    const syllableResult = await syllablePromise
+    if (syllableResult?.ttml) {
+      const hasEmbeddedTranslation = Boolean(syllableResult.localTtml) || /<translations[\s>]|<translation[\s>]/i.test(syllableResult.ttml)
+      let localTtml = syllableResult.localTtml ?? null
+      if (!hasEmbeddedTranslation && appSetting['lyric.autoMatchTranslation']) {
+        // Give /lyrics a short 180ms head start to lend a translation, but
+        // never let a slow or 404 line endpoint delay word-synced lyrics.
+        let timer: ReturnType<typeof setTimeout> | null = null
+        try {
+          const raced = await Promise.race([
+            lyricsPromise.then(result => ({ timedOut: false as const, result })),
+            new Promise<{ timedOut: true, result: null }>(resolve => {
+              timer = setTimeout(() => {
+                resolve({ timedOut: true, result: null })
+              }, 180)
+            }),
+          ])
+          if (!raced.timedOut) {
+            localTtml = applyLyricsTranslation(localTtml, raced.result)
+          }
+        } finally {
+          if (timer) clearTimeout(timer)
+        }
+      }
+      return buildAppleLyricInfo(syllableResult.ttml, localTtml)
+    }
+
+    const lyricsResult = await lyricsPromise
+    if (lyricsResult?.ttml) {
+      return buildAppleLyricInfo(lyricsResult.ttml, lyricsResult.localTtml ?? null)
     }
 
     throw new Error('Apple Music 该曲目暂无可用歌词')
@@ -1107,6 +1399,37 @@ export const verifyAppleMusicCredentials = async() => {
   }
 }
 
+const WARM_UP_INTERVAL_MS = 45_000
+let lastLyricWarmUpAt = 0
+
+export const warmUpLyricConnections = (): void => {
+  try {
+    const now = Date.now()
+    if (now - lastLyricWarmUpAt < WARM_UP_INTERVAL_MS) return
+    lastLyricWarmUpAt = now
+
+    if (isAppleMusicConfigured()) {
+      void requestApple('/search', {
+        term: 'a',
+        types: 'songs',
+        limit: 1,
+      }, true, 3_000).catch(() => {})
+    }
+
+    if (!isAmllBreakerOpen()) {
+      try {
+        const request = httpFetch(`${AMLL_API_BASE}/v1/lyrics/search?musicName=a&page=1&pageSize=1`, {
+          headers: {
+            Accept: 'application/json',
+          },
+          timeout: 2_500,
+        }) as unknown as { promise?: Promise<unknown> }
+        void request?.promise?.catch(() => {})
+      } catch {}
+    }
+  } catch {}
+}
+
 const MAX_LYRIC_SOURCE_SEARCH_CACHE = 2
 const lyricSourceSearchCache = new Map<string, LyricSearchGroup[]>()
 const lyricSourceSearchPromises = new Map<string, Promise<LyricSearchGroup[]>>()
@@ -1129,6 +1452,7 @@ onForegroundMemoryTrim(() => {
 
 onWindowDeepSleep(() => {
   clearLyricSourceSearchCache()
+  clearAppleSongCatalogCache()
 })
 const lyricSourceListeners = new Map<string, Set<(group: LyricSearchGroup) => void>>()
 
@@ -1188,12 +1512,144 @@ export const setCachedLyricSourceGroups = (key: string, groups: LyricSearchGroup
   lyricSourceSearchCache.set(key, groups)
 }
 
-export const searchLyricProvider = async(provider: SearchableProviderId, query: LyricSearchQuery) => {
-  return providers[provider].search(query)
+const getMatchScore = (query: LyricSearchQuery, result: LyricSearchResult) => {
+  const handle = result.handle as (AmllSongItem & {
+    isDirectMatch?: boolean
+    musicNames?: string[]
+    artistNames?: string[]
+    albumNames?: string[]
+    attributes?: { contentRating?: unknown }
+  }) | undefined
+
+  if (handle?.isDirectMatch) {
+    const candidateTitles = [result.name, ...(handle?.musicNames ?? [])].filter(Boolean)
+    let nameScore = -1
+    for (const title of candidateTitles) {
+      const s = getTitleMatchScore(query.name, title)
+      if (s > nameScore) nameScore = s
+    }
+    if (nameScore < 0) return -1
+    return 100
+  }
+
+  // 1. Title matching: test result.name and all aliases in handle.musicNames
+  const candidateTitles = [result.name, ...(handle?.musicNames ?? [])].filter(Boolean)
+  let nameScore = -1
+  for (const title of candidateTitles) {
+    const s = getTitleMatchScore(query.name, title)
+    if (s > nameScore) nameScore = s
+  }
+  if (nameScore < 0) return -1
+
+  // 2. Duration check
+  if (query.duration != null && result.duration != null && Math.abs(query.duration - result.duration) > 90) return -1
+
+  // 3. Artist matching
+  const querySinger = result.provider == 'apple' ? query.appleSinger ?? query.singer : query.singer
+  const artistScore = getArtistMatchScore(querySinger, result.singer, handle?.artistNames ?? [])
+
+  // Strict check: if query has an artist and result has an artist, but they don't match, REJECT!
+  if (querySinger.trim() && (result.singer.trim() || handle?.artistNames?.length) && artistScore <= 0) {
+    return -1
+  }
+
+  let score = nameScore + artistScore
+
+  // 4. Version qualifier check: reject accompaniment/cover results and
+  // penalize live/remix/clean variants unless the query itself asks for them.
+  const candidateAlbums = [result.album, ...(handle?.albumNames ?? [])].filter(Boolean)
+  const candidateQualifierText = normalizeQualifierText([...candidateTitles, ...candidateAlbums].join(' '))
+  const queryQualifierText = normalizeQualifierText(`${query.name} ${query.album}`)
+  for (const rule of versionQualifierRules) {
+    if (!rule.rx.test(candidateQualifierText)) continue
+    if (rule.rx.test(queryQualifierText)) continue
+    if (rule.reject) return -1
+    score += rule.penalty
+  }
+
+  // 5. Apple Music clean vs explicit preference.
+  if (result.provider == 'apple' && !queryRequestsCleanOrEdited(query)) {
+    const contentRating = handle?.attributes?.contentRating
+    if (typeof contentRating == 'string') {
+      if (contentRating == 'clean') score -= 12
+      else if (contentRating == 'explicit') score += 4
+    }
+  }
+
+  // 6. Album matching: prefer the official album over singles, EPs and compilations.
+  const queryAlbum = query.album.trim()
+  if (queryAlbum) {
+    const queryAlbumNorm = normalizeAlbumForCompare(queryAlbum)
+    const queryAlbumRawNorm = normalizeText(queryAlbum)
+    const queryIsSingleOrEp = isSingleOrEpAlbum(queryAlbum)
+    const queryIsCompilation = isCompilationAlbum(queryAlbum)
+    let bestAlbumScore: number | null = null
+    for (const candidateAlbum of candidateAlbums) {
+      const candidateRawNorm = normalizeText(candidateAlbum)
+      const candidateNorm = normalizeAlbumForCompare(candidateAlbum)
+      const candidateIsSingleOrEp = isSingleOrEpAlbum(candidateAlbum)
+      const candidateIsCompilation = isCompilationAlbum(candidateAlbum)
+      let albumScore = 0
+      if (
+        (Boolean(candidateNorm) && candidateNorm == queryAlbumNorm) ||
+        (Boolean(candidateRawNorm) && candidateRawNorm == queryAlbumRawNorm)
+      ) {
+        albumScore = 26
+      } else if (
+        !candidateIsSingleOrEp &&
+        candidateNorm.length >= 3 &&
+        queryAlbumNorm.length >= 3 &&
+        (candidateNorm.includes(queryAlbumNorm) || queryAlbumNorm.includes(candidateNorm))
+      ) {
+        albumScore = 14
+      }
+      if (candidateIsSingleOrEp && !queryIsSingleOrEp) albumScore -= 16
+      if (candidateIsCompilation && !queryIsCompilation) albumScore -= 10
+      if (bestAlbumScore == null || albumScore > bestAlbumScore) bestAlbumScore = albumScore
+    }
+    if (bestAlbumScore != null) score += bestAlbumScore
+  } else if (candidateAlbums.length) {
+    let bestAlbumScore: number | null = null
+    for (const candidateAlbum of candidateAlbums) {
+      let albumScore = 0
+      if (isSingleOrEpAlbum(candidateAlbum)) albumScore -= 6
+      if (isCompilationAlbum(candidateAlbum)) albumScore -= 8
+      if (bestAlbumScore == null || albumScore > bestAlbumScore) bestAlbumScore = albumScore
+    }
+    if (bestAlbumScore != null) score += bestAlbumScore
+  }
+
+  // 7. Duration bonus
+  if (query.duration != null && result.duration != null) {
+    score += 10 - Math.min(10, Math.abs(query.duration - result.duration))
+  }
+
+  return score
 }
 
-export const getLyricFromSearchResult = async(result: LyricSearchResult) => {
-  return providers[result.provider].getLyric(result)
+const sortLyricResultsByMatch = (query: LyricSearchQuery, results: LyricSearchResult[]) => {
+  if (results.length < 2) return results
+  return results
+    .map((result, index) => ({
+      result,
+      index,
+      score: getMatchScore(query, result),
+    }))
+    .sort((a, b) => {
+      const aScore = a.score == -1 ? Number.NEGATIVE_INFINITY : a.score
+      const bScore = b.score == -1 ? Number.NEGATIVE_INFINITY : b.score
+      if (aScore != bScore) return bScore - aScore
+      return a.index - b.index
+    })
+    .map(item => item.result)
+}
+
+export const searchLyricProvider = async(provider: SearchableProviderId, query: LyricSearchQuery, options?: LyricProviderFetchOptions) => {
+  return providers[provider].search(query, options)
+}
+
+export const getLyricFromSearchResult = async(result: LyricSearchResult, options?: LyricProviderFetchOptions) => {
+  return providers[result.provider].getLyric(result, options)
 }
 
 export const searchAllLyricProvidersStream = async(
@@ -1203,7 +1659,8 @@ export const searchAllLyricProvidersStream = async(
   const groups: LyricSearchGroup[] = []
   await Promise.all(searchableProviderIds.map(async provider => {
     try {
-      const results = await providers[provider].search(query)
+      const rawResults = await providers[provider].search(query)
+      const results = sortLyricResultsByMatch(query, rawResults)
       const group: LyricSearchGroup = {
         provider,
         label: providerLabels[provider],
@@ -1270,65 +1727,6 @@ export const prefetchLyricSources = (musicInfo: LX.Music.MusicInfo | LX.Download
   lyricSourceSearchPromises.set(key, promise)
 }
 
-const getMatchScore = (query: LyricSearchQuery, result: LyricSearchResult) => {
-  const handle = result.handle as (AmllSongItem & {
-    isDirectMatch?: boolean
-    musicNames?: string[]
-    artistNames?: string[]
-    albumNames?: string[]
-  }) | undefined
-
-  if (handle?.isDirectMatch) {
-    const candidateTitles = [result.name, ...(handle?.musicNames ?? [])].filter(Boolean)
-    let nameScore = -1
-    for (const title of candidateTitles) {
-      const s = getTitleMatchScore(query.name, title)
-      if (s > nameScore) nameScore = s
-    }
-    if (nameScore < 0) return -1
-    return 100
-  }
-
-  // 1. Title matching: test result.name and all aliases in handle.musicNames
-  const candidateTitles = [result.name, ...(handle?.musicNames ?? [])].filter(Boolean)
-  let nameScore = -1
-  for (const title of candidateTitles) {
-    const s = getTitleMatchScore(query.name, title)
-    if (s > nameScore) nameScore = s
-  }
-  if (nameScore < 0) return -1
-
-  // 2. Duration check
-  if (query.duration != null && result.duration != null && Math.abs(query.duration - result.duration) > 90) return -1
-
-  // 3. Artist matching
-  const querySinger = result.provider == 'apple' ? query.appleSinger ?? query.singer : query.singer
-  const artistScore = getArtistMatchScore(querySinger, result.singer, handle?.artistNames ?? [])
-
-  // Strict check: if query has an artist and result has an artist, but they don't match, REJECT!
-  if (querySinger.trim() && (result.singer.trim() || handle?.artistNames?.length) && artistScore <= 0) {
-    return -1
-  }
-
-  let score = nameScore + artistScore
-
-  // 4. Album matching
-  const candidateAlbums = [result.album, ...(handle?.albumNames ?? [])].filter(Boolean).map(normalizeText)
-  if (query.album) {
-    const queryAlbumNorm = normalizeText(query.album)
-    if (candidateAlbums.some(a => a == queryAlbumNorm || a.includes(queryAlbumNorm) || queryAlbumNorm.includes(a))) {
-      score += 8
-    }
-  }
-
-  // 5. Duration bonus
-  if (query.duration != null && result.duration != null) {
-    score += 10 - Math.min(10, Math.abs(query.duration - result.duration))
-  }
-
-  return score
-}
-
 export const findBestAutomaticLyricResult = (query: LyricSearchQuery, results: LyricSearchResult[]) => {
   let best: LyricSearchResult | null = null
   let bestScore = -1
@@ -1352,24 +1750,65 @@ export const getSortedLyricCandidates = (query: LyricSearchQuery, results: Lyric
   return scored.map(item => item.result)
 }
 
-const fetchCandidateLyric = async(providerId: SearchableProviderId, query: LyricSearchQuery): Promise<LX.Music.LyricInfo | null> => {
+const fetchCandidateLyric = async(
+  providerId: SearchableProviderId,
+  query: LyricSearchQuery,
+  requestTimeoutMs = 2_000,
+  bypassAmllBreaker = false,
+): Promise<LX.Music.LyricInfo | null> => {
   if (providerId == 'apple' && !isAppleMusicConfigured()) return null
+  const fetchOptions: LyricProviderFetchOptions = {
+    automatic: true,
+    timeoutMs: requestTimeoutMs,
+    bypassAmllBreaker,
+  }
   try {
-    const results = await searchLyricProvider(providerId, query)
+    if (providerId == 'apple' && fetchOptions.automatic) {
+      const cachedSong = lookupCachedAppleSong(query)
+      if (cachedSong) {
+        try {
+          const cachedLyric = await getLyricFromSearchResult(cachedSong, fetchOptions)
+          if (hasAnyLyric(cachedLyric)) return cachedLyric
+        } catch {
+          // Cached song id may be stale or have no lyric; fall back to search.
+        }
+      }
+    }
+
+    const isDomesticSdkProvider = providerId != 'apple' && providerId != 'amll'
+    const sourceMusicInfo = query.musicInfo
+    if (
+      isDomesticSdkProvider &&
+      sourceMusicInfo &&
+      'meta' in sourceMusicInfo &&
+      sourceMusicInfo.source === providerId
+    ) {
+      // Native SDK source: one direct getLyric call beats a search + getLyric waterfall.
+      try {
+        const directResult = toSearchResult(providerId as MusicProviderId, sourceMusicInfo)
+        const directLyric = await getLyricFromSearchResult(directResult, fetchOptions)
+        if (hasAnyLyric(directLyric)) return directLyric
+      } catch {
+        // Fall back to metadata search below.
+      }
+    }
+
+    const results = await searchLyricProvider(providerId, query, fetchOptions)
     const candidates = getSortedLyricCandidates(query, results)
     if (!candidates.length) return null
 
-    // For apple or other providers, try top candidates in order.
-    // If candidate 0 returns 404 or lacks syllable-lyrics / translation (common in Apple Music catalog duplicates
-    // like standard Tha Carter III vs Deluxe Revised), smoothly fallback or upgrade to candidate 1/2/3.
-    const maxAttempts = providerId == 'apple' ? 4 : 2
+    // Try top candidates in order. Non-Apple providers return immediately on
+    // the first valid (highest-scored) candidate instead of serializing a
+    // second fetch just to borrow a translation. Apple caps at 2 attempts and
+    // stops early once word-synced lyrics are found.
+    const maxAttempts = 2
     let bestCandidateLyric: LX.Music.LyricInfo | null = null
     let fallbackTransLyric: string | null = null
 
     for (let i = 0; i < Math.min(candidates.length, maxAttempts); i++) {
       const candidate = candidates[i]
       try {
-        const lyricInfo = await getLyricFromSearchResult(candidate)
+        const lyricInfo = await getLyricFromSearchResult(candidate, fetchOptions)
         if (!hasAnyLyric(lyricInfo)) continue
 
         if (!fallbackTransLyric && lyricInfo.tlyric?.trim()) {
@@ -1380,8 +1819,11 @@ const fetchCandidateLyric = async(providerId: SearchableProviderId, query: Lyric
           bestCandidateLyric = lyricInfo
         }
 
-        // If we found a Tier 3 (word-synced) lyric with translation, we cannot get any better!
-        if (getLyricQualityTier(bestCandidateLyric) >= 3 && hasLyricTranslation(bestCandidateLyric)) {
+        if (providerId != 'apple') return bestCandidateLyric
+
+        // Tier 3 (word-synced) is the best Apple can provide; do not serialize
+        // more candidate requests just to look for a translation.
+        if (getLyricQualityTier(bestCandidateLyric) >= 3) {
           return bestCandidateLyric
         }
       } catch {
@@ -1481,18 +1923,67 @@ export const isLyricBetter = (incoming: LX.Music.LyricInfo, cached: LX.Music.Lyr
   return getLyricRank(incoming) > getLyricRank(cached)
 }
 
+// When the first valid lyric has no translation, briefly wait for the rest of
+// the concurrent stage candidates so we can borrow a translation before the
+// single final commit instead of emitting twice.
+const BACKGROUND_TRANSLATION_WAIT_MS = 800
+const INTERACTIVE_TRANSLATION_WAIT_CAP_MS = 150
+
+export interface AutomaticLyricOptions {
+  /** Interactive budget from call start; omit for background prefetch. */
+  interactiveDeadlineMs?: number
+  /** Extra grace budget when only line-synced lyrics are ready while amll/apple are still pending. */
+  wordSyncGraceDeadlineMs?: number
+  requestTimeoutMs?: number
+  /** Late higher-priority results are cache-only; never update current UI. */
+  onLateHigherPriorityLyric?: (lyric: LX.Music.LyricInfo) => void
+  /** Manual refresh bypasses the AMLL circuit breaker. */
+  bypassAmllBreaker?: boolean
+}
+
 export const getAutomaticLyric = async(
   query: LyricSearchQuery,
   providersToTry: SearchableProviderId[],
-  onProgressiveLyric?: (lyricInfo: LX.Music.LyricInfo) => void,
-) => {
-  const candidateMap = new Map<LX.Music.LyricProviderId, LX.Music.LyricInfo>()
-  let progressiveBest: LX.Music.LyricInfo | null = null
+  options: AutomaticLyricOptions = {},
+): Promise<LX.Music.LyricInfo | null> => {
+  const orderedProviders = Array.from(new Set(providersToTry))
+    .filter(providerId => providerId != 'apple' || isAppleMusicConfigured())
+    .sort((a, b) => {
+      const ia = lyricProviderPriority.indexOf(a)
+      const ib = lyricProviderPriority.indexOf(b)
+      return (ia >= 0 ? ia : 999) - (ib >= 0 ? ib : 999)
+    })
+
+  if (!orderedProviders.length) return null
+
+  const requestTimeoutMs = options.requestTimeoutMs ?? 2_000
+  const bypassAmllBreaker = options.bypassAmllBreaker ?? false
+  const startedAt = Date.now()
+  const deadlineAt = options.interactiveDeadlineMs != null
+    ? startedAt + Math.max(0, options.interactiveDeadlineMs)
+    : null
+  const graceDeadlineAt = options.interactiveDeadlineMs != null && options.wordSyncGraceDeadlineMs != null
+    ? startedAt + Math.max(0, options.wordSyncGraceDeadlineMs)
+    : null
+
+  const candidateMap = new Map<SearchableProviderId, LX.Music.LyricInfo>()
+  const pendingMap = new Map<SearchableProviderId, Promise<void>>()
+  const settledProviders = new Set<SearchableProviderId>()
+
+  const startProvider = (providerId: SearchableProviderId) => {
+    if (pendingMap.has(providerId)) return
+    const pending = fetchCandidateLyric(providerId, query, requestTimeoutMs, bypassAmllBreaker).then(lyric => {
+      if (lyric && hasAnyLyric(lyric)) candidateMap.set(providerId, lyric)
+    }).catch(() => {}).finally(() => {
+      settledProviders.add(providerId)
+    })
+    pendingMap.set(providerId, pending)
+  }
 
   const tryBorrowTranslation = (target: LX.Music.LyricInfo): LX.Music.LyricInfo => {
     if (!appSetting['lyric.autoMatchTranslation']) return target
     if (hasLyricTranslation(target)) return target
-    for (const pId of lyricProviderPriority) {
+    for (const pId of orderedProviders) {
       const other = candidateMap.get(pId)
       if (!other) continue
       const trans = getTranslationFromLyric(other)
@@ -1515,141 +2006,271 @@ export const getAutomaticLyric = async(
     return target
   }
 
-  const tryEmitProgressive = (lyric: LX.Music.LyricInfo) => {
-    if (!hasAnyLyric(lyric)) return
-    const rank = getLyricRank(lyric)
-    // 只要有时间戳（Rank >= 120），且优于当前已记录的最佳结果，立即向外通知
-    if (rank >= 120) {
-      if (!progressiveBest || isLyricBetter(lyric, progressiveBest)) {
-        const emitted = tryBorrowTranslation(lyric)
-        progressiveBest = emitted
-        onProgressiveLyric?.(emitted)
-      } else if (progressiveBest && !hasLyricTranslation(progressiveBest) && hasLyricTranslation(lyric)) {
-        if (appSetting['lyric.autoMatchTranslation']) {
-          // Current best had no translation, but a newly arrived source provided one!
-          const enriched = tryBorrowTranslation(progressiveBest)
-          if (hasLyricTranslation(enriched)) {
-            progressiveBest = enriched
-            onProgressiveLyric?.(enriched)
-          }
-        }
-      }
+  const waitForPending = async(pending: Array<Promise<void>>, waitMs: number) => {
+    if (!pending.length || waitMs <= 0) return
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      await Promise.race([
+        Promise.all(pending),
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, waitMs)
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
     }
   }
 
-  // 划分并发阶段：
-  // 1. 如果当前歌曲自带 native source 且在 providersToTry 中，它拥有最快的本源直查能力，直接加入 stage 1！
+  const finalize = async(target: LX.Music.LyricInfo, stageProviders: SearchableProviderId[]) => {
+    if (!appSetting['lyric.autoMatchTranslation'] || hasLyricTranslation(target)) return target
+    let hasCandidateTranslation = false
+    for (const providerId of orderedProviders) {
+      const other = candidateMap.get(providerId)
+      if (other && getTranslationFromLyric(other)) {
+        hasCandidateTranslation = true
+        break
+      }
+    }
+    if (!hasCandidateTranslation) {
+      const pending: Array<Promise<void>> = []
+      for (const providerId of stageProviders) {
+        const promise = pendingMap.get(providerId)
+        if (promise) pending.push(promise)
+      }
+      const waitMs = deadlineAt == null
+        ? BACKGROUND_TRANSLATION_WAIT_MS
+        : Math.min(INTERACTIVE_TRANSLATION_WAIT_CAP_MS, Math.max(0, deadlineAt - Date.now()))
+      if (pending.length && waitMs > 0) await waitForPending(pending, waitMs)
+    }
+    return tryBorrowTranslation(target)
+  }
+
+  const awaitPendingUntilDeadline = async(
+    pending: Promise<void>,
+    deadline: number | null,
+  ): Promise<'resolved' | 'deadline'> => {
+    if (deadline == null) {
+      await pending
+      return 'resolved'
+    }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return 'deadline'
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      return await Promise.race([
+        pending.then(() => 'resolved' as const),
+        new Promise<'deadline'>(resolve => {
+          timer = setTimeout(() => {
+            resolve('deadline')
+          }, remaining)
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  const waitForFirstValid = async(
+    stageProviders: SearchableProviderId[],
+  ): Promise<{ provider: SearchableProviderId, lyric: LX.Music.LyricInfo } | null> => {
+    return new Promise(resolve => {
+      let remaining = 0
+      let settled = false
+      const settle = (value: { provider: SearchableProviderId, lyric: LX.Music.LyricInfo } | null) => {
+        if (settled) return
+        settled = true
+        resolve(value)
+      }
+      for (const providerId of stageProviders) {
+        const pending = pendingMap.get(providerId)
+        if (!pending) continue
+        remaining++
+        void pending.then(() => {
+          if (settled) return
+          const lyric = candidateMap.get(providerId)
+          if (lyric && hasAnyLyric(lyric)) {
+            settle({ provider: providerId, lyric })
+            return
+          }
+          remaining--
+          if (remaining <= 0) settle(null)
+        })
+      }
+      if (remaining === 0) settle(null)
+    })
+  }
+
+  const waitForGraceProviders = async(
+    graceProviders: SearchableProviderId[],
+    graceDeadline: number,
+  ): Promise<{ provider: SearchableProviderId, lyric: LX.Music.LyricInfo } | null> => {
+    if (!graceProviders.length) return null
+    const remainingMs = graceDeadline - Date.now()
+    if (remainingMs <= 0) return null
+    return new Promise(resolve => {
+      let settled = false
+      let remaining = 0
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const finish = (value: { provider: SearchableProviderId, lyric: LX.Music.LyricInfo } | null) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        resolve(value)
+      }
+      for (const providerId of graceProviders) {
+        const pending = pendingMap.get(providerId)
+        if (!pending) continue
+        remaining++
+        void pending.then(() => {
+          if (settled) return
+          const lyric = candidateMap.get(providerId)
+          if (lyric && hasAnyLyric(lyric)) {
+            finish({ provider: providerId, lyric })
+            return
+          }
+          remaining--
+          if (remaining <= 0) finish(null)
+        })
+      }
+      if (settled) return
+      if (remaining === 0) {
+        finish(null)
+        return
+      }
+      timer = setTimeout(() => {
+        finish(null)
+      }, Math.max(0, graceDeadline - Date.now()))
+    })
+  }
+
+  const watchLateHigherPriorityLyrics = (
+    selectedProvider: SearchableProviderId,
+    stageProviders: SearchableProviderId[],
+  ) => {
+    const callback = options.onLateHigherPriorityLyric
+    if (!callback) return
+    const selectedOrder = lyricProviderPriority.indexOf(selectedProvider)
+    if (selectedOrder < 0) return
+    for (const providerId of stageProviders) {
+      const order = lyricProviderPriority.indexOf(providerId)
+      if (order < 0 || order >= selectedOrder) continue
+      if (candidateMap.has(providerId)) continue
+      const pending = pendingMap.get(providerId)
+      if (!pending) continue
+      void pending.then(() => {
+        const lyric = candidateMap.get(providerId)
+        if (!lyric || !hasAnyLyric(lyric)) return
+        try {
+          callback(lyric)
+        } catch (error) {
+          console.warn('[lyric] late higher priority lyric callback failed', error)
+        }
+      })
+    }
+  }
+
+  // Concurrent fetching inside each stage, but selection always follows
+  // lyricProviderPriority order. The single returned result is committed once;
+  // higher-priority sources that finish after the deadline only notify the
+  // silent cache callback and never overwrite the current UI.
   const nativeSource = query.musicInfo?.source as SearchableProviderId | undefined
   const primarySet = new Set<SearchableProviderId>(['amll', 'apple', 'tx', 'wy'])
   if (nativeSource && searchableProviderIds.includes(nativeSource)) {
     primarySet.add(nativeSource)
   }
 
-  const stage1Providers = providersToTry.filter(p => primarySet.has(p))
-  const stage2Providers = providersToTry.filter(p => !primarySet.has(p))
+  const stage1Providers = orderedProviders.filter(providerId => primarySet.has(providerId))
+  const stage2Providers = orderedProviders.filter(providerId => !primarySet.has(providerId))
 
-  // 首选源保持门控：当 amll / apple 仍在进行中时，暂缓发射低优先级候选，避免切换歌曲时先闪一下国内源歌词
-  const PREFERRED_HOLD_TIMEOUT_MS = 1600
-  const pendingPreferred = new Set<SearchableProviderId>()
-  if (stage1Providers.includes('amll')) pendingPreferred.add('amll')
-  if (stage1Providers.includes('apple') && isAppleMusicConfigured()) pendingPreferred.add('apple')
-  let holdExpired = false
-  let holdTimer: ReturnType<typeof setTimeout> | null = null
-  const clearHoldTimer = () => {
-    if (holdTimer) {
-      clearTimeout(holdTimer)
-      holdTimer = null
-    }
-  }
-  const canPendingPreferredBeat = (rank: number): boolean => {
-    return (pendingPreferred.has('amll') && rank < 900) || (pendingPreferred.has('apple') && rank < 800)
-  }
-  const getBestStageCandidate = (): LX.Music.LyricInfo | null => {
-    let best: LX.Music.LyricInfo | null = null
-    for (const lyric of candidateMap.values()) {
-      if (!hasAnyLyric(lyric)) continue
-      if (!best || isLyricBetter(lyric, best)) best = lyric
-    }
-    return best
-  }
-  const flushProgressive = () => {
-    const best = getBestStageCandidate()
-    if (!best) return
-    const previousBest = progressiveBest
-    tryEmitProgressive(best)
-    if (previousBest && progressiveBest && !hasLyricTranslation(progressiveBest) && appSetting['lyric.autoMatchTranslation']) {
-      const enriched = tryBorrowTranslation(progressiveBest)
-      if (hasLyricTranslation(enriched)) {
-        progressiveBest = enriched
-        onProgressiveLyric?.(enriched)
+  if (stage1Providers.length) {
+    for (const providerId of stage1Providers) startProvider(providerId)
+
+    let selectedLyric: LX.Music.LyricInfo | null = null
+    let selectedProvider: SearchableProviderId | null = null
+    let timedOut = false
+
+    for (const providerId of stage1Providers) {
+      if (deadlineAt != null && Date.now() >= deadlineAt) {
+        timedOut = true
+        break
+      }
+      const pending = pendingMap.get(providerId)
+      if (!pending) continue
+      const status = await awaitPendingUntilDeadline(pending, deadlineAt)
+      if (status === 'deadline') {
+        timedOut = true
+        break
+      }
+      const lyric = candidateMap.get(providerId)
+      if (lyric && hasAnyLyric(lyric)) {
+        selectedLyric = lyric
+        selectedProvider = providerId
+        break
       }
     }
-  }
 
-  // Step 1: 并发执行第一阶段候选源
-  try {
-    await Promise.all(
-      stage1Providers.map(async providerId => {
-        let lyric: LX.Music.LyricInfo | null = null
-        try {
-          lyric = await fetchCandidateLyric(providerId, query)
-        } finally {
-          pendingPreferred.delete(providerId)
+    if (selectedLyric && selectedProvider) {
+      return finalize(selectedLyric, stage1Providers)
+    }
+
+    if (timedOut) {
+      // Deadline reached: immediately use the best ready stage-1 candidate.
+      for (const providerId of stage1Providers) {
+        const lyric = candidateMap.get(providerId)
+        if (lyric && hasAnyLyric(lyric)) {
+          selectedLyric = lyric
+          selectedProvider = providerId
+          break
         }
-        if (lyric) candidateMap.set(providerId, lyric)
-        const best = getBestStageCandidate()
-        if (!best || getLyricRank(best) < 120) return
-        if (!holdExpired && canPendingPreferredBeat(getLyricRank(best))) {
-          // 更高优先级首选源仍在请求中，暂不发射，等待其返回或超时兜底
-          if (!holdTimer) {
-            holdTimer = setTimeout(() => {
-              holdExpired = true
-              holdTimer = null
-              flushProgressive()
-            }, PREFERRED_HOLD_TIMEOUT_MS)
+      }
+      if (selectedLyric && selectedProvider) {
+        const bestReadyLyric = selectedLyric
+        const bestReadyProvider = selectedProvider
+        let graceProviders: SearchableProviderId[] = []
+        if (
+          getLyricQualityTier(bestReadyLyric) <= 2 &&
+          graceDeadlineAt != null &&
+          deadlineAt != null &&
+          graceDeadlineAt > deadlineAt
+        ) {
+          const bestOrder = lyricProviderPriority.indexOf(bestReadyProvider)
+          graceProviders = stage1Providers.filter(providerId => {
+            if (providerId != 'amll' && providerId != 'apple') return false
+            const order = lyricProviderPriority.indexOf(providerId)
+            if (order < 0 || (bestOrder >= 0 && order >= bestOrder)) return false
+            return pendingMap.has(providerId) && !settledProviders.has(providerId)
+          })
+        }
+        if (graceProviders.length && graceDeadlineAt != null) {
+          const graceResult = await waitForGraceProviders(graceProviders, graceDeadlineAt)
+          if (graceResult) {
+            watchLateHigherPriorityLyrics(graceResult.provider, stage1Providers)
+            return finalize(graceResult.lyric, stage1Providers)
           }
-        } else {
-          clearHoldTimer()
-          flushProgressive()
         }
-      }),
-    )
-  } finally {
-    clearHoldTimer()
-  }
+        watchLateHigherPriorityLyrics(bestReadyProvider, stage1Providers)
+        return finalize(bestReadyLyric, stage1Providers)
+      }
 
-  let currentBest: LX.Music.LyricInfo | null = null
-  for (const lyric of candidateMap.values()) {
-    if (!hasAnyLyric(lyric)) continue
-    if (!currentBest || isLyricBetter(lyric, currentBest)) {
-      currentBest = lyric
-    }
-  }
-
-  // 如果 stage 1 没有任何源返回带时间戳歌词（Rank < 120），则触发 stage 2（secondaryProviders: kg, kw, mg）
-  if ((!currentBest || getLyricRank(currentBest) < 120) && stage2Providers.length) {
-    await Promise.all(
-      stage2Providers.map(async providerId => {
-        const lyric = await fetchCandidateLyric(providerId, query)
-        if (lyric) {
-          candidateMap.set(providerId, lyric)
-          tryEmitProgressive(lyric)
-        }
-      }),
-    )
-
-    for (const lyric of candidateMap.values()) {
-      if (!hasAnyLyric(lyric)) continue
-      if (!currentBest || isLyricBetter(lyric, currentBest)) {
-        currentBest = lyric
+      // Nothing returned before the deadline: wait for the first valid stage-1
+      // source (single return, no empty error) and never overwrite it later.
+      const firstValid = await waitForFirstValid(stage1Providers)
+      if (firstValid) {
+        watchLateHigherPriorityLyrics(firstValid.provider, stage1Providers)
+        return finalize(firstValid.lyric, stage1Providers)
       }
     }
   }
 
-  if (currentBest) {
-    return tryBorrowTranslation(currentBest)
+  // Only start stage 2 after all stage-1 sources finished without a lyric.
+  if (!stage2Providers.length) return null
+  for (const providerId of stage2Providers) startProvider(providerId)
+  for (const providerId of stage2Providers) {
+    const pending = pendingMap.get(providerId)
+    if (pending) await pending
+    const lyric = candidateMap.get(providerId)
+    if (lyric && hasAnyLyric(lyric)) return finalize(lyric, stage2Providers)
   }
-
   return null
 }
 

@@ -65,18 +65,16 @@ export const getLyricInfo = async({
   musicInfo,
   isRefresh = false,
   onToggleSource,
-  onLyricUpdate,
 }: {
   musicInfo: LX.Music.MusicInfo | LX.Download.ListItem
   isRefresh?: boolean
   onToggleSource?: (musicInfo?: LX.Music.MusicInfoOnline) => void
-  onLyricUpdate?: (lyricInfo: LX.Player.LyricInfo) => void
 }): Promise<LX.Player.LyricInfo> => {
   if ('progress' in musicInfo) {
     return getDownloadLyricInfo({ musicInfo, isRefresh, onToggleSource })
   } else if (musicInfo.source == 'local') {
     return getLocalLyricInfo({ musicInfo, isRefresh, onToggleSource })
   } else {
-    return getOnlineLyricInfo({ musicInfo, isRefresh, onToggleSource, onLyricUpdate })
+    return getOnlineLyricInfo({ musicInfo, isRefresh, onToggleSource })
   }
 }

@@ -11,7 +11,7 @@ import { appSetting } from '@renderer/store/setting'
 import { playNext } from '@renderer/core/player'
 import { updateListMusics } from '@renderer/store/list/action'
 
-const delaySavePlayInfo = throttle(savePlayInfo, 2000)
+const delaySavePlayInfo = throttle(savePlayInfo, 10000)
 
 export default () => {
   let restorePlayTime = 0

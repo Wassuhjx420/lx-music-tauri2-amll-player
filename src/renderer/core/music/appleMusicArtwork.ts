@@ -3,9 +3,13 @@ import { onForegroundMemoryTrim, onWindowDeepSleep } from '@renderer/core/window
 import {
   findBestAutomaticLyricResult,
   getLyricQueryFromMusicInfo,
+  indexAppleCatalogSongs,
   isAppleMusicConfigured,
+  isSingleOrEpAlbum,
+  normalizeAlbumForCompare,
   requestAppleMusicCatalog,
   searchLyricProvider,
+  splitArtists,
   type LyricSearchResult,
 } from './lyricProvider'
 
@@ -239,6 +243,11 @@ const getAppleAlbumArtwork = async(albumId: string): Promise<AppleMusicArtwork |
       })
       const album = getRecordDataItem(response)
       if (!album || !isRecord(album.attributes)) return null
+      const albumRelationships = album.relationships
+      if (isRecord(albumRelationships) && isRecord(albumRelationships.tracks)) {
+        const tracks = albumRelationships.tracks.data
+        if (Array.isArray(tracks) && tracks.length) indexAppleCatalogSongs(tracks)
+      }
       const result: AppleMusicArtwork = {
         staticUrl: toHighResolutionArtworkUrl(getCatalogArtwork(album.attributes)),
         motionUrl: getEditorialMotionUrl(album.attributes),
@@ -266,8 +275,8 @@ const getAppleAlbumSearchResults = (response: unknown) => {
 }
 
 const getAlbumMatchScore = (query: ReturnType<typeof getLyricQueryFromMusicInfo>, album: AppleCatalogAlbum) => {
-  const queryAlbum = normalizeMatchText(query.album)
-  const resultAlbum = normalizeMatchText(album.name)
+  const queryAlbum = normalizeAlbumForCompare(query.album)
+  const resultAlbum = normalizeAlbumForCompare(album.name)
   if (!queryAlbum || !resultAlbum) return -1
 
   let score = -1
@@ -275,11 +284,24 @@ const getAlbumMatchScore = (query: ReturnType<typeof getLyricQueryFromMusicInfo>
   else if (queryAlbum.includes(resultAlbum) || resultAlbum.includes(queryAlbum)) score = 76
   if (score < 0) return score
 
+  if (isSingleOrEpAlbum(album.name) && !isSingleOrEpAlbum(query.album)) score -= 25
+
   const queryArtist = normalizeMatchText(query.appleSinger ?? query.singer)
   const resultArtist = normalizeMatchText(album.artistName)
   if (queryArtist && resultArtist) {
-    if (queryArtist == resultArtist) score += 32
-    else if (queryArtist.includes(resultArtist) || resultArtist.includes(queryArtist)) score += 20
+    if (queryArtist == resultArtist) {
+      score += 32
+    } else if (queryArtist.includes(resultArtist) || resultArtist.includes(queryArtist)) {
+      score += 20
+    } else {
+      const queryArtists = splitArtists(query.appleSinger ?? query.singer)
+      const resultArtists = splitArtists(album.artistName)
+      const hasArtistMatch = queryArtists.some(q =>
+        resultArtists.some(r => r == q || r.includes(q) || q.includes(r)),
+      )
+      if (!hasArtistMatch) return -1
+      score += 20
+    }
   }
   return score
 }

@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
@@ -32,12 +33,22 @@ pub fn size_for_id(id: usize) -> (u32, u32) {
     WINDOW_SIZES.get(id).copied().unwrap_or((1360, 860))
 }
 
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub struct WindowState {
     pub inited_sent: AtomicBool,
     pub is_playing: AtomicBool,
     pub last_maximized: AtomicBool,
     pub last_fullscreen: AtomicBool,
     pub last_minimized: AtomicBool,
+    pub window_hidden: AtomicBool,
+    pub frontend_visible: AtomicBool,
+    pub last_renderer_heartbeat_ms: AtomicU64,
     pub tray_icon: Mutex<Option<tauri::tray::TrayIcon>>,
     pub last_tray_tooltip: Mutex<String>,
 }
@@ -50,9 +61,30 @@ impl WindowState {
             last_maximized: AtomicBool::new(false),
             last_fullscreen: AtomicBool::new(false),
             last_minimized: AtomicBool::new(false),
+            window_hidden: AtomicBool::new(false),
+            frontend_visible: AtomicBool::new(true),
+            last_renderer_heartbeat_ms: AtomicU64::new(now_unix_ms()),
             tray_icon: Mutex::new(None),
             last_tray_tooltip: Mutex::new(String::new()),
         }
+    }
+
+    pub fn touch_renderer_heartbeat(&self) {
+        self.last_renderer_heartbeat_ms
+            .store(now_unix_ms(), Ordering::Relaxed);
+    }
+
+    /// Lock-free, cross-thread-safe check used on the background queue hot path.
+    /// Never call `WebviewWindow::is_visible()` / `is_minimized()` here: on non-main
+    /// threads they round-trip through the Win32 UI thread and block on `rx.recv()`.
+    pub fn can_emit_live_stream(&self) -> bool {
+        if self.window_hidden.load(Ordering::Relaxed)
+            || self.last_minimized.load(Ordering::Relaxed)
+            || !self.frontend_visible.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        now_unix_ms().saturating_sub(self.last_renderer_heartbeat_ms.load(Ordering::Relaxed)) <= 4_500
     }
 
     pub fn set_tray_tooltip(&self, tip: String) {
@@ -984,6 +1016,12 @@ pub async fn lx_ipc_send(
         "winMain_hide_toggle" => {
             if let Some(win) = app.get_webview_window("main") {
                 if win.is_visible().unwrap_or(true) {
+                    win_state.window_hidden.store(true, Ordering::Relaxed);
+                    win_state.frontend_visible.store(false, Ordering::Relaxed);
+                    let _ = win.emit(
+                        "winMain_window_visibility_change",
+                        json!({ "visible": false, "minimized": false }),
+                    );
                     let _ = win.hide();
                     if let Some(lc) = app.try_state::<Arc<crate::windows::TrayLifecycleManager>>() {
                         lc.schedule_destroy(app.clone(), 5000);
@@ -1000,7 +1038,13 @@ pub async fn lx_ipc_send(
         }
         "winMain_close" => {
             if storage.get_setting_bool("tray.enable", false) {
+                win_state.window_hidden.store(true, Ordering::Relaxed);
+                win_state.frontend_visible.store(false, Ordering::Relaxed);
                 if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.emit(
+                        "winMain_window_visibility_change",
+                        json!({ "visible": false, "minimized": false }),
+                    );
                     let _ = win.hide();
                 }
                 if let Some(lc) = app.try_state::<Arc<crate::windows::TrayLifecycleManager>>() {

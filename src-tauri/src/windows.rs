@@ -68,6 +68,7 @@ fn destroy_main_window_if_hidden(app: &AppHandle) {
 
     let win_state = app.state::<Arc<WindowState>>();
     win_state.inited_sent.store(false, Ordering::Release);
+    win_state.window_hidden.store(true, Ordering::Relaxed);
 
     let _ = win.destroy();
 
@@ -78,12 +79,17 @@ fn destroy_main_window_if_hidden(app: &AppHandle) {
 
 pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     let lifecycle = app.state::<Arc<TrayLifecycleManager>>();
+    let win_state = app.state::<Arc<WindowState>>();
     lifecycle.cancel_destroy();
 
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        win_state.window_hidden.store(false, Ordering::Relaxed);
+        win_state.last_minimized.store(false, Ordering::Relaxed);
+        win_state.frontend_visible.store(true, Ordering::Relaxed);
+        win_state.touch_renderer_heartbeat();
         let _ = win.emit(
             "winMain_window_visibility_change",
             json!({ "visible": true, "minimized": false }),
@@ -94,7 +100,10 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     let storage = app.state::<Arc<AppStorage>>();
     let win_state = app.state::<Arc<WindowState>>();
     win_state.inited_sent.store(false, Ordering::Release);
+    win_state.window_hidden.store(false, Ordering::Relaxed);
     win_state.last_minimized.store(false, Ordering::Relaxed);
+    win_state.frontend_visible.store(true, Ordering::Relaxed);
+    win_state.touch_renderer_heartbeat();
 
     let main_cfg = app
         .config()

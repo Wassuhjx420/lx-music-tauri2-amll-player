@@ -169,9 +169,11 @@ import {
   bumpLibraryRevision,
   filterUserPlaylists,
   libraryRevision,
+  resolveAlbumDisplayTrackCount,
   savedAlbums,
   savedArtists,
 } from '@renderer/store/library'
+import { queueAlbumCountEnrichment } from '@renderer/store/library/albumCountEnrichment'
 import LibraryHeader from './components/LibraryHeader.vue'
 import LibrarySongsView from './components/LibrarySongsView.vue'
 import RecordShelfView from './components/RecordShelfView.vue'
@@ -316,6 +318,13 @@ const resolvedAlbums = computed(() => {
   return buildResolvedLibraryAlbums(savedAlbums.value, loveTracks.value)
 })
 
+watch([activeTab, coverFlowOpen], () => {
+  if (activeTab.value !== 'albums') return
+  for (const album of resolvedAlbums.value) {
+    if (album.isSaved) queueAlbumCountEnrichment(album)
+  }
+}, { immediate: true })
+
 const resolvedArtists = computed(() => {
   void libraryRevision.value
   return buildResolvedLibraryArtists(savedArtists.value, resolvedAlbums.value, loveTracks.value, artistAvatarCache)
@@ -358,41 +367,44 @@ const coverFlowItems = computed<CoverFlowEntityItem[]>(() => {
   }
 
   if (activeTab.value === 'albums') {
-    return resolvedAlbums.value.map(album => ({
-      key: `album:${album.id}`,
-      title: album.name,
-      subtitle: album.artist || '未知艺人',
-      metaLabel: album.yearLabel ?? (album.tracks.length ? `${album.tracks.length} 首` : ''),
-      coverUrl: album.picUrl ?? album.leadTrack?.meta?.picUrl ?? null,
-      leadTrack: album.leadTrack ?? null,
-      canOpen: Boolean(album.albumId && album.source !== 'local'),
-      canPlay: Boolean((album.albumId && album.source !== 'local') || album.tracks.length > 0),
-      isPlaying: () => {
-        if (playMusicInfo.listId === LIST_IDS.TEMP && album.albumId) {
-          return tempListMeta.id === `${album.source}__album__${album.albumId}`
-        }
-        const curId = playMusicInfo.musicInfo?.id
-        return Boolean(curId && album.tracks.some(t => t.id === curId))
-      },
-      onOpen: () => {
-        if (!album.albumId || album.source === 'local') return
-        void router.push({
-          path: '/album/detail',
-          query: { source: album.source, id: album.albumId },
-        })
-      },
-      onPlay: () => {
-        if (album.albumId && album.source !== 'local') {
-          void playAlbumDetail(album.albumId, album.source)
-          return
-        }
-        const lead = album.leadTrack
-        if (lead) {
-          const idx = loveTracks.value.findIndex(t => t.id === lead.id)
-          if (idx >= 0) playList(LIST_IDS.LOVE, idx)
-        }
-      },
-    }))
+    return resolvedAlbums.value.map(album => {
+      const displayTrackCount = resolveAlbumDisplayTrackCount(album.songCount, album.tracks.length)
+      return {
+        key: `album:${album.id}`,
+        title: album.name,
+        subtitle: album.artist || '未知艺人',
+        metaLabel: displayTrackCount != null ? `${displayTrackCount} 首` : (album.yearLabel ?? ''),
+        coverUrl: album.picUrl ?? album.leadTrack?.meta?.picUrl ?? null,
+        leadTrack: album.leadTrack ?? null,
+        canOpen: Boolean(album.albumId && album.source !== 'local'),
+        canPlay: Boolean((album.albumId && album.source !== 'local') || album.tracks.length > 0),
+        isPlaying: () => {
+          if (playMusicInfo.listId === LIST_IDS.TEMP && album.albumId) {
+            return tempListMeta.id === `${album.source}__album__${album.albumId}`
+          }
+          const curId = playMusicInfo.musicInfo?.id
+          return Boolean(curId && album.tracks.some(t => t.id === curId))
+        },
+        onOpen: () => {
+          if (!album.albumId || album.source === 'local') return
+          void router.push({
+            path: '/album/detail',
+            query: { source: album.source, id: album.albumId },
+          })
+        },
+        onPlay: () => {
+          if (album.albumId && album.source !== 'local') {
+            void playAlbumDetail(album.albumId, album.source)
+            return
+          }
+          const lead = album.leadTrack
+          if (lead) {
+            const idx = loveTracks.value.findIndex(t => t.id === lead.id)
+            if (idx >= 0) playList(LIST_IDS.LOVE, idx)
+          }
+        },
+      }
+    })
   }
 
   if (activeTab.value === 'playlists') {
