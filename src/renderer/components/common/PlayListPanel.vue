@@ -2,8 +2,6 @@
   <transition
     :enter-from-class="$style.transitionFrom"
     :enter-active-class="$style.transitionActive"
-    :enter-to-class="$style.transitionTo"
-    :leave-from-class="$style.transitionTo"
     :leave-active-class="$style.transitionLeaveActive"
     :leave-to-class="$style.transitionFrom"
     @after-leave="handleAfterLeave"
@@ -262,7 +260,7 @@ const getItemStyle = (item) => {
       top: `${item.top}px`,
       left: 0,
       right: 0,
-      transform: `translate3d(0, ${dragOffsetY.value}px, 0) scale(1.025)`,
+      transform: `translate3d(0, ${dragOffsetY.value}px, 0)`,
       zIndex: 50,
       transition: 'none',
     }
@@ -274,7 +272,7 @@ const getItemStyle = (item) => {
       top: `${item.top}px`,
       left: 0,
       right: 0,
-      transform: `translate3d(0, ${dropTargetOffsetY.value}px, 0) scale(1)`,
+      transform: `translate3d(0, ${dropTargetOffsetY.value}px, 0)`,
       zIndex: 50,
       // Apple Design critically damped spring drop settle (0 overshoot, 0 bounce)
       transition: 'transform 0.18s cubic-bezier(0.25, 1, 0.5, 1), box-shadow 0.18s ease, background-color 0.18s ease',
@@ -287,7 +285,7 @@ const getItemStyle = (item) => {
     top: `${item.top}px`,
     left: 0,
     right: 0,
-    transform: offset ? `translate3d(0, ${offset}px, 0)` : 'translate3d(0, 0, 0)',
+    transform: offset ? `translate3d(0, ${offset}px, 0)` : undefined,
     zIndex: 1,
     // Apple Design spring curve (0 overshoot) when moving, instant 0-glitch sync on drop commit
     transition: (isDragging.value || isDropping.value)
@@ -686,10 +684,6 @@ onBeforeUnmount(() => {
   color: var(--ym-ink);
   font-family: var(--playlist-font-family, inherit);
   font-weight: var(--playlist-font-weight, 400);
-  transform-origin: bottom right;
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
-  transform: translate3d(0, 0, 0);
   transition: bottom var(--motion-dur-fast) var(--motion-ease-snappy);
 
   &.inPlayDetail {
@@ -890,33 +884,33 @@ onBeforeUnmount(() => {
 }
 
 .transitionActive {
-  will-change: opacity, transform;
   transition:
-    opacity var(--motion-dur-fast) var(--motion-ease-out),
-    transform var(--motion-dur-fast) var(--motion-ease-out),
+    opacity var(--motion-dur-quick) var(--motion-ease-out-cubic),
     bottom var(--motion-dur-fast) var(--motion-ease-snappy) !important;
 }
 
 .transitionLeaveActive {
-  will-change: opacity, transform;
   pointer-events: none;
   transition:
-    opacity var(--motion-dur-quick) var(--motion-ease-exit),
-    transform var(--motion-dur-quick) var(--motion-ease-exit),
+    opacity var(--motion-dur-micro) var(--motion-ease-exit),
     bottom var(--motion-dur-fast) var(--motion-ease-snappy) !important;
 }
 
 .transitionFrom {
   opacity: 0 !important;
-  transform: translate3d(0, 10px, 0) scale(0.96) !important;
 }
 
-.transitionTo {
-  opacity: 1 !important;
-  transform: translate3d(0, 0, 0) scale(1) !important;
+:global(:root.disableAnimation) .transitionActive,
+:global(:root.disableAnimation) .transitionLeaveActive {
+  transition: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .transitionActive,
+  .transitionLeaveActive {
+    transition: none !important;
+  }
+
   .songItem {
     transition: background-color @transition-fast !important;
   }

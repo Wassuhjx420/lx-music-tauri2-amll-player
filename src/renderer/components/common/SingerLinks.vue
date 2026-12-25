@@ -7,9 +7,10 @@
   <template v-for="(item, index) in names" :key="item + '__' + index">{{ index ? '、' : '' }}<span
     :class="['select', clickable ? 'singer-link' : '']"
     :aria-label="item"
+    ignore-tip
     @click.stop="handleClick(item)"
   >{{ item }}</span></template>
-  <span v-if="!names.length" class="select" :aria-label="singer">{{ singer }}</span>
+  <span v-if="!names.length" class="select" :aria-label="singer" ignore-tip>{{ singer }}</span>
 </template>
 
 <script setup>

@@ -8,6 +8,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { appSetting } from '@renderer/store/setting'
 import { onNewDesktopLyricProcess } from '@renderer/utils/ipc'
 import { onWindowSleep, onWindowWake } from '@renderer/core/windowLifecycle'
+import { convertTtmlToLrc } from '@renderer/core/music/lyricProvider'
 
 const getCurrentTime = () => {
   return getPlayerCurrentTime() * 1000
@@ -95,13 +96,13 @@ export const init = () => {
     onSetLyric(lines, offset) { // listening lyrics seting event
       // console.log(lines) // lines is array of all lyric text
       setLines(markRawList([...lines]))
-      setText(lines[0] ?? '', 0)
+      setText(lines[0]?.text ?? '', 0)
       setOffset(offset) // 歌词延迟
       setTempOffset(0) // 重置临时延迟
     },
     onUpdateLyric(lines) {
       setLines(markRawList([...lines]))
-      setText(lines[0] ?? '', 0)
+      setText(lines[0]?.text ?? '', 0)
     },
     rate: appSetting['player.playbackRate'],
     // offset: 80,
@@ -196,18 +197,47 @@ export const setPlaybackRate = (rate: number) => {
   }
 }
 
+const findLineIndexAt = (timeMs: number): number => {
+  const lines = lyric.lines
+  if (!lines.length) return -1
+  if (timeMs < lines[0].time) return -1
+  let low = 0
+  let high = lines.length - 1
+  let result = -1
+  while (low <= high) {
+    const mid = (low + high) >> 1
+    if (lines[mid].time <= timeMs) {
+      result = mid
+      low = mid + 1
+    } else {
+      high = mid - 1
+    }
+  }
+  return result
+}
+
+const syncLineToTime = (timeMs: number) => {
+  const effective = timeMs + (lyric.offset || 0) + (lyric.tempOffset || 0)
+  const idx = findLineIndexAt(effective)
+  setText(idx >= 0 ? (lyric.lines[idx]?.text ?? '') : '', Math.max(idx, 0))
+}
+
 export const setLyric = () => {
   if (!musicInfo.id) return
-  if (musicInfo.lrc) {
-    const extendedLyrics = []
-    if (appSetting['player.isShowLyricRoma'] && musicInfo.rlrc) extendedLyrics.push(musicInfo.rlrc)
-    if (appSetting['player.isShowLyricTranslation'] && musicInfo.tlrc) extendedLyrics.push(musicInfo.tlrc)
-    if (appSetting['player.isSwapLyricTranslationAndRoma']) extendedLyrics.reverse()
+  const extendedLyrics = []
+  if (appSetting['player.isShowLyricRoma'] && musicInfo.rlrc) extendedLyrics.push(musicInfo.rlrc)
+  if (appSetting['player.isShowLyricTranslation'] && musicInfo.tlrc) extendedLyrics.push(musicInfo.tlrc)
+  if (appSetting['player.isSwapLyricTranslationAndRoma']) extendedLyrics.reverse()
 
-    lrc.setLyric(
-      appSetting['player.isPlayLxlrc'] && musicInfo.lxlrc ? musicInfo.lxlrc : musicInfo.lrc,
-      extendedLyrics,
-    )
+  let primaryLrc = ''
+  const rawTtml = musicInfo.ttml ?? ''
+  if (rawTtml.trim()) primaryLrc = convertTtmlToLrc(rawTtml)
+  if (!primaryLrc) {
+    primaryLrc = appSetting['player.isPlayLxlrc'] && musicInfo.lxlrc ? musicInfo.lxlrc : (musicInfo.lrc || '')
+  }
+
+  if (primaryLrc) {
+    lrc.setLyric(primaryLrc, extendedLyrics)
     sendDesktopLyricInfo({
       action: 'set_lyric',
       data: {
@@ -220,17 +250,22 @@ export const setLyric = () => {
     const targetId = musicInfo.id
     void invoke<number>('lyric_offset_get', { id: targetId }).then(savedOffset => {
       if (musicInfo.id !== targetId) return
-      if (typeof savedOffset !== 'number' || !Number.isFinite(savedOffset) || savedOffset === 0) return
-      setTempOffset(savedOffset)
-      lrc.setOffset(savedOffset)
+      if (typeof savedOffset === 'number' && Number.isFinite(savedOffset) && savedOffset !== 0) {
+        setTempOffset(savedOffset)
+        lrc.setOffset(savedOffset)
+      }
       if (isPlay.value) {
         const time = getCurrentTime()
         sendDesktopLyricInfo({ action: 'set_play', data: time })
         lrc.play(time)
+      } else {
+        syncLineToTime(getCurrentTime())
       }
     }).catch(() => {})
   } else {
     lrc.setLyric('')
+    setLines([])
+    setText('', 0)
   }
 
   if (isPlay.value) {
@@ -239,6 +274,18 @@ export const setLyric = () => {
       sendDesktopLyricInfo({ action: 'set_play', data: time })
       lrc.play(time)
     })
+  } else {
+    syncLineToTime(getCurrentTime())
+  }
+}
+
+export const seek = (timeSec: number) => {
+  const timeMs = Math.max(0, (Number.isFinite(timeSec) ? timeSec : 0) * 1000)
+  if (isPlay.value) {
+    lrc.play(timeMs)
+    sendDesktopLyricInfo({ action: 'set_play', data: timeMs })
+  } else {
+    syncLineToTime(timeMs)
   }
 }
 
@@ -272,7 +319,7 @@ export const pause = () => {
 export const stop = () => {
   lrc.setLyric('')
   sendDesktopLyricInfo({ action: 'set_stop' })
-  // setLines([])
+  setLines([])
   setText('', 0)
 }
 

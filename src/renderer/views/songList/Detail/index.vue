@@ -91,6 +91,7 @@
             type="button"
             :class="$style.clearFilterBtn"
             aria-label="Clear filter"
+            ignore-tip
             @click="filterText = ''"
           >
             <X :size="12" :stroke-width="2.2" aria-hidden="true" />
@@ -408,8 +409,9 @@ export default {
   width: clamp(244px, 24vw, 294px);
   display: flex;
   flex-direction: column;
-  padding-bottom: 12px;
+  padding-bottom: 104px;
   min-height: 0;
+  box-sizing: border-box;
 }
 
 .heroCard {
@@ -480,6 +482,8 @@ export default {
   letter-spacing: -0.025em;
   color: var(--pl-card-ink);
   .mixin-ellipsis-2();
+  word-break: normal;
+  overflow-wrap: break-word;
 }
 
 .subMeta {
@@ -512,6 +516,8 @@ export default {
   line-height: 1.48;
   color: var(--pl-card-muted);
   .mixin-ellipsis(4);
+  word-break: normal;
+  overflow-wrap: break-word;
 }
 
 .ctaRow {

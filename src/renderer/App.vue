@@ -299,13 +299,5 @@ html.theme-has-bg .ym-ambient-backdrop {
   content-visibility: hidden;
   pointer-events: none;
 }
-#root.show-modal > .view-container {
-  opacity: .9;
-  transition: opacity @transition-normal;
-}
-#view.show-modal > .routeHost > .view-container {
-  opacity: .2;
-  transition: opacity @transition-normal;
-}
 
 </style>

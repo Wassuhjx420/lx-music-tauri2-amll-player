@@ -739,6 +739,7 @@ fn default_setting_map() -> Map<String, Value> {
         "common.isAgreePact": true,
         "common.controlBtnPosition": "right",
         "common.playBarProgressStyle": "middle",
+        "common.miniLyricAlwaysShow": false,
         "common.transparentWindow": false,
         "common.tryAutoUpdate": false,
         "common.showChangeLog": true,

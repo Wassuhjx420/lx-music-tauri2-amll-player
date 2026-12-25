@@ -1,19 +1,43 @@
 <template>
-  <material-modal :show="show" :bg-close="bgClose" :teleport="teleport" @close="handleClose">
+  <material-modal :show="show" :close-btn="false" :bg-close="bgClose" :teleport="teleport" max-width="calc(100vw - 32px)" @close="handleClose">
     <main :class="$style.main">
-      <h2>{{ $t('download__multiple_tip', { len: list.length }) }}<br>{{ $t('download__multiple_tip2') }}</h2>
-      <base-btn :class="$style.btn" @click="handleClick('128k')">{{ $t('download__normal') }} - 128K</base-btn>
-      <base-btn :class="$style.btn" @click="handleClick('320k')">{{ $t('download__high_quality') }} - 320K</base-btn>
-      <base-btn :class="$style.btn" @click="handleClick('flac')">{{ $t('download__lossless') }} - FLAC</base-btn>
-      <base-btn :class="$style.btn" @click="handleClick('flac24bit')">{{ $t('download__lossless') }} - FLAC Hires</base-btn>
+      <header :class="$style.header">
+        <div :class="$style.heading">
+          <h2 :class="$style.title">{{ $t('download__multiple_tip', { len: list.length }) }}</h2>
+          <p :class="$style.subtitle">{{ $t('download__multiple_tip2') }}</p>
+        </div>
+        <button type="button" :class="$style.closeBtn" :aria-label="$t('close')" @click="handleClose">
+          <X :size="16" :stroke-width="2.1" aria-hidden="true" />
+        </button>
+      </header>
+
+      <div :class="$style.list">
+        <button
+          v-for="opt in qualityOptions"
+          :key="opt.id"
+          type="button"
+          :class="$style.qualityRow"
+          ignore-tip
+          @click="handleClick(opt.id)"
+        >
+          <span :class="$style.tierBadge">{{ opt.tag }}</span>
+          <span :class="$style.qualityName">{{ opt.label }}</span>
+          <Download :size="15" :stroke-width="2" :class="$style.dlIcon" aria-hidden="true" />
+        </button>
+      </div>
     </main>
   </material-modal>
 </template>
 
 <script>
+import { Download, X } from '@lucide/vue'
 import { createDownloadTasks } from '@renderer/store/download/action'
 
 export default {
+  components: {
+    Download,
+    X,
+  },
   props: {
     show: {
       type: Boolean,
@@ -39,6 +63,16 @@ export default {
     },
   },
   emits: ['update:show', 'confirm'],
+  computed: {
+    qualityOptions() {
+      return [
+        { id: '128k', tag: '128K', label: `${this.$t('download__normal')} 128K` },
+        { id: '320k', tag: 'HQ', label: `${this.$t('download__high_quality')} 320K` },
+        { id: 'flac', tag: 'SQ', label: `${this.$t('download__lossless')} FLAC` },
+        { id: 'flac24bit', tag: 'HI-RES', label: `${this.$t('download__lossless')} FLAC Hires` },
+      ]
+    },
+  },
   methods: {
     handleClick(quality) {
       void createDownloadTasks(this.list.filter(item => item.source != 'local'), quality, this.listId)
@@ -52,32 +86,127 @@ export default {
 }
 </script>
 
-
 <style lang="less" module>
 @import '@renderer/assets/styles/layout.less';
 
 .main {
-  padding: 15px;
-  max-width: 400px;
-  min-width: 200px;
+  width: 360px;
+  max-width: 100%;
+  box-sizing: border-box;
   display: flex;
-  flex-flow: column nowrap;
+  flex-direction: column;
+  color: var(--color-font);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px 14px;
+  box-sizing: border-box;
+  border-bottom: 1px solid var(--ui-divider, var(--color-list-header-border-bottom));
+}
+
+.heading {
+  min-width: 0;
+  flex: 1;
+}
+
+.title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--color-font);
+}
+
+.subtitle {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--color-font-label);
+  line-height: 1.35;
+}
+
+.closeBtn {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: var(--ym-surface);
+  color: var(--color-font);
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
-  h2 {
-    font-size: 13px;
-    color: var(--color-font);
-    line-height: 1.3;
-    text-align: center;
-    margin-bottom: 15px;
+  cursor: pointer;
+  transition: background-color var(--motion-dur-fast-xs) var(--motion-ease-out);
+
+  &:hover {
+    background: var(--ym-raised);
   }
 }
 
-.btn {
-  display: block;
-  margin-bottom: 15px;
-  &:last-child {
-    margin-bottom: 0;
+.list {
+  padding: 14px 20px 18px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.qualityRow {
+  width: 100%;
+  height: 46px;
+  padding: 0 14px;
+  box-sizing: border-box;
+  border: none;
+  border-radius: 12px;
+  background: var(--ym-surface);
+  color: var(--color-font);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  outline: none;
+  transition: background-color var(--motion-dur-fast-xs) var(--motion-ease-out);
+
+  &:hover {
+    background: var(--ym-raised);
+
+    .dlIcon {
+      opacity: 1;
+    }
   }
 }
 
+.tierBadge {
+  flex: none;
+  min-width: 44px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: var(--color-button-background);
+  color: var(--color-font);
+  font-size: 10.5px;
+  font-weight: 700;
+  text-align: center;
+  letter-spacing: 0.02em;
+}
+
+.qualityName {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  .mixin-ellipsis-1();
+}
+
+.dlIcon {
+  flex: none;
+  color: var(--color-font-label);
+  opacity: 0.65;
+  transition: opacity var(--motion-dur-fast-xs) var(--motion-ease-out);
+}
 </style>

@@ -100,6 +100,8 @@ let postUnmountTrimTimer: ReturnType<typeof setTimeout> | null = null
 let gcTimer: ReturnType<typeof setTimeout> | null = null
 let wakeViewRafId: number | null = null
 let wakeViewTimer: ReturnType<typeof setTimeout> | null = null
+let wakeViewFallbackTimer: ReturnType<typeof setTimeout> | null = null
+let focusRecheckTimer: ReturnType<typeof setTimeout> | null = null
 let foregroundTrimTimer: ReturnType<typeof setTimeout> | null = null
 let foregroundIdleId: number | null = null
 let foregroundGcTimer: ReturnType<typeof setTimeout> | null = null
@@ -155,6 +157,18 @@ const clearWakeViewSchedule = () => {
     clearTimeout(wakeViewTimer)
     wakeViewTimer = null
   }
+  if (wakeViewFallbackTimer != null) {
+    clearTimeout(wakeViewFallbackTimer)
+    wakeViewFallbackTimer = null
+  }
+}
+
+const commitViewWake = () => {
+  if (!isWindowVisible.value && document.hidden) return
+  clearWakeViewSchedule()
+  if (!isWindowVisible.value) isWindowVisible.value = true
+  isDeepSleeping.value = false
+  isViewHibernated.value = false
 }
 
 const scheduleViewWake = () => {
@@ -165,13 +179,14 @@ const scheduleViewWake = () => {
     wakeViewRafId = null
     wakeViewTimer = setTimeout(() => {
       wakeViewTimer = null
-      if (isWindowVisible.value || !document.hidden) {
-        if (!isWindowVisible.value) isWindowVisible.value = true
-        isDeepSleeping.value = false
-        isViewHibernated.value = false
-      }
+      commitViewWake()
     }, 0)
   })
+  // 若 rAF 被挂起/延迟（最小化恢复、窗口被遮挡等），80ms 兜底强制提交唤醒态，避免视图永久停留在休眠态
+  wakeViewFallbackTimer = setTimeout(() => {
+    wakeViewFallbackTimer = null
+    commitViewWake()
+  }, 80)
 }
 
 const executeForegroundTrim = () => {
@@ -264,6 +279,15 @@ const setVisibility = (visible: boolean, minimized = false) => {
   isWindowMinimized.value = minimized
   notifyBackendFrontendVisibility(visible)
   if (isWindowVisible.value === visible) {
+    if (visible && (isViewHibernated.value || isDeepSleeping.value)) {
+      hiddenByBackend = false
+      clearTimers()
+      isDeepSleeping.value = false
+      setBackendMemoryTargetLow(false)
+      sendRendererHeartbeat(true)
+      scheduleHeartbeatCheck()
+      scheduleViewWake()
+    }
     if (!visible && (minimized || hiddenByBackend) && deepSleepTimer == null && !isDeepSleeping.value) {
       deepSleepTimer = setTimeout(triggerDeepSleep, DEEP_SLEEP_DELAY)
     }
@@ -274,6 +298,10 @@ const setVisibility = (visible: boolean, minimized = false) => {
   if (!visible) {
     stopHeartbeatKeepalive()
     clearWakeViewSchedule()
+    if (focusRecheckTimer != null) {
+      clearTimeout(focusRecheckTimer)
+      focusRecheckTimer = null
+    }
     clearForegroundTrimTimers()
     for (const listener of sleepListeners) {
       try { listener() } catch (err) { console.warn('[windowLifecycle] sleep listener error', err) }
@@ -308,10 +336,23 @@ export const initWindowLifecycle = () => {
     else setVisibility(true, false)
   }
   const handleWindowWakeSignal = () => {
+    if (focusRecheckTimer != null) {
+      clearTimeout(focusRecheckTimer)
+      focusRecheckTimer = null
+    }
     if (!document.hidden) {
       setVisibility(true, false)
       scheduleViewWake()
+      return
     }
+    // focus 触发时 document.hidden 可能尚未同步翻转，短延时复检避免唤醒信号被丢弃
+    focusRecheckTimer = setTimeout(() => {
+      focusRecheckTimer = null
+      if (!document.hidden) {
+        setVisibility(true, false)
+        scheduleViewWake()
+      }
+    }, 60)
   }
   const handleWindowFocus = () => {
     handleWindowWakeSignal()
@@ -320,9 +361,21 @@ export const initWindowLifecycle = () => {
       try { listener() } catch (err) { console.warn('[windowLifecycle] focus listener error', err) }
     }
   }
+  const handleUserInteraction = () => {
+    if (document.hidden) return
+    if (isWindowVisible.value && !isViewHibernated.value) return
+    setVisibility(true, false)
+    if (isViewHibernated.value) {
+      clearWakeViewSchedule()
+      isDeepSleeping.value = false
+      isViewHibernated.value = false
+    }
+  }
   document.addEventListener('visibilitychange', handleDocumentVisibility)
   window.addEventListener('focus', handleWindowFocus)
   window.addEventListener('pageshow', handleWindowWakeSignal)
+  window.addEventListener('pointerdown', handleUserInteraction, { passive: true, capture: true })
+  window.addEventListener('keydown', handleUserInteraction, { passive: true, capture: true })
 
   const offIpc = onWindowVisibilityChange(({ params }) => {
     hiddenByBackend = !params.visible
@@ -340,10 +393,16 @@ export const initWindowLifecycle = () => {
     stopHeartbeatKeepalive()
     clearTimers()
     clearWakeViewSchedule()
+    if (focusRecheckTimer != null) {
+      clearTimeout(focusRecheckTimer)
+      focusRecheckTimer = null
+    }
     clearForegroundTrimTimers()
     document.removeEventListener('visibilitychange', handleDocumentVisibility)
     window.removeEventListener('focus', handleWindowFocus)
     window.removeEventListener('pageshow', handleWindowWakeSignal)
+    window.removeEventListener('pointerdown', handleUserInteraction, true)
+    window.removeEventListener('keydown', handleUserInteraction, true)
     offIpc()
   }
 }

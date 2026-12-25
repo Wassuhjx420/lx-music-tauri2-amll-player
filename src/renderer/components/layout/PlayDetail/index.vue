@@ -77,6 +77,7 @@ div(style="display: contents")
                     div(
                       ref="coverFrameRef"
                       :class="$style.coverFrame"
+                      ignore-tip
                       :aria-label="$t('cover_picker__title')"
                       @click="openCoverSourceModal"
                     )
@@ -104,6 +105,7 @@ div(style="display: contents")
                   v-else
                   key="vinyl"
                   :class="$style.vinylStage"
+                  ignore-tip
                   :aria-label="$t('cover_picker__title')"
                   @click="openCoverSourceModal"
                 )
@@ -298,7 +300,7 @@ div(style="display: contents")
       )
       transition(enter-active-class="animated-fast fadeIn" leave-active-class="animated-fast fadeOut")
         common-audio-visualizer(v-if="appSetting['player.audioVisualization'] && visibled")
-      material-modal(:show="isShowSourceModal" bg-close="bg-close" teleport="#root" animate-in="modalFadeIn" animate-out="modalFadeOut" @close="closeSourceModal")
+      material-modal(:show="isShowSourceModal" :close-btn="false" :dark="true" bg-close="bg-close" teleport="#root" @close="closeSourceModal")
         LyricSourcePanel(v-if="isShowSourceModal && sourceModalPage == 'lyric'" @close="closeSourceModal" @open-cover="openCoverSourceModal")
         CoverSourcePanel(v-else-if="isShowSourceModal" @back="openLyricSourceModal" @close="closeSourceModal")
 </template>
@@ -764,6 +766,7 @@ export default {
     }
 
     const handleAfterEnter = () => {
+      if (!isShowPlayerDetail.value) return
       cancelIdleCacheTrim()
       if (isFullscreen.value) registerAutoHideMounse()
 

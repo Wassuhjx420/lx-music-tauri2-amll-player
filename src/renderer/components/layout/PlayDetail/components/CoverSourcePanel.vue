@@ -2,18 +2,14 @@
   <section :class="$style.panel">
     <header :class="$style.header">
       <button type="button" :class="$style.headerButton" :aria-label="$t('cover_picker__back')" @click="$emit('back')">
-        <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" viewBox="0 0 451.847 451.847" space="preserve">
-          <use xlink:href="#icon-left" />
-        </svg>
+        <ChevronLeft :size="17" :stroke-width="2.1" aria-hidden="true" />
       </button>
       <div :class="$style.heading">
         <h2 :class="$style.title">{{ $t('cover_picker__title') }}</h2>
         <p :class="$style.current">{{ targetMusicInfo?.name || $t('lyric_source__no_song') }}<span v-if="targetMusicInfo?.singer">{{ targetMusicInfo.singer }}</span></p>
       </div>
       <button type="button" :class="$style.headerButton" :aria-label="$t('btn_close')" @click="$emit('close')">
-        <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" viewBox="0 0 24 24" space="preserve">
-          <use xlink:href="#icon-close" />
-        </svg>
+        <X :size="16" :stroke-width="2.1" aria-hidden="true" />
       </button>
     </header>
 
@@ -30,9 +26,9 @@
             :aria-label="$t('cover_picker__no_motion')"
             @click="selectNoMotion"
           >
-            <span :class="$style.emptyArtwork"><svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" viewBox="0 0 212.982 212.982" space="preserve"><use xlink:href="#icon-delete" /></svg></span>
+            <span :class="$style.emptyArtwork"><Ban :size="28" :stroke-width="1.7" aria-hidden="true" /></span>
             <span :class="$style.cardLabel">{{ $t('cover_picker__no_motion') }}</span>
-            <svg v-if="isNoMotionSelected" :class="$style.check" version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" viewBox="0 0 448 512" space="preserve"><use xlink:href="#icon-check-true" /></svg>
+            <span v-if="isNoMotionSelected" :class="$style.check" aria-hidden="true"><Check :size="12" :stroke-width="2.6" /></span>
           </button>
           <button
             v-for="cover in motionCovers"
@@ -45,7 +41,7 @@
             <img :class="$style.artwork" :src="cover.staticUrl" alt="" decoding="async">
             <span :class="$style.motionBadge">{{ $t('cover_picker__motion') }}</span>
             <span :class="$style.cardLabel">{{ cover.label }}</span>
-            <svg v-if="selectedOverride?.motionUrl == cover.motionUrl" :class="$style.check" version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" viewBox="0 0 448 512" space="preserve"><use xlink:href="#icon-check-true" /></svg>
+            <span v-if="selectedOverride?.motionUrl == cover.motionUrl" :class="$style.check" aria-hidden="true"><Check :size="12" :stroke-width="2.6" /></span>
           </button>
         </div>
         <p v-if="!isSearching && !motionCovers.length" :class="$style.empty">{{ $t('cover_picker__no_motion_found') }}</p>
@@ -61,9 +57,9 @@
             @click="selectSourceCover"
           >
             <img v-if="sourceCover" :class="$style.artwork" :src="sourceCover" alt="" decoding="async">
-            <span v-else :class="$style.emptyArtwork"><svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" viewBox="0 0 425.2 425.2" space="preserve"><use xlink:href="#icon-album" /></svg></span>
+            <span v-else :class="$style.emptyArtwork"><Disc3 :size="28" :stroke-width="1.7" aria-hidden="true" /></span>
             <span :class="$style.cardLabel">{{ $t('cover_picker__source_cover') }}</span>
-            <svg v-if="isSourceStaticSelected" :class="$style.check" version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" viewBox="0 0 448 512" space="preserve"><use xlink:href="#icon-check-true" /></svg>
+            <span v-if="isSourceStaticSelected" :class="$style.check" aria-hidden="true"><Check :size="12" :stroke-width="2.6" /></span>
           </button>
           <button
             v-for="cover in staticCovers"
@@ -75,7 +71,7 @@
           >
             <img :class="$style.artwork" :src="cover.staticUrl" alt="" decoding="async">
             <span :class="$style.cardLabel">{{ cover.label }}</span>
-            <svg v-if="selectedOverride?.staticUrl == cover.staticUrl && !selectedOverride?.motionUrl" :class="$style.check" version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" viewBox="0 0 448 512" space="preserve"><use xlink:href="#icon-check-true" /></svg>
+            <span v-if="selectedOverride?.staticUrl == cover.staticUrl && !selectedOverride?.motionUrl" :class="$style.check" aria-hidden="true"><Check :size="12" :stroke-width="2.6" /></span>
           </button>
         </div>
         <p v-if="!isSearching && !staticCovers.length && !sourceCover" :class="$style.empty">{{ $t('cover_picker__no_static_found') }}</p>
@@ -90,6 +86,7 @@
 
 <script>
 import { computed, ref, watch } from '@common/utils/vueTools'
+import { Ban, Check, ChevronLeft, Disc3, X } from '@lucide/vue'
 import { getPicPath } from '@renderer/core/music'
 import { resolveAppleMusicArtwork } from '@renderer/core/music/appleMusicArtwork'
 import {
@@ -124,6 +121,13 @@ const getPlayableMusicInfo = item => {
 }
 
 export default {
+  components: {
+    Ban,
+    Check,
+    ChevronLeft,
+    Disc3,
+    X,
+  },
   emits: ['back', 'close'],
   setup() {
     const motionCovers = ref([])
@@ -308,7 +312,9 @@ export default {
 
 .panel {
   width: min(840px, calc(100vw - 32px));
+  max-width: 100%;
   max-height: min(720px, calc(100vh - 48px));
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   color: var(--color-font);
@@ -330,15 +336,16 @@ export default {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 7px;
+  padding: 0;
   border: 0;
-  border-radius: 4px;
-  background: transparent;
+  border-radius: 50%;
+  background: var(--ym-surface);
   color: var(--color-font);
   cursor: pointer;
+  transition: background-color var(--motion-dur-fast-xs) var(--motion-ease-out);
 
-  svg { width: 100%; height: 100%; fill: currentColor; }
-  &:hover { background: var(--color-button-background-hover); }
+  svg { display: block; flex: none; }
+  &:hover { background: var(--ym-raised); }
 }
 
 .heading { min-width: 0; text-align: center; }
@@ -387,17 +394,17 @@ export default {
   min-width: 0;
   overflow: hidden;
   padding: 0;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: transparent;
+  border: 1.5px solid transparent;
+  border-radius: 12px;
+  background: var(--ym-surface);
   color: var(--color-font);
   cursor: pointer;
   text-align: left;
   transition: border-color @transition-fast, background-color @transition-fast;
 
-  &:hover { background: var(--color-button-background-hover); }
-  &:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
-  &.selected { border-color: var(--color-primary); }
+  &:hover { background: var(--ym-raised); }
+  &:focus-visible { outline: 2px solid var(--ym-ink); outline-offset: 2px; }
+  &.selected { border-color: var(--ym-ink, var(--color-primary)); }
 }
 
 .artwork, .emptyArtwork {
@@ -414,12 +421,11 @@ export default {
   justify-content: center;
   color: var(--color-font-label);
 
-  svg { width: 31%; height: 31%; fill: currentColor; opacity: .55; }
+  svg { display: block; opacity: 0.6; }
 }
 
 .noMotion .emptyArtwork {
   background: var(--color-button-background-hover);
-  svg { width: 35%; height: 35%; }
 }
 
 .cardLabel {
@@ -439,11 +445,12 @@ export default {
   position: absolute;
   top: 7px;
   left: 7px;
-  padding: 3px 5px;
-  border-radius: 4px;
-  background: rgba(0, 0, 0, .62);
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, .68);
   color: #fff;
-  font-size: 11px;
+  font-size: 10.5px;
+  font-weight: 600;
   line-height: 1;
 }
 
@@ -451,13 +458,14 @@ export default {
   position: absolute;
   top: 7px;
   right: 7px;
-  width: 18px;
-  height: 18px;
-  padding: 4px;
+  width: 20px;
+  height: 20px;
   border-radius: 50%;
-  background: var(--color-primary);
-  color: var(--color-primary-light-1000);
-  fill: currentColor;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--ym-ink, #fff);
+  color: var(--color-content-background, #101014);
 }
 
 .footer {

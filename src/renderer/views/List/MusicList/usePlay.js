@@ -1,11 +1,16 @@
 import { addTempPlayList } from '@renderer/store/player/action'
-import { playList } from '@renderer/core/player'
+import { playList, playListById } from '@renderer/core/player'
 
 export default ({ props, selectedList, list, removeAllSelect }) => {
   let clickTime = 0
   let clickIndex = -1
 
   const handlePlayMusic = (index) => {
+    const target = list.value[index]
+    if (target?.id) {
+      playListById(props.listId, target.id)
+      return
+    }
     playList(props.listId, index)
   }
 

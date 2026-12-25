@@ -1,6 +1,6 @@
 <template>
   <div :class="$style.container">
-    <div v-show="!props.listInfo.noItemLabel" ref="dom_list_ref" :class="$style.listContent" class="scroll">
+    <div v-show="!props.listInfo.noItemLabel" ref="dom_list_ref" v-scroll-edge-fade :class="$style.listContent" class="scroll">
       <slot name="header" />
       <slot name="grid-header" />
       <ul :class="$style.grid">
@@ -286,7 +286,7 @@ defineExpose({
 
 .pagination {
   text-align: center;
-  padding: 15px 0;
+  padding: 15px 0 110px;
 }
 
 .noitem {

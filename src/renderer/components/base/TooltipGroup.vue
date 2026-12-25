@@ -200,7 +200,7 @@ const scheduleShow = (trigger: HTMLElement) => {
     clearTimeout(showTimer)
     showTimer = null
   }
-  if (visible.value || !isMotionEnabled()) {
+  if (visible.value || props.delay <= 0) {
     showForTrigger(trigger)
     return
   }

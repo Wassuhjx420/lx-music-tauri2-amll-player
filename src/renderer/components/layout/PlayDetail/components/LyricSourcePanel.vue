@@ -11,14 +11,10 @@
       </div>
       <div :class="$style.headerActions">
         <button type="button" :class="$style.close" :aria-label="$t('cover_picker__title')" @click="$emit('open-cover')">
-          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" viewBox="0 0 425.2 425.2" space="preserve">
-            <use xlink:href="#icon-album" />
-          </svg>
+          <ImageIcon :size="16" :stroke-width="2" aria-hidden="true" />
         </button>
         <button type="button" :class="$style.close" :aria-label="$t('btn_close')" @click="$emit('close')">
-          <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" viewBox="0 0 24 24" space="preserve">
-            <use xlink:href="#icon-close" />
-          </svg>
+          <X :size="16" :stroke-width="2.1" aria-hidden="true" />
         </button>
       </div>
     </header>
@@ -83,6 +79,7 @@
 
 <script>
 import { computed, ref, watch, onBeforeUnmount } from '@common/utils/vueTools'
+import { Image as ImageIcon, X } from '@lucide/vue'
 import { formatPlayTime } from '@common/utils/common'
 import { getLyricInfo } from '@renderer/core/music'
 import { buildLyricInfo } from '@renderer/core/music/utils'
@@ -120,6 +117,10 @@ const getPlayableMusicInfo = item => {
 }
 
 export default {
+  components: {
+    ImageIcon,
+    X,
+  },
   emits: ['close', 'open-cover'],
   setup() {
     const queryName = ref('')
@@ -546,7 +547,9 @@ export default {
 
 .panel {
   width: min(760px, calc(100vw - 32px));
+  max-width: 100%;
   max-height: min(720px, calc(100vh - 48px));
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   color: var(--color-font);
@@ -585,23 +588,24 @@ export default {
 }
 
 .close {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   flex: none;
   display: flex;
   align-items: center;
   justify-content: center;
   border: none;
-  border-radius: 4px;
-  background: transparent;
+  border-radius: 50%;
+  background: var(--ym-surface);
   color: var(--color-font);
   cursor: pointer;
+  transition: background-color var(--motion-dur-fast-xs) var(--motion-ease-out);
 
-  svg { width: 16px; height: 16px; fill: currentColor; }
-  &:hover { background: var(--color-button-background-hover); }
+  svg { display: block; flex: none; }
+  &:hover { background: var(--ym-raised); }
 }
 
-.headerActions { display: flex; gap: 4px; }
+.headerActions { display: flex; gap: 6px; }
 
 .controls {
   display: grid;
@@ -711,8 +715,9 @@ export default {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 7px 8px;
-  border-radius: 4px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  transition: background-color var(--motion-dur-fast-xs) var(--motion-ease-out);
 
   &:hover, &.selected { background: var(--color-button-background-hover); }
 }

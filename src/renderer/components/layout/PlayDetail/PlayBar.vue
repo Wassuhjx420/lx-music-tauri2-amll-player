@@ -1,6 +1,6 @@
 <template>
   <div :class="$style.footerDock">
-    <base-tooltip-group placement="top" :offset="10">
+    <base-tooltip-group placement="top" :offset="10" :delay="600">
       <div :class="$style.segRow">
         <!-- Seg 1: Collapse PlayDetail -->
         <button
@@ -13,27 +13,54 @@
         </button>
 
         <!-- Seg 2: Wide Scrubber Pill -->
-        <div
-          ref="scrubberRef"
-          :class="[$style.seg, $style.scrubberSeg, { [$style.scrubDragging]: dragging }]"
-          role="slider"
-          :aria-valuemin="0"
-          :aria-valuemax="100"
-          :aria-valuenow="Math.round(displayProgress * 100)"
-          :data-tooltip="status || undefined"
-        >
+        <div :class="$style.scrubberWrap">
           <div
-            :class="[$style.scrubberFill, { [$style.barTransition]: isActiveTransition && !dragging }]"
-            :style="{ transform: `scaleX(${displayProgress})` }"
-            @transitionend="handleTransitionEnd"
-          />
-          <div :class="$style.scrubberTimes">
-            <span :class="$style.timeText">
-              <common-odometer-number :value="nowPlayTimeStr" :instant="dragging" />
-            </span>
-            <span :class="$style.timeText">
-              <common-odometer-number :value="maxPlayTimeStr" />
-            </span>
+            ref="scrubberRef"
+            :class="[$style.seg, $style.scrubberSeg, { [$style.scrubDragging]: dragging }]"
+            role="slider"
+            :aria-valuemin="0"
+            :aria-valuemax="100"
+            :aria-valuenow="Math.round(displayProgress * 100)"
+            :data-tooltip="status || undefined"
+            ignore-tip
+            @pointermove="handleScrubPointerMove"
+            @pointerleave="handleScrubPointerLeave"
+          >
+            <div
+              v-if="ghostFillStyle"
+              :class="$style.hoverGhostFill"
+              :style="ghostFillStyle"
+            />
+            <div
+              :class="[$style.scrubberFill, { [$style.barTransition]: isActiveTransition && !dragging }]"
+              :style="{ transform: `scaleX(${displayProgress})` }"
+              @transitionend="handleTransitionEnd"
+            />
+            <div
+              v-if="dragging"
+              :class="[$style.scrubHairline, $style.scrubHairlineDrag]"
+              :style="{ transform: `translate3d(${dragX - 1}px, 0, 0)` }"
+            />
+            <div
+              v-else-if="showHoverPreview"
+              :class="$style.scrubHairline"
+              :style="{ transform: `translate3d(${hoverX - 1}px, 0, 0)` }"
+            />
+            <div :class="$style.scrubberTimes">
+              <span :class="$style.timeText">
+                <common-odometer-number :value="displayedElapsedStr" :instant="dragging" />
+              </span>
+              <span :class="$style.timeText">
+                <common-odometer-number :value="maxPlayTimeStr" />
+              </span>
+            </div>
+          </div>
+          <div
+            :class="[$style.hoverBubble, { [$style.hoverBubbleVisible]: showHoverPreview }]"
+            :style="hoverBubbleStyle"
+            aria-hidden="true"
+          >
+            {{ hoverTimeStr }}
           </div>
         </div>
 
@@ -123,109 +150,143 @@
           <common-like-heart ref="heartRef" :loved="isLoved" :size="19" />
         </button>
 
-        <!-- Seg 6: More Player Tools Popup -->
-        <material-popup-btn ref="toolsPopupRef" :class="$style.toolsWrap">
+        <!-- Seg 6: More Player Tools -->
+        <div ref="toolsWrapRef" :class="$style.toolsWrap">
           <button
             type="button"
-            :class="[$style.seg, $style.iconPill]"
+            :class="[$style.seg, $style.iconPill, { [$style.activePill]: toolsOpen }]"
+            :aria-expanded="toolsOpen"
             :aria-label="$t('play_detail__more_controls')"
+            @click.stop="toggleToolsPopover"
           >
             <SlidersHorizontal :size="18" :stroke-width="2" aria-hidden="true" />
+            <span :class="[$style.dot, { [$style.dotVisible]: toolsOpen }]" aria-hidden="true" />
           </button>
-          <template #content>
-            <div :class="$style.toolsPanel">
-              <div :class="$style.quickChipRow">
+
+          <transition
+            :enter-active-class="$style.toolsPopEnterActive"
+            :enter-from-class="$style.toolsPopHidden"
+            :leave-active-class="$style.toolsPopLeaveActive"
+            :leave-to-class="$style.toolsPopHidden"
+          >
+            <div
+              v-if="toolsOpen"
+              :class="$style.toolsPopover"
+              role="dialog"
+              aria-label="播放控制"
+              ignore-tip
+              @click.stop
+            >
+              <div :class="$style.tileGrid">
                 <button
                   type="button"
-                  :class="$style.chipBtn"
+                  :class="$style.tileBtn"
                   :disabled="!playMusicInfo.musicInfo"
+                  ignore-tip
                   @click="handleOpenLyricSource"
                 >
-                  <FileText :size="14" :stroke-width="2" aria-hidden="true" />
+                  <FileText :size="18" :stroke-width="1.9" aria-hidden="true" />
                   <span>{{ $t('play_detail__tool_lyric') }}</span>
                 </button>
                 <button
                   type="button"
-                  :class="$style.chipBtn"
-                  :disabled="!playMusicInfo.musicInfo"
-                  @click="handleOpenCoverSource"
-                >
-                  <ImageIcon :size="14" :stroke-width="2" aria-hidden="true" />
-                  <span>{{ $t('play_detail__tool_cover') }}</span>
-                </button>
-                <button
-                  type="button"
-                  :class="$style.chipBtn"
+                  :class="$style.tileBtn"
+                  ignore-tip
                   @click="handleOpenSoundEffect"
                 >
-                  <SlidersHorizontal :size="14" :stroke-width="2" aria-hidden="true" />
+                  <AudioLines :size="18" :stroke-width="1.9" aria-hidden="true" />
                   <span>{{ $t('play_detail__tool_fx') }}</span>
                 </button>
                 <button
                   type="button"
-                  :class="$style.chipBtn"
+                  :class="$style.tileBtn"
                   :disabled="!playMusicInfo.musicInfo"
+                  ignore-tip
                   @click="handleOpenAddMusic"
                 >
-                  <ListPlus :size="14" :stroke-width="2" aria-hidden="true" />
+                  <ListPlus :size="18" :stroke-width="1.9" aria-hidden="true" />
                   <span>{{ $t('play_detail__tool_collect') }}</span>
                 </button>
               </div>
 
-              <div :class="$style.toggleRow">
-                <button
-                  type="button"
-                  :class="[$style.togglePill, { [$style.toggleActive]: appSetting['player.audioVisualization'] }]"
-                  @click="toggleAudioVisualization"
-                >
-                  <span>{{ $t('play_detail__tool_visualizer') }}</span>
-                </button>
-              </div>
+              <div :class="$style.panelDivider" aria-hidden="true" />
 
-              <div :class="$style.sliderGroup">
-                <div :class="$style.sliderHeader">
-                  <span>{{ $t('lyric_menu__lrc_size', { size: fontSize }) }}</span>
-                  <button
-                    type="button"
-                    :class="$style.miniResetBtn"
-                    :disabled="fontSize == 100"
-                    @click.stop="setPlayDetailLyricFont(100)"
-                  >{{ $t('lyric_menu__size_reset') }}</button>
+              <div :class="$style.sliderSection">
+                <div :class="$style.sliderGroup">
+                  <div :class="$style.sliderHeader">
+                    <span :class="$style.sliderTitle">歌词字号</span>
+                    <div :class="$style.sliderValueGroup">
+                      <button
+                        v-if="fontSize !== 100"
+                        type="button"
+                        :class="$style.resetIconBtn"
+                        :aria-label="$t('lyric_menu__size_reset')"
+                        @click.stop="setPlayDetailLyricFont(100)"
+                      >
+                        <RotateCcw :size="12" :stroke-width="2.2" aria-hidden="true" />
+                      </button>
+                      <span :class="$style.sliderValue">{{ fontSize }}%</span>
+                    </div>
+                  </div>
+                  <div
+                    ref="fontSliderRef"
+                    :class="[$style.pillSlider, { [$style.pillSliderDragging]: fontDragging }]"
+                    role="slider"
+                    tabindex="0"
+                    ignore-tip
+                    aria-label="歌词字号"
+                    :aria-valuemin="70"
+                    :aria-valuemax="200"
+                    :aria-valuenow="fontSize"
+                    @keydown="handleFontSliderKeydown"
+                  >
+                    <div
+                      :class="[$style.pillSliderFill, { [$style.pillSliderFillSmooth]: !fontDragging }]"
+                      :style="{ transform: `scaleX(${fontRatio})` }"
+                    />
+                  </div>
                 </div>
-                <base-slider-bar
-                  :class="$style.slider"
-                  :value="fontSize"
-                  :min="70"
-                  :max="200"
-                  :step="5"
-                  @change="handleFontSizeChange"
-                />
-              </div>
 
-              <div :class="$style.sliderGroup">
-                <div :class="$style.sliderHeader">
-                  <span>
-                    {{ $t('player__playback_rate') }}
-                    <common-odometer-number :value="playbackRate.toFixed(2)" :overshoot="true" />x
-                  </span>
-                  <button
-                    type="button"
-                    :class="$style.miniResetBtn"
-                    :disabled="playbackRate == 1"
-                    @click.stop="handleUpdatePlaybackRate(100)"
-                  >{{ $t('player__playback_rate_reset_btn') }}</button>
+                <div :class="$style.sliderGroup">
+                  <div :class="$style.sliderHeader">
+                    <span :class="$style.sliderTitle">播放倍速</span>
+                    <div :class="$style.sliderValueGroup">
+                      <button
+                        v-if="playbackRate !== 1"
+                        type="button"
+                        :class="$style.resetIconBtn"
+                        :aria-label="$t('player__playback_rate_reset_btn')"
+                        @click.stop="handleUpdatePlaybackRate(100)"
+                      >
+                        <RotateCcw :size="12" :stroke-width="2.2" aria-hidden="true" />
+                      </button>
+                      <span :class="$style.sliderValue">
+                        <common-odometer-number :value="playbackRate.toFixed(2)" :instant="rateDragging" />x
+                      </span>
+                    </div>
+                  </div>
+                  <div
+                    ref="rateSliderRef"
+                    :class="[$style.pillSlider, { [$style.pillSliderDragging]: rateDragging }]"
+                    role="slider"
+                    tabindex="0"
+                    ignore-tip
+                    aria-label="播放倍速"
+                    :aria-valuemin="50"
+                    :aria-valuemax="200"
+                    :aria-valuenow="Math.round(playbackRate * 100)"
+                    @keydown="handleRateSliderKeydown"
+                  >
+                    <div
+                      :class="[$style.pillSliderFill, { [$style.pillSliderFillSmooth]: !rateDragging }]"
+                      :style="{ transform: `scaleX(${rateRatio})` }"
+                    />
+                  </div>
                 </div>
-                <base-slider-bar
-                  :class="$style.slider"
-                  :value="playbackRate * 100"
-                  :min="50"
-                  :max="200"
-                  @change="handleUpdatePlaybackRate"
-                />
               </div>
             </div>
-          </template>
-        </material-popup-btn>
+          </transition>
+        </div>
 
         <!-- Seg 7: Volume Pill -->
         <common-volume-btn :pill="true" :on-cover="true" />
@@ -251,35 +312,34 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from '@common/utils/vueTools'
 import {
+  AudioLines,
   ChevronDown,
   FileText,
-  Image as ImageIcon,
   ListMusic,
   ListPlus,
   Pause,
   Play,
+  RotateCcw,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
 } from '@lucide/vue'
-import { useI18n } from '@renderer/plugins/i18n'
-import { dialog } from '@renderer/plugins/Dialog'
-import { setMediaDeviceId } from '@renderer/plugins/player'
+import { formatPlayTime2 } from '@common/utils/common'
 import { collectMusic, playNext, playPrev, togglePlay, uncollectMusic } from '@renderer/core/player'
-import { status, isPlay, playMusicInfo } from '@renderer/store/player/state'
+import { isShowPlayerDetail, status, isPlay, playMusicInfo } from '@renderer/store/player/state'
 import { setShowPlayerDetail } from '@renderer/store/player/action'
 import { playProgress } from '@renderer/store/player/playProgress'
 import { playbackRate } from '@renderer/store/player/playbackRate'
 import { loveList } from '@renderer/store/list/state'
 import { checkListExistMusic } from '@renderer/store/list/action'
+import { isPendingUnlike } from '@renderer/store/library/pendingUnlike'
+import { showToast } from '@renderer/utils/toast'
 import {
   appSetting,
-  saveMediaDeviceId,
-  setEnableAudioVisualization,
   setPlayDetailLyricFont,
 } from '@renderer/store/setting'
 import usePlayProgress from '@renderer/utils/compositions/usePlayProgress'
-import { openCoverSourceModal, openLyricSourceModal } from '@renderer/utils/sourceModal'
+import { openLyricSourceModal } from '@renderer/utils/sourceModal'
 import { bindDrag } from '@renderer/utils/springMotion'
 
 defineProps({
@@ -291,14 +351,24 @@ defineProps({
 
 defineEmits(['toggle-queue'])
 
-const t = useI18n()
-
 const scrubberRef = ref(null)
-const toolsPopupRef = ref(null)
+const toolsWrapRef = ref(null)
+const fontSliderRef = ref(null)
+const rateSliderRef = ref(null)
 const soundEffectRef = ref(null)
 const heartRef = ref(null)
+const toolsOpen = ref(false)
+const fontDragging = ref(false)
+const rateDragging = ref(false)
 const isShowAddMusicTo = ref(false)
-const isLoved = ref(false)
+const inLoveList = ref(false)
+const currentTrackId = computed(() => {
+  const info = playMusicInfo.musicInfo
+  if (!info) return ''
+  return 'progress' in info ? info.metadata.musicInfo.id : info.id
+})
+const isLoved = computed(() => inLoveList.value && !isPendingUnlike(currentTrackId.value))
+let loveSyncSeq = 0
 const pressedBtn = ref(null)
 
 const onPressDown = (key) => {
@@ -310,6 +380,8 @@ const onPressEnd = () => {
 const dragging = ref(false)
 const dragProgress = ref(0)
 let disposeScrubDrag = null
+let disposeFontDrag = null
+let disposeRateDrag = null
 
 const {
   nowPlayTimeStr,
@@ -324,12 +396,65 @@ const displayProgress = computed(() => {
   return Math.min(1, Math.max(0, val))
 })
 
+const scrubberWidth = ref(0)
+const hoverRatio = ref(null)
+
+const hoverX = computed(() => (hoverRatio.value ?? 0) * scrubberWidth.value)
+const dragX = computed(() => dragProgress.value * scrubberWidth.value)
+const showHoverPreview = computed(() =>
+  hoverRatio.value !== null && !dragging.value && playProgress.maxPlayTime > 0,
+)
+const hoverTimeStr = computed(() =>
+  formatPlayTime2((hoverRatio.value ?? 0) * playProgress.maxPlayTime),
+)
+const hoverBubbleX = computed(() => {
+  const max = Math.max(26, scrubberWidth.value - 26)
+  return Math.min(max, Math.max(26, hoverX.value))
+})
+const hoverBubbleStyle = computed(() => ({
+  transform: `translate3d(${hoverBubbleX.value}px, 0, 0) translateX(-50%)`,
+}))
+const ghostFillStyle = computed(() => {
+  if (!showHoverPreview.value) return null
+  const hover = hoverRatio.value ?? 0
+  const current = displayProgress.value
+  if (hover <= current) return null
+  return {
+    left: `${current * 100}%`,
+    width: `${(hover - current) * 100}%`,
+  }
+})
+const displayedElapsedStr = computed(() =>
+  dragging.value && playProgress.maxPlayTime > 0
+    ? formatPlayTime2(dragProgress.value * playProgress.maxPlayTime)
+    : nowPlayTimeStr.value,
+)
+
+const updateScrubberWidth = () => {
+  const el = scrubberRef.value
+  if (!el) return
+  scrubberWidth.value = el.getBoundingClientRect().width
+}
+
 const computeRatio = (clientX) => {
   const el = scrubberRef.value
   if (!el) return 0
   const rect = el.getBoundingClientRect()
   if (rect.width <= 0) return 0
   return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
+}
+
+const handleScrubPointerMove = (event) => {
+  const el = scrubberRef.value
+  if (!el || dragging.value) return
+  const rect = el.getBoundingClientRect()
+  scrubberWidth.value = rect.width
+  if (rect.width <= 0) return
+  hoverRatio.value = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width))
+}
+
+const handleScrubPointerLeave = () => {
+  hoverRatio.value = null
 }
 
 onMounted(() => {
@@ -339,10 +464,13 @@ onMounted(() => {
     focusOnStart: false,
     enabled: () => playProgress.maxPlayTime > 0,
     start(event) {
+      updateScrubberWidth()
+      hoverRatio.value = null
       dragging.value = true
       dragProgress.value = computeRatio(event.clientX)
     },
     move(event) {
+      updateScrubberWidth()
       dragProgress.value = computeRatio(event.clientX)
     },
     end(_, info) {
@@ -356,13 +484,15 @@ onMounted(() => {
 })
 
 const syncLoveStatus = async() => {
-  const info = playMusicInfo.musicInfo
-  if (!info) {
-    isLoved.value = false
+  const seq = ++loveSyncSeq
+  const id = currentTrackId.value
+  if (!id) {
+    inLoveList.value = false
     return
   }
-  const id = 'progress' in info ? info.metadata.musicInfo.id : info.id
-  isLoved.value = await checkListExistMusic(loveList.id, id)
+  const exists = await checkListExistMusic(loveList.id, id)
+  if (seq !== loveSyncSeq) return
+  inLoveList.value = exists
 }
 
 const handleListUpdate = (listIds) => {
@@ -371,28 +501,64 @@ const handleListUpdate = (listIds) => {
   }
 }
 
-watch(() => playMusicInfo.musicInfo, () => {
+watch(currentTrackId, () => {
   void syncLoveStatus()
 }, { immediate: true })
 
+const handleWindowPointerDown = (event) => {
+  if (!toolsOpen.value) return
+  if (toolsWrapRef.value?.contains(event.target)) return
+  toolsOpen.value = false
+}
+
+const handleWindowKeyDown = (event) => {
+  if (!toolsOpen.value) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    event.stopImmediatePropagation()
+    toolsOpen.value = false
+  }
+}
+
+const handleExternalPopupOpen = () => {
+  toolsOpen.value = false
+}
+
+watch(isShowPlayerDetail, (show) => {
+  if (!show) toolsOpen.value = false
+})
+
 window.app_event.on('myListUpdate', handleListUpdate)
+window.addEventListener('pointerdown', handleWindowPointerDown, true)
+window.addEventListener('keydown', handleWindowKeyDown, true)
+window.addEventListener('lx:popup-open', handleExternalPopupOpen)
 
 onBeforeUnmount(() => {
   disposeScrubDrag?.()
   disposeScrubDrag = null
+  disposeFontDrag?.()
+  disposeFontDrag = null
+  disposeRateDrag?.()
+  disposeRateDrag = null
   window.app_event.off('myListUpdate', handleListUpdate)
+  window.removeEventListener('pointerdown', handleWindowPointerDown, true)
+  window.removeEventListener('keydown', handleWindowKeyDown, true)
+  window.removeEventListener('lx:popup-open', handleExternalPopupOpen)
 })
 
 const toggleLove = () => {
   if (!playMusicInfo.musicInfo) return
   if (isLoved.value) {
-    isLoved.value = false
     heartRef.value?.playBurst(false)
     uncollectMusic()
+    showToast('已取消喜欢')
   } else {
-    isLoved.value = true
+    const wasPending = isPendingUnlike(currentTrackId.value)
     heartRef.value?.playBurst(true)
     collectMusic()
+    inLoveList.value = true
+    showToast(wasPending ? '已重新喜欢' : '已添加到我喜欢的音乐')
   }
 }
 
@@ -400,49 +566,133 @@ const hideDetail = () => {
   setShowPlayerDetail(false)
 }
 
+const FONT_MIN = 70
+const FONT_MAX = 200
+const FONT_STEP = 5
+const RATE_MIN = 50
+const RATE_MAX = 200
+
 const fontSize = computed(() => appSetting['playDetail.style.fontSize'])
+const fontRatio = computed(() => {
+  return Math.min(1, Math.max(0, (fontSize.value - FONT_MIN) / (FONT_MAX - FONT_MIN)))
+})
+const rateRatio = computed(() => {
+  return Math.min(1, Math.max(0, (playbackRate.value * 100 - RATE_MIN) / (RATE_MAX - RATE_MIN)))
+})
 
 const handleFontSizeChange = (value) => {
-  setPlayDetailLyricFont(Math.min(200, Math.max(70, Math.round(value))))
+  const snapped = Math.round(value / FONT_STEP) * FONT_STEP
+  setPlayDetailLyricFont(Math.min(FONT_MAX, Math.max(FONT_MIN, snapped)))
 }
 
 const handleUpdatePlaybackRate = (val) => {
-  window.app_event.setPlaybackRate(Math.round(val) / 100)
+  const clamped = Math.min(RATE_MAX, Math.max(RATE_MIN, Math.round(val)))
+  window.app_event.setPlaybackRate(clamped / 100)
 }
 
-const hasTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
-const toggleAudioVisualization = async() => {
-  const newSetting = !appSetting['player.audioVisualization']
-  if (!hasTauri && newSetting && appSetting['player.mediaDeviceId'] != 'default') {
-    const confirm = await dialog.confirm({
-      message: t('setting__player_audio_visualization_tip'),
-      cancelButtonText: t('cancel_button_text'),
-      confirmButtonText: t('confirm_button_text'),
+const ratioFromEl = (el, clientX) => {
+  if (!el) return 0
+  const rect = el.getBoundingClientRect()
+  if (rect.width <= 0) return 0
+  return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
+}
+
+const bindPanelSliders = () => {
+  disposeFontDrag?.()
+  disposeFontDrag = null
+  disposeRateDrag?.()
+  disposeRateDrag = null
+
+  if (fontSliderRef.value) {
+    const el = fontSliderRef.value
+    disposeFontDrag = bindDrag(el, {
+      axis: 'x',
+      focusOnStart: false,
+      start(event) {
+        fontDragging.value = true
+        handleFontSizeChange(FONT_MIN + ratioFromEl(el, event.clientX) * (FONT_MAX - FONT_MIN))
+      },
+      move(event) {
+        handleFontSizeChange(FONT_MIN + ratioFromEl(el, event.clientX) * (FONT_MAX - FONT_MIN))
+      },
+      end() {
+        fontDragging.value = false
+      },
     })
-    if (!confirm) return
-    await setMediaDeviceId('default').catch(_ => _)
-    saveMediaDeviceId('default')
   }
-  setEnableAudioVisualization(newSetting)
+
+  if (rateSliderRef.value) {
+    const el = rateSliderRef.value
+    disposeRateDrag = bindDrag(el, {
+      axis: 'x',
+      focusOnStart: false,
+      start(event) {
+        rateDragging.value = true
+        handleUpdatePlaybackRate(RATE_MIN + ratioFromEl(el, event.clientX) * (RATE_MAX - RATE_MIN))
+      },
+      move(event) {
+        handleUpdatePlaybackRate(RATE_MIN + ratioFromEl(el, event.clientX) * (RATE_MAX - RATE_MIN))
+      },
+      end() {
+        rateDragging.value = false
+      },
+    })
+  }
+}
+
+watch([toolsOpen, fontSliderRef, rateSliderRef], () => {
+  if (toolsOpen.value) {
+    bindPanelSliders()
+  } else {
+    disposeFontDrag?.()
+    disposeFontDrag = null
+    disposeRateDrag?.()
+    disposeRateDrag = null
+    fontDragging.value = false
+    rateDragging.value = false
+  }
+}, { flush: 'post' })
+
+const handleFontSliderKeydown = (event) => {
+  if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    handleFontSizeChange(fontSize.value + FONT_STEP)
+  } else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
+    event.preventDefault()
+    handleFontSizeChange(fontSize.value - FONT_STEP)
+  }
+}
+
+const handleRateSliderKeydown = (event) => {
+  if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    handleUpdatePlaybackRate(Math.round(playbackRate.value * 100) + 5)
+  } else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
+    event.preventDefault()
+    handleUpdatePlaybackRate(Math.round(playbackRate.value * 100) - 5)
+  }
+}
+
+const toggleToolsPopover = () => {
+  const next = !toolsOpen.value
+  if (next) {
+    window.dispatchEvent(new CustomEvent('lx:popup-open'))
+  }
+  toolsOpen.value = next
 }
 
 const handleOpenLyricSource = () => {
-  toolsPopupRef.value?.hide?.()
+  toolsOpen.value = false
   openLyricSourceModal()
 }
 
-const handleOpenCoverSource = () => {
-  toolsPopupRef.value?.hide?.()
-  openCoverSourceModal()
-}
-
 const handleOpenSoundEffect = () => {
-  toolsPopupRef.value?.hide?.()
+  toolsOpen.value = false
   soundEffectRef.value?.open?.()
 }
 
 const handleOpenAddMusic = () => {
-  toolsPopupRef.value?.hide?.()
+  toolsOpen.value = false
   if (playMusicInfo.musicInfo) isShowAddMusicTo.value = true
 }
 </script>
@@ -542,18 +792,24 @@ const handleOpenAddMusic = () => {
   }
 }
 
+.scrubberWrap {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 160px;
+  height: var(--ym-dock-height);
+}
+
 .scrubberSeg {
   position: relative;
-  flex: 1 1 auto;
-  width: auto;
-  min-width: 140px;
+  width: 100%;
+  height: 100%;
   overflow: hidden;
   cursor: pointer;
   display: flex;
   align-items: center;
   user-select: none;
   touch-action: pan-y;
-  transition: background-color 150ms ease, transform var(--motion-dur-instant) var(--motion-ease-press);
+  transition: background-color 150ms ease;
 
   &:hover .scrubberFill,
   &.scrubDragging .scrubberFill {
@@ -562,8 +818,62 @@ const handleOpenAddMusic = () => {
 
   &.scrubDragging {
     cursor: grabbing;
-    transform: scaleY(0.975);
   }
+}
+
+.hoverGhostFill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background-color: rgba(255, 255, 255, 0.1);
+  pointer-events: none;
+}
+
+.scrubHairline {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  width: 2px;
+  background-color: rgba(255, 255, 255, 0.92);
+  pointer-events: none;
+  will-change: transform;
+}
+
+.scrubHairlineDrag {
+  top: 10px;
+  bottom: 10px;
+  border-radius: 1px;
+  background-color: #ffffff;
+}
+
+.hoverBubble {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  z-index: 6;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background-color: rgba(24, 24, 28, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  .mixin-tabular-nums();
+  will-change: opacity, transform;
+  transition: opacity 150ms ease;
+}
+
+.hoverBubbleVisible {
+  opacity: 1;
+}
+
+:global(:root.disableAnimation) .hoverBubble {
+  transition: none;
 }
 
 .scrubberFill {
@@ -721,120 +1031,224 @@ const handleOpenAddMusic = () => {
 }
 
 .toolsWrap {
+  position: relative;
   flex: none;
   height: var(--ym-dock-height);
   display: inline-flex;
   align-items: center;
 }
 
-.toolsPanel {
-  width: 248px;
-  padding: 4px;
+.toolsPopover {
+  position: absolute;
+  bottom: calc(100% + 12px);
+  right: -102px;
+  z-index: 40;
+  width: 260px;
+  padding: 14px;
+  box-sizing: border-box;
+  border-radius: 20px;
+  background-color: rgba(24, 24, 28, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.24);
+  color: rgba(255, 255, 255, 0.92);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
+  user-select: none;
 }
 
-.quickChipRow {
+.toolsPopEnterActive {
+  transition: opacity var(--motion-dur-quick) var(--motion-ease-out-cubic);
+}
+
+.toolsPopLeaveActive {
+  pointer-events: none;
+  transition: opacity var(--motion-dur-micro) var(--motion-ease-exit);
+}
+
+.toolsPopHidden {
+  opacity: 0;
+}
+
+:global(:root.disableAnimation) .toolsPopEnterActive,
+:global(:root.disableAnimation) .toolsPopLeaveActive {
+  transition: none;
+}
+
+.tileGrid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
 }
 
-.chipBtn {
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 10px;
-  border: 1px solid var(--ym-line);
-  background: var(--ym-surface);
-  color: var(--ym-ink);
+.tileBtn {
+  height: 60px;
+  padding: 8px 6px;
+  border: none;
+  border-radius: 14px;
+  background-color: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.9);
   font-size: 12px;
   font-weight: 600;
-  display: inline-flex;
+  line-height: 1.2;
+  display: flex;
+  flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
+  outline: none;
+  transition:
+    background-color var(--motion-dur-fast-xs) var(--motion-ease-out),
+    color var(--motion-dur-fast-xs) var(--motion-ease-out);
 
-  &:hover:not(:disabled) {
-    background: var(--ym-raised);
-  }
-
-  &:disabled {
-    opacity: 0.4;
-    cursor: default;
+  svg {
+    display: block;
+    flex: none;
   }
 
   span {
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+
+  &:hover:not(:disabled) {
+    background-color: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+  }
+
+  &:active:not(:disabled) {
+    background-color: rgba(255, 255, 255, 0.22);
+  }
+
+  &:disabled {
+    opacity: 0.36;
+    cursor: default;
+  }
 }
 
-.toggleRow {
+.panelDivider {
+  height: 1px;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.sliderSection {
   display: flex;
-  gap: 6px;
-}
-
-.togglePill {
-  flex: 1 1 0;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 10px;
-  border: 1px solid var(--ym-line);
-  background: transparent;
-  color: var(--ym-muted);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
-
-  &:hover {
-    color: var(--ym-ink);
-    background: var(--ym-glass-surface);
-  }
-
-  &.toggleActive {
-    background: var(--color-primary-alpha-900);
-    border-color: var(--color-primary-alpha-600);
-    color: var(--color-primary);
-  }
+  flex-direction: column;
+  gap: 14px;
 }
 
 .sliderGroup {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .sliderHeader {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: 12px;
-  color: var(--ym-muted);
+  line-height: 1;
 }
 
-.miniResetBtn {
-  padding: 2px 7px;
-  border-radius: 6px;
-  border: none;
-  background: var(--ym-surface);
-  color: var(--color-primary);
-  font-size: 11px;
+.sliderTitle {
   font-weight: 600;
-  cursor: pointer;
+  color: rgba(255, 255, 255, 0.64);
+}
 
-  &:disabled {
-    opacity: 0.4;
-    color: var(--ym-muted);
-    cursor: default;
+.sliderValueGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sliderValue {
+  font-size: 12px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.94);
+  .mixin-tabular-nums();
+}
+
+.resetIconBtn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background-color: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.78);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  outline: none;
+  transition:
+    background-color var(--motion-dur-fast-xs) var(--motion-ease-out),
+    color var(--motion-dur-fast-xs) var(--motion-ease-out);
+
+  &:hover {
+    background-color: rgba(255, 255, 255, 0.2);
+    color: #ffffff;
   }
 }
 
-.slider {
+.pillSlider {
+  position: relative;
   width: 100%;
+  height: 12px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+  cursor: pointer;
+  touch-action: none;
+  outline: none;
+  transition: background-color var(--motion-dur-fast-xs) var(--motion-ease-out);
+
+  &:hover,
+  &.pillSliderDragging {
+    background-color: rgba(255, 255, 255, 0.2);
+
+    .pillSliderFill {
+      background-color: #ffffff;
+    }
+  }
+
+  &.pillSliderDragging {
+    cursor: grabbing;
+  }
+
+  &:focus-visible {
+    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.36);
+  }
+}
+
+.pillSliderFill {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  transform-origin: left center;
+  background-color: rgba(255, 255, 255, 0.88);
+  pointer-events: none;
+  transition: background-color var(--motion-dur-fast-xs) var(--motion-ease-out);
+}
+
+.pillSliderFillSmooth {
+  transition:
+    transform var(--motion-dur-micro) var(--motion-ease-out),
+    background-color var(--motion-dur-fast-xs) var(--motion-ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toolsPopEnterActive,
+  .toolsPopLeaveActive,
+  .pillSliderFillSmooth,
+  .hoverBubble {
+    transition: none;
+  }
 }
 
 @media (max-width: 780px) {
@@ -851,7 +1265,10 @@ const handleOpenAddMusic = () => {
   .iconPill {
     width: 46px;
   }
-  .scrubberSeg {
+  .toolsPopover {
+    right: -96px;
+  }
+  .scrubberWrap {
     min-width: 90px;
   }
   .transportSeg {

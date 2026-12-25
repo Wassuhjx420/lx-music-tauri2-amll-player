@@ -1,6 +1,6 @@
 <template>
   <header :class="$style.header">
-    <nav :class="$style.leftNav" role="tablist" aria-label="音乐库分类">
+    <nav :class="$style.leftNav" role="tablist" aria-label="音乐库分类" ignore-tip>
       <button
         v-for="tab in PRIMARY_TABS"
         :key="tab.id"
@@ -24,6 +24,7 @@
         :class="$style.rightTabs"
         role="tablist"
         aria-label="排序与筛选"
+        ignore-tip
       >
         <div
           v-show="underlineVisible"
@@ -42,9 +43,6 @@
           @click="emit('select-right-tab', rt.id)"
         >
           <span>{{ rt.label }}</span>
-          <span v-if="activeRightTab === rt.id && rt.sortDir" :class="$style.dirHint" aria-hidden="true">
-            {{ rt.sortDir === 'asc' ? '↑' : '↓' }}
-          </span>
         </button>
       </div>
 
@@ -52,8 +50,7 @@
         type="button"
         :class="[$style.coverFlowBtn, { [$style.coverFlowActive]: coverFlowActive }]"
         :aria-pressed="coverFlowActive"
-        :title="coverFlowActive ? '退出 CoverFlow' : 'CoverFlow'"
-        aria-label="CoverFlow"
+        :aria-label="coverFlowActive ? '退出 CoverFlow' : 'CoverFlow'"
         @click="emit('toggle-coverflow')"
       >
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -73,7 +70,6 @@ import { useSlidingIndicator } from '@renderer/utils/compositions/useSlidingIndi
 export interface LibraryRightTab {
   id: string
   label: string
-  sortDir?: 'asc' | 'desc' | null
 }
 
 const PRIMARY_TABS: ReadonlyArray<{ id: LX.Library.LibraryTabId, label: string }> = [
@@ -111,7 +107,7 @@ const {
   () => props.activeRightTab || '',
   {
     mode: 'underline',
-    watchSource: () => `${props.activeTab}:${props.rightTabs.map((t: LibraryRightTab) => t.id).join(',')}`,
+    watchSource: () => `${props.activeTab}:${props.rightTabs.map((t: LibraryRightTab) => `${t.id}:${t.label}`).join(',')}`,
   },
 )
 </script>
@@ -228,11 +224,6 @@ const {
   &.rightTabActive {
     opacity: 1;
   }
-}
-
-.dirHint {
-  font-size: 11px;
-  opacity: 0.8;
 }
 
 .coverFlowBtn {

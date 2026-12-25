@@ -3,6 +3,7 @@
     <div
       v-if="artists.length"
       ref="scrollRef"
+      v-scroll-edge-fade
       class="scroll"
       :class="$style.scrollArea"
       @scroll.passive="handleScroll"
@@ -133,7 +134,7 @@ const totalRows = computed(() => {
 
 const totalHeight = computed(() => {
   if (!totalRows.value) return 0
-  return TOP_PADDING + totalRows.value * ROW_STEP + 64 + 96
+  return TOP_PADDING + totalRows.value * ROW_STEP + 64 + 110
 })
 
 const visibleNodes = computed(() => {

@@ -313,7 +313,7 @@ export default {
 
   &.active,
   &[data-state='active'] {
-    color: var(--color-primary);
+    color: var(--ym-ink);
     cursor: default;
     font-weight: 600;
   }

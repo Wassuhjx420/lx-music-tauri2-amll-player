@@ -5,6 +5,7 @@
       <button
         type="button"
         :class="[$style.btn, $style.close]"
+        ignore-tip
         :aria-label="$t('close')"
         @click="close"
       >
@@ -18,6 +19,7 @@
         type="button"
         :class="[$style.btn, $style.max, { [$style.disabled]: isFullscreen }]"
         :disabled="isFullscreen"
+        ignore-tip
         :aria-label="isMax ? $t('restore') : $t('max')"
         @click="max"
       >
@@ -33,6 +35,7 @@
       <button
         type="button"
         :class="[$style.btn, $style.min]"
+        ignore-tip
         :aria-label="$t('min')"
         @click="min"
       >
@@ -45,6 +48,7 @@
       <button
         type="button"
         :class="[$style.btn, $style.fullscreen]"
+        ignore-tip
         :aria-label="isFullscreen ? $t('fullscreen_exit') : $t('fullscreen_enter')"
         @click="toggleFull"
       >

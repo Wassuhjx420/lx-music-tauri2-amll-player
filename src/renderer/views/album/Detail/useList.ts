@@ -9,7 +9,10 @@ export default () => {
   const getListData = async(source: LX.OnlineSource, id: string, page: number, refresh: boolean) => {
     await getAndSetAlbumDetail(id, source, page, refresh).then(() => {
       setTimeout(() => {
-        if (listRef.value) listRef.value.scrollToTop()
+        const el = listRef.value
+        if (!el) return
+        if (typeof el.scrollToTop === 'function') el.scrollToTop()
+        else if (typeof el.scrollTo === 'function') el.scrollTo({ top: 0 })
       })
     }).catch(_ => _)
   }

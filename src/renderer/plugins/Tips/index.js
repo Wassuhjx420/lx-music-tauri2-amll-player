@@ -7,6 +7,56 @@ let prevY = 0
 let isDraging = false
 let showTimer = null
 
+const NON_TIP_TAGS = new Set([
+  'NAV',
+  'INPUT',
+  'TEXTAREA',
+  'SELECT',
+  'FORM',
+  'SECTION',
+  'HEADER',
+  'FOOTER',
+  'MAIN',
+  'ASIDE',
+  'UL',
+  'OL',
+  'TABLE',
+  'DIALOG',
+])
+
+const NON_TIP_ROLES = new Set([
+  'tablist',
+  'radiogroup',
+  'group',
+  'slider',
+  'navigation',
+  'listbox',
+  'menu',
+  'menubar',
+  'dialog',
+  'alertdialog',
+  'toolbar',
+  'region',
+  'search',
+  'tabpanel',
+  'scrollbar',
+])
+
+const isNonTipElement = el => {
+  if (!el || el.nodeType !== 1) return true
+  if (NON_TIP_TAGS.has(el.tagName)) return true
+  const role = el.getAttribute('role')
+  if (role && NON_TIP_ROLES.has(role)) return true
+  return false
+}
+
+const isRedundantVisibleText = (el, text) => {
+  if (!el || !text) return false
+  const visible = (el.textContent || '').trim()
+  if (!visible || visible !== text) return false
+  return el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1
+}
+
 const sanitizeTipElement = el => {
   if (!el || typeof el.getAttribute !== 'function') return
   if (el.hasAttribute('title')) {
@@ -26,7 +76,10 @@ const isIgnoredScope = el => {
 const getTipText = el => {
   if (!el || typeof el.getAttribute !== 'function') return null
   sanitizeTipElement(el)
-  return el.getAttribute('ignore-tip') == null ? el.getAttribute('aria-label') : null
+  if (el.getAttribute('ignore-tip') != null || isNonTipElement(el)) return null
+  const text = el.getAttribute('aria-label')?.trim()
+  if (!text || isRedundantVisibleText(el, text)) return null
+  return text
 }
 
 const getTips = el => {

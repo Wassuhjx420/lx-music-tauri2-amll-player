@@ -98,7 +98,7 @@ onBeforeUnmount(() => {
   user-select: none;
   touch-action: none;
   cursor: pointer;
-  opacity: .85;
+  opacity: 0.9;
   transition: opacity var(--motion-dur-quick) var(--motion-ease-out);
 
   &:hover,
@@ -107,12 +107,12 @@ onBeforeUnmount(() => {
     opacity: 1;
 
     .slider {
-      transform: scaleY(1.45);
+      background-color: var(--ym-line-strong, rgba(128, 128, 128, 0.28));
     }
 
     .thumbVisual {
-      transform: scale(1);
       opacity: 1;
+      transform: scale(1);
     }
   }
 
@@ -120,13 +120,13 @@ onBeforeUnmount(() => {
     cursor: grabbing;
 
     .thumbVisual {
-      transform: scale(1.22);
-      box-shadow: 0 0 0 4px var(--color-primary-alpha-800), 0 2px 6px rgba(0, 0, 0, 0.28);
+      transform: scale(1.12);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32);
     }
   }
 
   &.disabled {
-    opacity: .35;
+    opacity: 0.35;
     cursor: not-allowed;
 
     .sliderThumb {
@@ -138,37 +138,33 @@ onBeforeUnmount(() => {
 .slider {
   position: relative;
   flex-grow: 1;
-  height: 4px;
+  height: 6px;
   border-radius: @radius-pill;
   overflow: hidden;
-  transform-origin: center center;
-  background-color: var(--color-primary-alpha-700);
-  transition: transform var(--motion-dur-fast) var(--motion-ease-out), background-color var(--motion-dur-fast) var(--motion-ease-out);
+  background-color: var(--ym-line, rgba(128, 128, 128, 0.2));
+  transition: background-color var(--motion-dur-fast-xs) var(--motion-ease-out);
 }
 
 .sliderRange {
   position: absolute;
   height: 100%;
   border-radius: @radius-pill;
-  background-color: var(--color-button-font);
+  background-color: var(--ym-ink, var(--color-font));
 }
 
 .sliderThumb {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   outline: none;
   cursor: grab;
 
-  &:hover .thumbVisual {
-    transform: scale(1.12);
-  }
-
   &:focus-visible .thumbVisual {
-    transform: scale(1.12);
-    box-shadow: 0 0 0 3px var(--color-primary-alpha-700), 0 1px 4px rgba(0, 0, 0, 0.25);
+    opacity: 1;
+    transform: scale(1.1);
+    box-shadow: 0 0 0 3px var(--ym-line-strong, rgba(128, 128, 128, 0.3));
   }
 }
 
@@ -177,14 +173,14 @@ onBeforeUnmount(() => {
   width: 12px;
   height: 12px;
   border-radius: @radius-pill;
-  background-color: #fff;
-  border: 1.5px solid var(--color-primary);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
-  opacity: .9;
-  transform: scale(0.84);
+  background-color: var(--ym-ink, var(--color-font));
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
+  opacity: 0.88;
+  transform: scale(0.92);
   .mixin-motion-crisp();
   transition:
-    transform var(--motion-dur-press) var(--motion-spring-30),
-    opacity var(--motion-dur-quick) var(--motion-ease-out);
+    transform var(--motion-dur-fast-xs) var(--motion-ease-out),
+    opacity var(--motion-dur-quick) var(--motion-ease-out),
+    box-shadow var(--motion-dur-fast-xs) var(--motion-ease-out);
 }
 </style>

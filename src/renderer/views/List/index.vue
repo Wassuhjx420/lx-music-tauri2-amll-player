@@ -186,7 +186,6 @@ import CoverFlowView from './components/CoverFlowView.vue'
 interface LibraryRightTab {
   id: string
   label: string
-  sortDir?: 'asc' | 'desc' | null
 }
 // LibrarySongSortBy <- ./components/LibrarySongsView.vue
 type LibrarySongSortBy = 'added' | 'title' | 'artist' | 'album'
@@ -342,6 +341,7 @@ const tabCounts = computed<Record<LX.Library.LibraryTabId, number>>(() => ({
 }))
 
 const coverFlowItems = computed<CoverFlowEntityItem[]>(() => {
+  void libraryRevision.value
   if (!coverFlowOpen.value) return []
 
   if (activeTab.value === 'songs') {
@@ -410,7 +410,7 @@ const coverFlowItems = computed<CoverFlowEntityItem[]>(() => {
   }
 
   if (activeTab.value === 'playlists') {
-    return filteredPlaylists.value.map(pl => {
+    return filteredPlaylists.value.map((pl: LX.List.UserListInfo) => {
       const cached = allMusicList.get(pl.id)
       const fallbackPic = cached?.find(t => t.meta?.picUrl)?.meta?.picUrl ?? null
       return {
@@ -458,14 +458,29 @@ const coverFlowItems = computed<CoverFlowEntityItem[]>(() => {
   }))
 })
 
+watch(
+  [coverFlowOpen, activeTab, () => filteredPlaylists.value.map((p: LX.List.UserListInfo) => p.id).join(',')],
+  () => {
+    if (!coverFlowOpen.value || activeTab.value !== 'playlists') return
+    for (const pl of filteredPlaylists.value) {
+      if (allMusicList.has(pl.id)) continue
+      void getListMusics(pl.id).then(() => {
+        bumpLibraryRevision()
+      }).catch(() => {})
+    }
+  },
+)
+
 const currentRightTabs = computed<LibraryRightTab[]>(() => {
   if (coverFlowOpen.value) return []
   if (activeTab.value === 'songs') {
+    const dirSuffix = (id: LibrarySongSortBy) =>
+      songSortBy.value === id && !songSortAsc.value ? 'Z-A' : 'A-Z'
     return [
-      { id: 'added', label: '加入时间', sortDir: null },
-      { id: 'title', label: '标题 A-Z', sortDir: songSortBy.value === 'title' ? (songSortAsc.value ? 'asc' : 'desc') : null },
-      { id: 'artist', label: '艺人 A-Z', sortDir: songSortBy.value === 'artist' ? (songSortAsc.value ? 'asc' : 'desc') : null },
-      { id: 'album', label: '专辑 A-Z', sortDir: songSortBy.value === 'album' ? (songSortAsc.value ? 'asc' : 'desc') : null },
+      { id: 'added', label: '加入时间' },
+      { id: 'title', label: `标题 ${dirSuffix('title')}` },
+      { id: 'artist', label: `艺人 ${dirSuffix('artist')}` },
+      { id: 'album', label: `专辑 ${dirSuffix('album')}` },
     ]
   }
   if (activeTab.value === 'albums') {

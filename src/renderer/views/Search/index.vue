@@ -2,8 +2,11 @@
   <div :class="$style.container">
     <div :class="$style.header">
       <div :class="$style.searchShell" @focusout="handleInputBlur">
-        <div :class="[$style.searchPill, { [$style.focused]: inputFocused }]">
-          <Search :size="18" :stroke-width="2" :class="$style.searchIcon" aria-hidden="true" />
+        <div
+          :class="[$style.searchPill, { [$style.focused]: inputFocused }]"
+          @click="inputRef?.focus()"
+        >
+          <Search :size="21" :stroke-width="2.1" :class="$style.searchIcon" aria-hidden="true" />
           <input
             ref="inputRef"
             v-model.trim="inputValue"
@@ -21,9 +24,10 @@
             type="button"
             :class="$style.clearBtn"
             aria-label="Clear search"
-            @click="handleClear"
+            ignore-tip
+            @click.stop="handleClear"
           >
-            <X :size="14" :stroke-width="2.2" aria-hidden="true" />
+            <X :size="18" :stroke-width="2.2" aria-hidden="true" />
           </button>
         </div>
 
@@ -34,23 +38,25 @@
           :leave-to-class="$style.tipLeaveTo"
         >
           <div v-if="visibleTips && tipList.length" :class="$style.tipDropdown">
-            <button
-              v-for="(item, index) in tipList"
-              :key="item"
-              type="button"
-              :class="[$style.tipItem, { [$style.tipActive]: tipSelectIndex === index }]"
-              @mousedown.prevent="handleTipClick(item)"
-              @mouseenter="tipSelectIndex = index"
-            >
-              <Search :size="13" :stroke-width="1.9" aria-hidden="true" />
-              <span>{{ item }}</span>
-            </button>
+            <div v-scroll-edge-fade="{ size: 16 }" class="scroll" :class="$style.tipList">
+              <button
+                v-for="(item, index) in tipList"
+                :key="item"
+                type="button"
+                :class="[$style.tipItem, { [$style.tipActive]: tipSelectIndex === index }]"
+                @mousedown.prevent="handleTipClick(item)"
+                @mouseenter="tipSelectIndex = index"
+              >
+                <Search :size="14" :stroke-width="2" aria-hidden="true" />
+                <span>{{ item }}</span>
+              </button>
+            </div>
           </div>
         </transition>
       </div>
 
-      <div :class="$style.filterBar">
-        <div ref="typeTabsRef" :class="$style.typeTabs" role="tablist">
+      <div :class="[$style.filterBar, { [$style.filterBarIdle]: !searchText }]">
+        <div v-show="Boolean(searchText)" ref="typeTabsRef" :class="$style.typeTabs" role="tablist">
           <div
             v-show="typeUnderlineVisible"
             :class="[$style.typeUnderline, { [$style.underlineAnimate]: typeUnderlineAnimate }]"
@@ -96,25 +102,46 @@
     </div>
 
     <div :class="$style.main">
-      <transition
-        :enter-active-class="$style.resultEnterActive"
-        :enter-from-class="$style.resultEnterFrom"
-      >
-        <all-overview
-          v-if="searchType == 'all' && searchText"
-          :source-id="source"
-          @switch-type="handleTypeChange"
-          @add-to-list="handleAddToList"
-        />
-        <song-list-list v-else-if="searchType == 'songlist' && searchText" :page="page" :source-id="songlistSource" />
-        <album-list v-else-if="searchType == 'album' && searchText" :page="page" :source-id="albumSource" />
-        <singer-list v-else-if="searchType == 'singer' && searchText" :page="page" :source-id="singerSource" />
-        <music-list v-else-if="searchText" :page="page" :source-id="source" />
-        <blank-view v-else :visible="!searchText" :source="source" />
-      </transition>
+      <all-overview
+        v-if="searchType == 'all' && searchText"
+        :key="'all'"
+        :class="$style.resultPane"
+        :source-id="source"
+        @switch-type="handleTypeChange"
+        @add-to-list="handleAddToList"
+      />
+      <song-list-list
+        v-else-if="searchType == 'songlist' && searchText"
+        :key="'songlist'"
+        :class="$style.resultPane"
+        :page="page"
+        :source-id="songlistSource"
+      />
+      <album-list
+        v-else-if="searchType == 'album' && searchText"
+        :key="'album'"
+        :class="$style.resultPane"
+        :page="page"
+        :source-id="albumSource"
+      />
+      <singer-list
+        v-else-if="searchType == 'singer' && searchText"
+        :key="'singer'"
+        :class="$style.resultPane"
+        :page="page"
+        :source-id="singerSource"
+      />
+      <music-list
+        v-else-if="searchText"
+        :key="'music'"
+        :class="$style.resultPane"
+        :page="page"
+        :source-id="source"
+      />
+      <blank-view v-else :key="'blank'" :class="$style.resultPane" :visible="!searchText" :source="source" />
     </div>
 
-    <common-list-add-modal v-model:show="isShowAddModal" :music-info="addModalMusicInfo" teleport="#view" />
+    <common-list-add-modal v-model:show="isShowAddModal" :music-info="addModalMusicInfo" />
   </div>
 </template>
 
@@ -141,7 +168,10 @@ import AlbumList from './AlbumList/index.vue'
 import SingerList from './SingerList/index.vue'
 import BlankView from './components/BlankView.vue'
 
-const source = ref('kw')
+const SEARCH_SOURCE_ORDER = ['wy', 'tx', 'kg', 'kw', 'all']
+const getAllowedSearchSources = () => SEARCH_SOURCE_ORDER.filter(id => _sources.includes(id))
+
+const source = ref('wy')
 const searchType = ref(null)
 const page = ref(1)
 
@@ -150,9 +180,14 @@ const verifyQueryParams = async(to, from, next) => {
   let _type = to.query.type
   let _page = to.query.page
 
-  if (_source == null || _type == null) {
+  const allowed = getAllowedSearchSources()
+  const fallbackSource = allowed[0] || 'wy'
+
+  if (_source == null || !allowed.includes(_source) || _type == null) {
     const setting = await getSearchSetting()
-    _source ??= setting.source
+    if (_source == null || !allowed.includes(_source)) {
+      _source = allowed.includes(setting.source) ? setting.source : fallbackSource
+    }
     if (_type == null) {
       let upgraded = false
       try {
@@ -304,7 +339,7 @@ export default {
     }
 
     const sources = computed(() => {
-      return _sources.map(id => {
+      return getAllowedSearchSources().map(id => {
         return {
           id,
           label: sourceNames.value[id],
@@ -429,7 +464,7 @@ export default {
 }
 
 .header {
-  padding: 4px 28px 10px;
+  padding: 12px 40px 10px;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -443,25 +478,24 @@ export default {
 }
 
 .searchPill {
-  height: 46px;
-  padding: 0 14px 0 18px;
-  border-radius: @radius-pill;
-  background-color: var(--ym-surface);
-  border: 1px solid var(--ym-line);
+  height: 56px;
+  padding: 0 22px;
+  border-radius: 28px;
+  background-color: rgba(11, 11, 13, 0.055);
+  border: none;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
   box-sizing: border-box;
-  transition: background-color 160ms ease, border-color 160ms ease;
+  cursor: text;
+  transition: background-color 160ms ease;
 
   &:hover:not(.focused) {
-    background-color: var(--ym-glass-surface);
-    border-color: var(--ym-line-strong);
+    background-color: rgba(11, 11, 13, 0.075);
   }
 
   &.focused {
-    background-color: var(--ym-raised);
-    border-color: var(--ym-line-strong);
+    background-color: rgba(11, 11, 13, 0.09);
   }
 
   input {
@@ -470,13 +504,27 @@ export default {
     border: none;
     background: transparent;
     outline: none;
-    font-size: 15px;
-    font-weight: 500;
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
     color: var(--ym-ink);
 
     &::placeholder {
+      font-weight: 600;
       color: var(--ym-faint);
     }
+  }
+}
+
+:global(html.theme-dark) .searchPill {
+  background-color: rgba(255, 255, 255, 0.08);
+
+  &:hover:not(.focused) {
+    background-color: rgba(255, 255, 255, 0.1);
+  }
+
+  &.focused {
+    background-color: rgba(255, 255, 255, 0.115);
   }
 }
 
@@ -487,20 +535,22 @@ export default {
 
 .clearBtn {
   flex: none;
-  width: 26px;
-  height: 26px;
+  width: 30px;
+  height: 30px;
   border: none;
   border-radius: 50%;
-  background-color: var(--ym-glass-raised);
+  background: transparent;
   color: var(--ym-muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   padding: 0;
   cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease;
 
   &:hover {
     color: var(--ym-ink);
+    background-color: var(--ym-glass-surface);
   }
 }
 
@@ -508,21 +558,55 @@ export default {
   position: absolute;
   left: 0;
   right: 0;
-  top: 52px;
-  padding: 6px;
-  border-radius: 18px;
-  background-color: var(--ui-popover-bg);
-  border: 1px solid var(--ui-card-border);
-  box-shadow: @shadow-popover;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  max-height: 280px;
-  overflow-y: auto;
+  top: 64px;
+  padding: 6px 0;
+  border-radius: 20px;
+  background-color: var(--ym-floating);
+  border: 1px solid var(--ym-line);
+  box-shadow: var(--ui-shadow-playbar);
+  overflow: hidden;
   transform-origin: top center;
   transform: translate3d(0, 0, 0);
   backface-visibility: hidden;
   -webkit-backface-visibility: hidden;
+}
+
+.tipList {
+  max-height: 292px;
+  padding: 2px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  overflow-x: hidden;
+
+  &::-webkit-scrollbar {
+    width: 5px;
+  }
+
+  &::-webkit-scrollbar-track {
+    background: transparent;
+    margin: 6px 0;
+  }
+
+  &::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    background-color: rgba(11, 11, 13, 0.18);
+  }
+
+  &::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(11, 11, 13, 0.34);
+  }
+}
+
+:global(html.theme-dark) .tipList {
+  &::-webkit-scrollbar-thumb {
+    background-color: rgba(255, 255, 255, 0.18);
+  }
+
+  &::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(255, 255, 255, 0.34);
+  }
 }
 
 .tipEnterActive {
@@ -549,10 +633,11 @@ export default {
 .tipItem {
   border: none;
   background: transparent;
-  padding: 9px 12px;
+  padding: 10px 14px;
   border-radius: 12px;
   color: var(--ym-ink);
-  font-size: 13.5px;
+  font-size: 14px;
+  font-weight: 600;
   text-align: left;
   cursor: pointer;
   display: flex;
@@ -567,7 +652,7 @@ export default {
 
   &:hover,
   &.tipActive {
-    background-color: var(--ym-glass-raised);
+    background-color: var(--ym-surface);
   }
 }
 
@@ -577,6 +662,10 @@ export default {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 12px;
+
+  &.filterBarIdle {
+    justify-content: flex-start;
+  }
 }
 
 .typeTabs {
@@ -702,11 +791,27 @@ export default {
   min-height: 0;
 }
 
-.resultEnterActive {
-  transition: opacity var(--motion-dur-quick) var(--motion-ease-out-cubic);
+.resultPane {
+  animation: searchResultFadeIn var(--motion-dur-quick) var(--motion-ease-out-cubic) backwards;
 }
 
-.resultEnterFrom {
-  opacity: 0;
+@keyframes searchResultFadeIn {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+:global(:root.disableAnimation) .resultPane {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .resultPane {
+    animation: none;
+  }
 }
 </style>

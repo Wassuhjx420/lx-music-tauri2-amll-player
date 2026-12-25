@@ -1,50 +1,52 @@
 <template>
-  <base-tooltip-group placement="bottom" :offset="8">
-    <div data-tauri-drag-region="false" :class="$style.control">
-      <!-- Fullscreen -->
-      <button
-        type="button"
-        :class="[$style.btn, $style.fullscreen]"
-        :aria-label="isFullscreen ? $t('fullscreen_exit') : $t('fullscreen_enter')"
-        @click="toggleFull"
-      >
-        <Minimize v-if="isFullscreen" :size="13" :stroke-width="2" aria-hidden="true" />
-        <Maximize v-else :size="13" :stroke-width="2" aria-hidden="true" />
-      </button>
+  <div data-tauri-drag-region="false" :class="$style.control">
+    <!-- Fullscreen -->
+    <button
+      type="button"
+      :class="[$style.btn, $style.fullscreen]"
+      ignore-tip
+      :aria-label="isFullscreen ? $t('fullscreen_exit') : $t('fullscreen_enter')"
+      @click="toggleFull"
+    >
+      <Minimize v-if="isFullscreen" :size="13" :stroke-width="2" aria-hidden="true" />
+      <Maximize v-else :size="13" :stroke-width="2" aria-hidden="true" />
+    </button>
 
-      <!-- Minimize -->
-      <button
-        type="button"
-        :class="[$style.btn, $style.min]"
-        :aria-label="$t('min')"
-        @click="minWindow"
-      >
-        <Minus :size="14" :stroke-width="2" aria-hidden="true" />
-      </button>
+    <!-- Minimize -->
+    <button
+      type="button"
+      :class="[$style.btn, $style.min]"
+      ignore-tip
+      :aria-label="$t('min')"
+      @click="minWindow"
+    >
+      <Minus :size="14" :stroke-width="2" aria-hidden="true" />
+    </button>
 
-      <!-- Maximize / Restore -->
-      <button
-        type="button"
-        :class="[$style.btn, $style.max, { [$style.disabled]: isFullscreen }]"
-        :disabled="isFullscreen"
-        :aria-label="isMax ? $t('restore') : $t('max')"
-        @click="maxWindow"
-      >
-        <Copy v-if="isMax" :size="12" :stroke-width="1.9" aria-hidden="true" />
-        <Square v-else :size="12" :stroke-width="1.9" aria-hidden="true" />
-      </button>
+    <!-- Maximize / Restore -->
+    <button
+      type="button"
+      :class="[$style.btn, $style.max, { [$style.disabled]: isFullscreen }]"
+      :disabled="isFullscreen"
+      ignore-tip
+      :aria-label="isMax ? $t('restore') : $t('max')"
+      @click="maxWindow"
+    >
+      <Copy v-if="isMax" :size="12" :stroke-width="1.9" aria-hidden="true" />
+      <Square v-else :size="12" :stroke-width="1.9" aria-hidden="true" />
+    </button>
 
-      <!-- Close -->
-      <button
-        type="button"
-        :class="[$style.btn, $style.close]"
-        :aria-label="$t('close')"
-        @click="closeWindow"
-      >
-        <X :size="14" :stroke-width="2" aria-hidden="true" />
-      </button>
-    </div>
-  </base-tooltip-group>
+    <!-- Close -->
+    <button
+      type="button"
+      :class="[$style.btn, $style.close]"
+      ignore-tip
+      :aria-label="$t('close')"
+      @click="closeWindow"
+    >
+      <X :size="14" :stroke-width="2" aria-hidden="true" />
+    </button>
+  </div>
 </template>
 
 <script setup>

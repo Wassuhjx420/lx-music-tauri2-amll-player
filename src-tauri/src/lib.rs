@@ -220,7 +220,7 @@ pub fn run() {
                 return;
             }
             match event {
-                WindowEvent::Resized(_) => {
+                WindowEvent::Resized(size) => {
                     let fullscreen = window.is_fullscreen().unwrap_or(false);
                     let prev_full = win_state_events
                         .last_fullscreen
@@ -240,7 +240,17 @@ pub fn run() {
                     let prev_min = win_state_events
                         .last_minimized
                         .swap(minimized, Ordering::Relaxed);
-                    if minimized != prev_min {
+                    // When restored from minimize (or hidden-to-tray) the OS may deliver a
+                    // Resized with a real non-zero size while the visibility flags are still
+                    // stale; run the same restore path so the renderer never strands in a
+                    // hibernated/blank state.
+                    let restored_with_size = !minimized
+                        && size.width > 0
+                        && size.height > 0
+                        && window.is_visible().unwrap_or(false)
+                        && (win_state_events.window_hidden.load(Ordering::Relaxed)
+                            || !win_state_events.frontend_visible.load(Ordering::Relaxed));
+                    if minimized != prev_min || restored_with_size {
                         let visible = window.is_visible().unwrap_or(!minimized) && !minimized;
                         win_state_events
                             .frontend_visible

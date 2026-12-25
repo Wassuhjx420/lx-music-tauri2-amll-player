@@ -776,6 +776,26 @@ const formatLrcTime = (timeMs: number): string => {
   return `[${pad(m)}:${pad(s)}.${pad(cs)}]`
 }
 
+const TTML_SECONDARY_ROLES = new Set(['x-translation', 'x-roman'])
+
+const extractPrimaryTtmlText = (node: Node): string => {
+  const parts: string[] = []
+  const walk = (n: Node): void => {
+    if (n.nodeType === 1) {
+      const role = (n as Element).getAttribute('ttm:role') ?? (n as Element).getAttribute('role')
+      if (role && TTML_SECONDARY_ROLES.has(role)) return
+    } else if (n.nodeType === 3) {
+      parts.push(n.nodeValue ?? '')
+      return
+    }
+    n.childNodes.forEach(child => {
+      walk(child)
+    })
+  }
+  walk(node)
+  return parts.join('').replace(/\s+/g, ' ').trim()
+}
+
 export const convertTtmlToLrc = (ttml: string): string => {
   try {
     const doc = new DOMParser().parseFromString(ttml, 'application/xml')
@@ -785,7 +805,7 @@ export const convertTtmlToLrc = (ttml: string): string => {
     for (const p of pList) {
       const begin = p.getAttribute('begin')
       if (!begin) continue
-      const text = (p.textContent ?? '').replace(/\s+/g, ' ').trim()
+      const text = extractPrimaryTtmlText(p)
       if (!text) continue
       const time = parseTtmlTime(begin)
       lines.push({ time, text })

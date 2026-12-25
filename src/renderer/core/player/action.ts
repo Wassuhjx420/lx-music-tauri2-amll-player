@@ -28,7 +28,8 @@ import { filterList } from './utils'
 import { requestMsg } from '@renderer/utils/message'
 import { getRandom } from '@renderer/utils/index'
 import { arrShuffle } from '@common/utils/common'
-import { addListMusics, getListMusics, removeListMusics } from '@renderer/store/list/action'
+import { addListMusics, getListMusics } from '@renderer/store/list/action'
+import { cancelPendingUnlike, markPendingUnlike } from '@renderer/store/library/pendingUnlike'
 import { loveList } from '@renderer/store/list/state'
 import { addDislikeInfo } from '@renderer/core/dislikeList'
 
@@ -1087,15 +1088,18 @@ export const togglePlay = () => {
  */
 export const collectMusic = () => {
   if (!playMusicInfo.musicInfo) return
-  void addListMusics(loveList.id, ['progress' in playMusicInfo.musicInfo ? playMusicInfo.musicInfo.metadata.musicInfo : playMusicInfo.musicInfo])
+  const track = 'progress' in playMusicInfo.musicInfo ? playMusicInfo.musicInfo.metadata.musicInfo : playMusicInfo.musicInfo
+  if (cancelPendingUnlike(track.id)) return
+  void addListMusics(loveList.id, [track])
 }
 
 /**
- * 取消收藏当前播放的歌曲
+ * 取消收藏当前播放的歌曲（延迟提交，避免播放中立即跳歌并提供反悔机会）
  */
 export const uncollectMusic = () => {
   if (!playMusicInfo.musicInfo) return
-  void removeListMusics({ listId: loveList.id, ids: ['progress' in playMusicInfo.musicInfo ? playMusicInfo.musicInfo.metadata.musicInfo.id : playMusicInfo.musicInfo.id] })
+  const track = 'progress' in playMusicInfo.musicInfo ? playMusicInfo.musicInfo.metadata.musicInfo : playMusicInfo.musicInfo
+  markPendingUnlike(track.id)
 }
 
 /**

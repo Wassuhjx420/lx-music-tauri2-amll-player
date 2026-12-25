@@ -18,12 +18,14 @@
             :class="$style.filterInput"
             placeholder="筛选歌曲、艺人或专辑"
             aria-label="筛选歌曲"
+            ignore-tip
           >
           <button
             v-if="filterQuery"
             type="button"
             :class="$style.clearFilterBtn"
             aria-label="清空筛选"
+            ignore-tip
             @click="filterQuery = ''"
           >
             <X :size="13" :stroke-width="2.2" aria-hidden="true" />
@@ -39,6 +41,7 @@
     <div v-if="tracks.length" :class="$style.bodyWrap">
       <div
         ref="scrollRef"
+        v-scroll-edge-fade
         class="scroll"
         :class="$style.scrollArea"
         @scroll.passive="handleScroll"
@@ -76,6 +79,7 @@
                   type="button"
                   :class="$style.rowPlayBtn"
                   aria-label="播放歌曲"
+                  ignore-tip
                   @click.stop="handlePlayTrack(row.originalIndex)"
                 >
                   <Play :size="14" fill="currentColor" :stroke-width="2" aria-hidden="true" />
@@ -99,17 +103,13 @@
                 </div>
                 <div :class="$style.titleBlock">
                   <div :class="$style.trackName" :title="row.track.name">{{ row.track.name }}</div>
-                  <button
-                    v-if="row.track.source !== 'local' && row.track.singer"
-                    type="button"
-                    :class="$style.artistLink"
-                    :title="row.track.singer"
-                    @click.stop="handleOpenArtist(row.track)"
-                  >
-                    {{ row.track.singer }}
-                  </button>
-                  <div v-else :class="$style.artistPlain" :title="row.track.singer">
-                    {{ row.track.singer || '未知艺人' }}
+                  <div :class="$style.artistPlain">
+                    <common-singer-links
+                      v-if="row.track.singer"
+                      :source="row.track.source"
+                      :singer="row.track.singer"
+                    />
+                    <template v-else>未知艺人</template>
                   </div>
                 </div>
               </div>
@@ -137,7 +137,6 @@
                 <button
                   type="button"
                   :class="[$style.heartBtn, isTrackLiked(row.track.id) ? null : $style.heartBtnUnliked]"
-                  :title="isTrackLiked(row.track.id) ? '取消喜欢' : '重新喜欢'"
                   :aria-label="isTrackLiked(row.track.id) ? '取消喜欢' : '重新喜欢'"
                   @click.stop="handleToggleLikeTrack(row.track)"
                 >
@@ -163,6 +162,7 @@
         <LibraryYearScrubber
           :markers="scrubberMarkers"
           :scroll-ratio="scrollRatio"
+          :label-at="getScrubberHoverLabel"
           @scrub="handleScrub"
         />
       </div>
@@ -188,7 +188,6 @@
       :show-copy-name="true"
       :can-open-album="menuCanOpenAlbum"
       @play="handleMenuPlay"
-      @play-next="handleMenuPlayNext"
       @add-to-queue="handleMenuAddToQueue"
       @toggle-like="handleMenuToggleLike"
       @add-to-playlist="handleMenuAddToPlaylist"
@@ -228,6 +227,13 @@ import { arrShuffle } from '@common/utils/common'
 import { isPlay, playMusicInfo } from '@renderer/store/player/state'
 import { addTempPlayList } from '@renderer/store/player/action'
 import { addListMusics, removeListMusics, setTempList, updateListMusicsPosition } from '@renderer/store/list/action'
+import {
+  cancelPendingUnlike,
+  flushPendingUnlikes,
+  isPendingUnlike,
+  markPendingUnlike,
+  prunePendingUnlikes,
+} from '@renderer/store/library/pendingUnlike'
 import { playListById } from '@renderer/core/player'
 import { playList } from '@renderer/core/player/action'
 import { showToast } from '@renderer/utils/toast'
@@ -258,6 +264,7 @@ interface HeaderRow {
   label: string
   count: number
   yearMarker: string
+  hoverLabel: string
   top: number
   height: number
 }
@@ -268,6 +275,7 @@ interface TrackRow {
   track: LX.Music.MusicInfo
   displayIndex: number
   originalIndex: number
+  sectionHoverLabel: string
   top: number
   height: number
 }
@@ -277,6 +285,7 @@ type VirtualRow = HeaderRow | TrackRow
 interface ScrubberMarker {
   label: string
   ratio: number
+  hoverLabel?: string
 }
 
 const HEADER_HEIGHT = 44
@@ -350,44 +359,28 @@ const handleCoverError = (rowKey: string) => {
   failedCoverKeys.add(rowKey)
 }
 
-// 取消喜欢采用「延迟批量提交」：点击仅本地标记（心形立刻镂空、0ms 无闪烁），
-// 离开页面 / 切 tab / 卸载时统一提交 IPC；重新喜欢则直接撤销标记（零 IPC / 零重排）。
-const pendingUnlikeIds = reactive(new Set<string>())
-
-const flushState = { running: false }
-const flushPendingUnlikes = async() => {
-  if (flushState.running || pendingUnlikeIds.size === 0) return
-  const ids = Array.from(pendingUnlikeIds)
-  pendingUnlikeIds.clear()
-  flushState.running = true
-  try {
-    await removeListMusics({ listId: LIST_IDS.LOVE, ids })
-  } finally {
-    flushState.running = false
-  }
-}
-
-const handleBeforeUnload = () => {
-  void flushPendingUnlikes()
+// 取消喜欢采用全局共享的「延迟批量提交」：点击仅本地标记（心形立刻镂空、0ms 无闪烁），
+// 离开页面 / 切 tab / 卸载时提交非正在播放歌曲的删除；正在播放歌曲延迟到切歌或退出时提交。
+const flushNonPlayingUnlikes = () => {
+  void flushPendingUnlikes({
+    excludeIds: currentPlayingId.value ? [currentPlayingId.value] : [],
+  })
 }
 
 watch(() => props.tracks, (tracks) => {
-  if (pendingUnlikeIds.size === 0) return
-  const presentIds = new Set(tracks.map((item: LX.Music.MusicInfo) => item.id))
-  for (const id of Array.from(pendingUnlikeIds)) {
-    if (!presentIds.has(id)) pendingUnlikeIds.delete(id)
-  }
+  const presentIds = new Set<string>(tracks.map((item: LX.Music.MusicInfo): string => item.id))
+  prunePendingUnlikes(presentIds)
 })
 
 watch(() => props.active, (active) => {
-  if (!active) void flushPendingUnlikes()
+  if (!active) flushNonPlayingUnlikes()
 })
 
 watch(() => route.fullPath, () => {
-  void flushPendingUnlikes()
+  flushNonPlayingUnlikes()
 })
 
-const isTrackLiked = (id: string) => !pendingUnlikeIds.has(id)
+const isTrackLiked = (id: string) => !isPendingUnlike(id)
 const isMenuTrackLiked = computed(() => {
   const target = menuTarget.value
   return target ? isTrackLiked(target.track.id) : false
@@ -433,7 +426,7 @@ const totalDurationLabel = computed(() => formatTotalDuration(indexedTracks.valu
 const layoutData = computed(() => {
   const entries = sortedEntries.value
   const rows: VirtualRow[] = []
-  const markerMap = new Map<string, number>()
+  const markerMap = new Map<string, { topY: number, hoverLabel: string }>()
 
   let y = 0
   let currentGroupKey: string | null = null
@@ -444,27 +437,32 @@ const layoutData = computed(() => {
     let groupKey: string
     let groupLabel: string
     let yearMarker: string
+    let hoverLabel: string
 
     if (props.sortBy === 'added') {
       const meta = getMonthGroupMeta(entry.track.addedAt)
       groupKey = meta.key
       groupLabel = meta.label
       yearMarker = meta.yearMarker
+      hoverLabel = meta.hoverLabel
     } else if (props.sortBy === 'title') {
       const initial = getSortInitial(entry.track.name)
       groupKey = initial
       groupLabel = initial
       yearMarker = initial
+      hoverLabel = initial
     } else if (props.sortBy === 'artist') {
       const initial = getSortInitial(entry.track.singer)
       groupKey = initial
       groupLabel = initial
       yearMarker = initial
+      hoverLabel = initial
     } else {
       const initial = getSortInitial(entry.track.meta?.albumName ?? '')
       groupKey = initial
       groupLabel = initial
       yearMarker = initial
+      hoverLabel = initial
     }
 
     if (groupKey !== currentGroupKey) {
@@ -475,11 +473,12 @@ const layoutData = computed(() => {
         label: groupLabel,
         count: 0,
         yearMarker,
+        hoverLabel,
         top: y,
         height: HEADER_HEIGHT,
       }
       if (!markerMap.has(yearMarker)) {
-        markerMap.set(yearMarker, y)
+        markerMap.set(yearMarker, { topY: y, hoverLabel })
       }
       rows.push(currentHeader)
       y += HEADER_HEIGHT
@@ -492,19 +491,21 @@ const layoutData = computed(() => {
       track: entry.track,
       displayIndex: i,
       originalIndex: entry.originalIndex,
+      sectionHoverLabel: hoverLabel,
       top: y,
       height: TRACK_HEIGHT,
     })
     y += TRACK_HEIGHT
   }
 
-  const totalHeight = y + 96 // bottom padding above floating PlayBar
+  const totalHeight = y + 110 // bottom padding above floating PlayBar
   const maxScroll = Math.max(1, totalHeight - viewportHeight.value)
   const markers: ScrubberMarker[] = []
-  for (const [label, topY] of markerMap.entries()) {
+  for (const [label, info] of markerMap.entries()) {
     markers.push({
       label,
-      ratio: Math.max(0, Math.min(1, topY / maxScroll)),
+      ratio: Math.max(0, Math.min(1, info.topY / maxScroll)),
+      hoverLabel: info.hoverLabel,
     })
   }
 
@@ -516,9 +517,29 @@ const totalHeight = computed(() => layoutData.value.totalHeight)
 const scrubberMarkers = computed(() => layoutData.value.markers)
 
 const scrollRatio = computed(() => {
-  const maxScroll = Math.max(1, totalHeight.value - viewportHeight.value)
+  const el = scrollRef.value
+  const domMax = el ? el.scrollHeight - el.clientHeight : 0
+  const maxScroll = Math.max(1, domMax > 0 ? domMax : totalHeight.value - viewportHeight.value)
   return Math.max(0, Math.min(1, scrollTop.value / maxScroll))
 })
+
+const getScrubberHoverLabel = (ratio: number): string => {
+  const rows = flatRows.value
+  if (!rows.length) return ''
+  const el = scrollRef.value
+  const domMax = el ? el.scrollHeight - el.clientHeight : 0
+  const maxScroll = Math.max(0, domMax > 0 ? domMax : totalHeight.value - viewportHeight.value)
+  const targetY = Math.max(0, Math.min(totalHeight.value, ratio * maxScroll))
+  let lo = 0
+  let hi = rows.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (rows[mid].top + rows[mid].height <= targetY) lo = mid + 1
+    else hi = mid
+  }
+  const row = rows[lo]
+  return row.kind === 'header' ? row.hoverLabel : row.sectionHoverLabel
+}
 
 const visibleRows = computed(() => {
   const rows = flatRows.value
@@ -636,18 +657,6 @@ const handleOpenAlbum = (track: LX.Music.MusicInfo) => {
   })
 }
 
-const handleOpenArtist = (track: LX.Music.MusicInfo) => {
-  if (track.source === 'local' || !track.singer) return
-  const firstArtist = track.singer.split(/、|\/|&|,\s+/)[0]?.trim() || track.singer
-  void router.push({
-    path: '/singer/detail',
-    query: {
-      source: track.source,
-      name: firstArtist,
-    },
-  })
-}
-
 const handlePlayTrack = (originalIndex: number) => {
   if (originalIndex < 0 || originalIndex >= props.tracks.length) return
   playList(LIST_IDS.LOVE, originalIndex)
@@ -655,14 +664,14 @@ const handlePlayTrack = (originalIndex: number) => {
 
 const handlePlayAll = () => {
   const entries = sortedEntries.value
-  const first = entries.find(item => !pendingUnlikeIds.has(item.track.id)) ?? entries[0]
+  const first = entries.find(item => !isPendingUnlike(item.track.id)) ?? entries[0]
   if (!first) return
   playList(LIST_IDS.LOVE, first.originalIndex)
 }
 
 const handleShuffleAll = async() => {
   const entries = sortedEntries.value
-  const liked = entries.filter(item => !pendingUnlikeIds.has(item.track.id))
+  const liked = entries.filter(item => !isPendingUnlike(item.track.id))
   const onlineOrAll = (liked.length > 0 ? liked : entries).map(item => item.track)
   if (!onlineOrAll.length) return
   const shuffled = arrShuffle([...onlineOrAll]) as LX.Music.MusicInfoOnline[]
@@ -671,12 +680,11 @@ const handleShuffleAll = async() => {
 }
 
 const handleToggleLikeTrack = (track: LX.Music.MusicInfo) => {
-  if (pendingUnlikeIds.has(track.id)) {
-    pendingUnlikeIds.delete(track.id)
+  if (cancelPendingUnlike(track.id)) {
     showToast('已重新喜欢')
     return
   }
-  pendingUnlikeIds.add(track.id)
+  markPendingUnlike(track.id)
   showToast('已取消喜欢')
 }
 
@@ -689,12 +697,6 @@ const handleRowContextMenu = (e: MouseEvent, track: LX.Music.MusicInfo, original
 const handleMenuPlay = () => {
   if (!menuTarget.value) return
   handlePlayTrack(menuTarget.value.originalIndex)
-}
-
-const handleMenuPlayNext = () => {
-  if (!menuTarget.value) return
-  addTempPlayList([{ listId: LIST_IDS.LOVE, musicInfo: menuTarget.value.track, isTop: true }])
-  showToast('已添加到下一首播放')
 }
 
 const handleMenuAddToQueue = () => {
@@ -742,7 +744,7 @@ const handleConfirmToggleSource = async(toggleMusicInfo: LX.Music.MusicInfo) => 
   const oldTrack = toggleSourceTrack.value
   if (!oldTrack) return
   const oldId = oldTrack.id
-  if (pendingUnlikeIds.has(oldId)) pendingUnlikeIds.delete(oldId)
+  cancelPendingUnlike(oldId)
   const tracks = props.tracks
   let oldIdx = tracks.findIndex((item: LX.Music.MusicInfo) => item.id === oldId)
   if (oldIdx < 0) {
@@ -802,12 +804,10 @@ onMounted(() => {
       resizeObserver.observe(el)
     }
   }
-  window.addEventListener('beforeunload', handleBeforeUnload)
 })
 
 onBeforeUnmount(() => {
-  window.removeEventListener('beforeunload', handleBeforeUnload)
-  void flushPendingUnlikes()
+  flushNonPlayingUnlikes()
   if (scrollRafId != null) {
     window.cancelAnimationFrame(scrollRafId)
     scrollRafId = null
@@ -892,12 +892,20 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   height: 34px;
-  width: 210px;
+  width: 220px;
   margin-left: 4px;
-  padding: 0 10px;
+  padding: 0 10px 0 12px;
   border-radius: 999px;
   background-color: var(--color-button-background);
   box-sizing: border-box;
+  transition:
+    background-color var(--motion-dur-fast) var(--motion-ease-out),
+    box-shadow var(--motion-dur-fast) var(--motion-ease-out);
+
+  &:focus-within {
+    background-color: var(--color-button-background-hover);
+    box-shadow: 0 0 0 1px var(--ym-line-strong);
+  }
 }
 
 .filterIcon {
@@ -943,7 +951,6 @@ onBeforeUnmount(() => {
 
 .durationLabel {
   flex: none;
-  margin-right: 36px;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--color-font);
@@ -977,7 +984,7 @@ onBeforeUnmount(() => {
   left: 0;
   right: 0;
   height: 44px;
-  padding: 12px 72px 6px 36px;
+  padding: 12px 124px 6px 36px;
   box-sizing: border-box;
   display: flex;
   align-items: flex-end;
@@ -1001,7 +1008,7 @@ onBeforeUnmount(() => {
   position: absolute;
   top: 0;
   left: 24px;
-  right: 64px;
+  right: 112px;
   height: 54px;
   padding: 0 12px;
   box-sizing: border-box;
@@ -1137,29 +1144,18 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
 }
 
-.artistLink,
 .artistPlain {
   font-size: 12px;
   font-weight: 500;
-  color: var(--color-font);
-  opacity: 0.56;
+  color: var(--ym-muted);
   line-height: 1.25;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
 
-.artistLink {
-  align-self: flex-start;
-  max-width: 100%;
-  padding: 0;
-  border: none;
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-
-  &:hover {
-    opacity: 0.92;
+  // 多歌手逐个渲染，只高亮/下划线光标所在的那一个
+  :global(.singer-link):hover {
+    color: var(--ym-ink);
     text-decoration: underline;
   }
 }
@@ -1253,9 +1249,12 @@ onBeforeUnmount(() => {
 
 .scrubberDock {
   position: absolute;
-  top: 12px;
-  right: 12px;
+  top: 16px;
+  bottom: 104px;
+  right: 16px;
   z-index: 4;
+  display: flex;
+  align-items: flex-start;
   pointer-events: auto;
 }
 

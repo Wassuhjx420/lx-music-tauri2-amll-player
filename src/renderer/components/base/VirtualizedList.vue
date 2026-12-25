@@ -2,6 +2,7 @@
   <component
     :is="containerEl"
     ref="dom_scrollContainer"
+    v-scroll-edge-fade="edgeFade"
     :class="containerClass"
     tabindex="0"
     style="outline: none; height: 100%; overflow-y: auto; scrollbar-gutter: stable; position: relative; display: block; contain: strict;"
@@ -131,6 +132,10 @@ export default {
     list: {
       type: Array,
       required: true,
+    },
+    edgeFade: {
+      type: [Boolean, Object],
+      default: true,
     },
   },
   emits: ['scroll'],

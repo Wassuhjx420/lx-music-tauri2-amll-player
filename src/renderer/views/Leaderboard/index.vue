@@ -115,11 +115,11 @@ export default {
 
 .lists {
   flex: none;
-  width: 190px;
-  min-width: 164px;
+  width: 196px;
+  min-width: 168px;
   display: flex;
   flex-flow: column nowrap;
-  margin: 4px 0 8px 18px;
+  margin: 6px 0 104px 24px;
   border-radius: 20px;
   border: 1px solid var(--ym-line);
   background-color: var(--ym-surface);

@@ -2,9 +2,13 @@
   <button v-if="!hideButton" :class="$style.btn" :aria-label="$t('player__sound_effect')" @click="visible = true">
     <svg-icon name="tune-variant" />
   </button>
-  <material-modal :show="visible" bg-close="bg-close" :teleport="teleport" @close="visible = false">
-    <!-- <main :class="$style.main"> -->
-    <!-- <h2 :class="$style.title">{{ $t('theme_edit_modal__title') }}</h2> -->
+  <material-modal :show="visible" :close-btn="false" bg-close="bg-close" :teleport="teleport" @close="visible = false">
+    <header :class="$style.modalHeader">
+      <h2 :class="$style.modalTitle">{{ $t('player__sound_effect') }}</h2>
+      <button type="button" :class="$style.closeBtn" :aria-label="$t('close')" @click="visible = false">
+        <X :size="16" :stroke-width="2.1" aria-hidden="true" />
+      </button>
+    </header>
     <div :class="$style.content">
       <div :class="['scroll', $style.row]">
         <AudioConvolution />
@@ -16,12 +20,12 @@
       </div>
     </div>
     <p v-if="showTip" :class="$style.tip">{{ $t('player__sound_effect_features_tip') }}</p>
-    <!-- </main> -->
   </material-modal>
 </template>
 
 <script setup>
 import { ref, watch } from '@common/utils/vueTools'
+import { X } from '@lucide/vue'
 // import useNextTogglePlay from '@renderer/utils/compositions/useNextTogglePlay'
 // import useToggleDesktopLyric from '@renderer/utils/compositions/useToggleDesktopLyric'
 // import { musicInfo, playMusicInfo } from '@renderer/store/player/state'
@@ -114,12 +118,48 @@ watch(visible, (visible) => {
 //   text-align: center;
 //   padding: 10px;
 // }
+.modalHeader {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 20px 12px;
+  border-bottom: 1px solid var(--ui-divider, var(--color-list-header-border-bottom));
+}
+
+.modalTitle {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--color-font);
+  line-height: 1.25;
+}
+
+.closeBtn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: var(--ym-surface);
+  color: var(--color-font);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color var(--motion-dur-fast-xs) var(--motion-ease-out);
+
+  &:hover {
+    background: var(--ym-raised);
+  }
+}
+
 .content {
   display: flex;
   flex-flow: row nowrap;
-  padding: 0 5px;
-  margin: 15px 0;
-  gap: 10px;
+  padding: 0 8px;
+  margin: 16px 0;
+  gap: 14px;
   position: relative;
   min-height: 0;
 
@@ -128,17 +168,13 @@ watch(visible, (visible) => {
     position: absolute;
     left: 50%;
     height: 100%;
-    border-left: 1px dashed var(--color-primary-light-100-alpha-700);
+    border-left: 1px solid var(--ui-divider, var(--color-list-header-border-bottom));
   }
-  // width: 400px;
 
   :global {
-    // .player__sound_effect_contnet {
-    //   display: flex;
-    // }
     .player__sound_effect_title {
-      // margin-bottom: 10px;
-      font-size: 14px;
+      font-size: 13.5px;
+      font-weight: 600;
       padding-bottom: 8px;
     }
   }

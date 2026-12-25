@@ -1,5 +1,5 @@
 <template>
-  <teleport :to="teleport">
+  <teleport :to="targetTeleport">
     <div v-if="showModal" ref="dom_container" :class="$style.container">
       <transition
         :enter-active-class="$style.backdropEnterActive"
@@ -7,7 +7,7 @@
         :enter-from-class="$style.backdropHidden"
         :leave-to-class="$style.backdropHidden"
       >
-        <div v-show="showContent" :class="[$style.modal, {[$style.filter]: filter}]" @click="bgClose && close()">
+        <div v-show="showContent" :class="[$style.modal, { [$style.darkBackdrop]: useDarkSurface }]" @click="bgClose && close()">
           <transition
             :enter-active-class="useDefaultMotion ? $style.contentEnterActive : inClass"
             :leave-active-class="useDefaultMotion ? $style.contentLeaveActive : outClass"
@@ -16,9 +16,9 @@
             @after-enter="$emit('after-enter', $event)"
             @after-leave="handleAfterLeave"
           >
-            <div v-show="showContent" :class="$style.content" :style="contentStyle" @click.stop>
-              <header :class="$style.header">
-                <button v-if="closeBtn" :class="$style.closeButton" type="button" :aria-label="$t('close')" @click="close">
+            <div v-show="showContent" :class="[$style.content, { [$style.darkSurface]: useDarkSurface }]" :style="contentStyle" @click.stop>
+              <header v-if="closeBtn" :class="$style.header">
+                <button :class="$style.closeButton" type="button" :aria-label="$t('close')" @click="close">
                   <X :size="14" :stroke-width="2.2" aria-hidden="true" />
                 </button>
               </header>
@@ -35,6 +35,7 @@
 import { getRandom } from '@common/utils/common'
 import { nextTick } from '@common/utils/vueTools'
 import { appSetting } from '@renderer/store/setting'
+import { isShowPlayerDetail } from '@renderer/store/player/state'
 import { X } from '@lucide/vue'
 
 let modalCount = 0
@@ -88,6 +89,10 @@ export default {
       type: String,
       default: '',
     },
+    dark: {
+      type: Boolean,
+      default: false,
+    },
   },
   emits: ['after-enter', 'after-leave', 'close'],
   data() {
@@ -114,11 +119,14 @@ export default {
         maxHeight: this.maxHeight,
       }
     },
-    filter() {
-      return this.teleport == '#root' || this.modalCount > 1
+    targetTeleport() {
+      return this.teleport === '#view' ? '#root' : this.teleport
     },
     useDefaultMotion() {
       return !this.animateIn && !this.animateOut && !appSetting['common.randomAnimate']
+    },
+    useDarkSurface() {
+      return this.dark || (this.targetTeleport === '#root' && isShowPlayerDetail.value)
     },
   },
   watch: {
@@ -179,7 +187,7 @@ export default {
       const node = this.modalParent ?? this.$refs.dom_container?.parentNode
       this.modalParent = null
       this.isAddedClass = false
-      if (!node) return
+      if (!node || modalCount > 0) return
       node.classList.remove('show-modal')
     },
     setRandomAnimation() {
@@ -217,35 +225,75 @@ export default {
   left: 0;
   width: 100%;
   height: 100%;
-  z-index: 999;
+  z-index: 1200;
 }
 
 .modal {
   width: 100%;
   height: 100%;
-  background-color: rgba(0, 0, 0, .42);
+  background-color: rgba(0, 0, 0, 0.28);
   display: grid;
   align-items: center;
   justify-items: center;
   transition: background-color @transition-normal;
 
-  &.filter {
-    background-color: rgba(0, 0, 0, .5);
+  &.darkBackdrop {
+    background-color: rgba(0, 0, 0, 0.56);
   }
+}
+
+:global(html.theme-dark) .modal {
+  background-color: rgba(0, 0, 0, 0.56);
 }
 
 .content {
   position: relative;
-  border-radius: @radius-lg;
-  box-shadow: @shadow-popover;
+  border-radius: 20px;
+  box-shadow: 0 24px 60px -12px rgba(0, 0, 0, 0.2), 0 4px 16px -2px rgba(0, 0, 0, 0.08);
   border: 1px solid var(--ui-card-border);
   overflow: hidden;
   min-width: 240px;
   display: flex;
   flex-flow: column nowrap;
-  z-index: 1000;
+  z-index: 1201;
   background-color: var(--ui-popover-bg);
+  color: var(--color-font);
   .mixin-motion-overlay();
+}
+
+:global(html.theme-dark) .content {
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.62), 0 4px 14px rgba(0, 0, 0, 0.32);
+}
+
+.darkSurface {
+  background-color: rgba(24, 24, 28, 0.96);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 22px 56px rgba(0, 0, 0, 0.6), 0 2px 10px rgba(0, 0, 0, 0.28);
+  color: rgba(255, 255, 255, 0.92);
+
+  --color-font: rgba(255, 255, 255, 0.92);
+  --color-font-label: rgba(255, 255, 255, 0.56);
+  --color-content-background: #141418;
+  --color-button-font: rgba(255, 255, 255, 0.9);
+  --color-button-background: rgba(255, 255, 255, 0.09);
+  --color-button-background-hover: rgba(255, 255, 255, 0.16);
+  --color-button-background-active: rgba(255, 255, 255, 0.22);
+  --color-list-header-border-bottom: rgba(255, 255, 255, 0.09);
+  --color-primary-alpha-700: rgba(255, 255, 255, 0.16);
+  --color-primary-alpha-800: rgba(255, 255, 255, 0.12);
+  --color-primary-light-100-alpha-700: rgba(255, 255, 255, 0.1);
+  --ym-ink: rgba(255, 255, 255, 0.94);
+  --ym-muted: rgba(255, 255, 255, 0.58);
+  --ym-faint: rgba(255, 255, 255, 0.38);
+  --ym-surface: rgba(255, 255, 255, 0.08);
+  --ym-raised: rgba(255, 255, 255, 0.15);
+  --ym-line: rgba(255, 255, 255, 0.1);
+  --ym-line-strong: rgba(255, 255, 255, 0.18);
+  --ui-popover-bg: rgba(24, 24, 28, 0.96);
+  --ui-card-border: rgba(255, 255, 255, 0.12);
+  --ui-surface-muted: rgba(255, 255, 255, 0.1);
+  --ui-hover-surface: rgba(255, 255, 255, 0.18);
+  --ui-divider: rgba(255, 255, 255, 0.09);
 }
 
 .backdropEnterActive {
@@ -261,25 +309,35 @@ export default {
 }
 
 .contentEnterActive {
-  transition:
-    transform var(--motion-dur-fast) var(--motion-ease-snappy),
-    opacity var(--motion-dur-fast) var(--motion-ease-out);
+  transition: opacity var(--motion-dur-quick) var(--motion-ease-out-cubic);
 }
 
 .contentLeaveActive {
-  transition:
-    transform var(--motion-dur-quick) var(--motion-ease-exit),
-    opacity var(--motion-dur-quick) var(--motion-ease-exit);
+  transition: opacity var(--motion-dur-micro) var(--motion-ease-exit);
 }
 
 .contentEnterFrom {
   opacity: 0;
-  transform: scale(var(--motion-scale-modal));
 }
 
 .contentLeaveTo {
   opacity: 0;
-  transform: scale(var(--motion-scale-close));
+}
+
+:global(:root.disableAnimation) .backdropEnterActive,
+:global(:root.disableAnimation) .backdropLeaveActive,
+:global(:root.disableAnimation) .contentEnterActive,
+:global(:root.disableAnimation) .contentLeaveActive {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .backdropEnterActive,
+  .backdropLeaveActive,
+  .contentEnterActive,
+  .contentLeaveActive {
+    transition: none;
+  }
 }
 
 .header {

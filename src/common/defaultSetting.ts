@@ -24,6 +24,7 @@ const defaultSetting: LX.AppSetting = {
   'common.isAgreePact': true,
   'common.controlBtnPosition': isMac ? 'left' : 'right',
   'common.playBarProgressStyle': 'middle',
+  'common.miniLyricAlwaysShow': false,
   'common.transparentWindow': false,
   'common.tryAutoUpdate': false,
   'common.showChangeLog': true,

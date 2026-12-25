@@ -6,34 +6,82 @@
     :leave-to-class="$style.blankHidden"
   >
     <div v-show="props.visible" :class="$style.noitem">
-      <div v-if="appSetting['search.isShowHotSearch'] || (appSetting['search.isShowHistorySearch'] && historyList.length)" class="scroll" :class="$style.noitemListContainer">
-        <dl v-if="appSetting['search.isShowHotSearch']" :class="[$style.cardSection, $style.noitemHotSearchList]">
-          <dt :class="$style.noitemListTitle">
-            <span :class="$style.titleBadge">
-              <Flame :size="14" :stroke-width="2" :class="$style.titleIcon" aria-hidden="true" />
-              {{ $t('search__hot_search') }}
-            </span>
-          </dt>
-          <div :class="$style.tagGroup">
-            <dd v-for="(item, index) in hotSearchList" :key="index" :class="$style.noitemListItem" @click="handleSearch(item)">{{ item }}</dd>
-          </div>
-        </dl>
-        <dl v-if="appSetting['search.isShowHistorySearch'] && historyList.length" :class="$style.cardSection">
-          <dt :class="$style.noitemListTitle">
-            <span :class="$style.titleBadge">
-              <Clock :size="14" :stroke-width="2" :class="$style.titleIcon" aria-hidden="true" />
-              {{ $t('history_search') }}
-            </span>
-            <button type="button" :class="$style.historyClearBtn" :aria-label="$t('history_clear')" @click="clearHistoryList">
-              <Trash2 :size="13" :stroke-width="1.9" aria-hidden="true" />
+      <div
+        v-if="hasContent"
+        v-scroll-edge-fade
+        class="scroll"
+        :class="$style.scrollCanvas"
+      >
+        <!-- Recent Search History (YesPlayMusic top priority) -->
+        <section
+          v-if="appSetting['search.isShowHistorySearch'] && historyList.length"
+          :class="$style.section"
+        >
+          <div :class="$style.sectionHead">
+            <h3 :class="$style.sectionTitle">{{ recentTitle }}</h3>
+            <button
+              type="button"
+              :class="$style.clearAction"
+              @click="clearHistoryList"
+            >
+              {{ clearLabel }}
             </button>
-          </dt>
-          <div :class="$style.tagGroup">
-            <dd v-for="(item, index) in historyList" :key="index + item" :class="$style.noitemListItem" :aria-label="$t('history_remove')" @contextmenu="removeHistoryWord(index)" @click="handleSearch(item)">{{ item }}</dd>
           </div>
-        </dl>
+
+          <div :class="$style.tagGroup">
+            <div
+              v-for="(item, index) in historyList"
+              :key="`${index}:${item}`"
+              :class="$style.historyTag"
+              role="button"
+              tabindex="0"
+              @click="handleSearch(item)"
+              @keydown.enter.prevent="handleSearch(item)"
+              @contextmenu.prevent="removeHistoryWord(index)"
+            >
+              <span :class="$style.tagText">{{ item }}</span>
+              <button
+                type="button"
+                :class="$style.tagRemoveBtn"
+                :aria-label="$t('history_remove')"
+                ignore-tip
+                @click.stop="removeHistoryWord(index)"
+              >
+                <X :size="12" :stroke-width="2.2" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Hot Searches (YesPlayMusic two-column ranked chart) -->
+        <section
+          v-if="appSetting['search.isShowHotSearch'] && hotColumns.length"
+          :class="$style.section"
+        >
+          <div :class="$style.sectionHead">
+            <h3 :class="$style.sectionTitle">{{ $t('search__hot_search') }}</h3>
+          </div>
+
+          <div :class="$style.hotColumns">
+            <div v-for="(col, colIdx) in hotColumns" :key="colIdx" :class="$style.hotColumn">
+              <button
+                v-for="entry in col"
+                :key="`${entry.rank}:${entry.word}`"
+                type="button"
+                :class="$style.hotRow"
+                @click="handleSearch(entry.word)"
+              >
+                <span :class="[$style.hotRank, { [$style.hotRankTop]: entry.rank <= 3 }]">
+                  {{ entry.rank }}
+                </span>
+                <span :class="$style.hotWord">{{ entry.word }}</span>
+              </button>
+            </div>
+          </div>
+        </section>
       </div>
-      <div v-else :class="$style.noitem_label">
+
+      <div v-else :class="$style.emptyHint">
         <p>{{ $t('search__welcome') }}</p>
       </div>
     </div>
@@ -41,13 +89,14 @@
 </template>
 
 <script setup>
-import { watch, shallowRef } from '@common/utils/vueTools'
-import { Clock, Flame, Trash2 } from '@lucide/vue'
+import { computed, shallowRef, watch } from '@common/utils/vueTools'
+import { X } from '@lucide/vue'
 import { historyList } from '@renderer/store/search/state'
 import { getHistoryList, removeHistoryWord, clearHistoryList } from '@renderer/store/search/action'
 import { getList } from '@renderer/store/hotSearch'
 import { appSetting } from '@renderer/store/setting'
 import { useRouter } from '@common/utils/vueRouter'
+import { useI18n } from '@root/lang'
 
 const props = defineProps({
   visible: Boolean,
@@ -57,13 +106,46 @@ const props = defineProps({
   },
 })
 
+const t = useI18n()
+const router = useRouter()
 const hotSearchList = shallowRef([])
+
+const MAX_HOT_ITEMS = 16
+
+const recentTitle = computed(() => {
+  const marker = t('song_list')
+  if (marker === '歌单') return '最近搜索'
+  if (marker === '歌單') return '最近搜尋'
+  return 'Recent Searches'
+})
+
+const clearLabel = computed(() => {
+  const marker = t('song_list')
+  if (marker === '歌单') return '清空'
+  if (marker === '歌單') return '清空'
+  return 'Clear'
+})
+
+const hotColumns = computed(() => {
+  const items = hotSearchList.value.slice(0, MAX_HOT_ITEMS)
+  if (!items.length) return []
+  const indexed = items.map((word, idx) => ({ word, rank: idx + 1 }))
+  const perCol = Math.ceil(indexed.length / 2)
+  const left = indexed.slice(0, perCol)
+  const right = indexed.slice(perCol)
+  return right.length ? [left, right] : [left]
+})
+
+const hasContent = computed(() => (
+  (appSetting['search.isShowHistorySearch'] && historyList.length > 0) ||
+  (appSetting['search.isShowHotSearch'] && hotColumns.value.length > 0)
+))
 
 if (appSetting['search.isShowHotSearch']) {
   watch(() => props.visible, (visible) => {
     if (!visible) return
     void getList(props.source).then(list => {
-      hotSearchList.value = list
+      hotSearchList.value = Array.isArray(list) ? list : []
     })
   }, {
     immediate: true,
@@ -73,7 +155,7 @@ if (appSetting['search.isShowHotSearch']) {
     if (!props.visible) return
     void getList(source).then(list => {
       if (source != props.source) return
-      hotSearchList.value = list
+      hotSearchList.value = Array.isArray(list) ? list : []
     })
   })
 }
@@ -82,7 +164,6 @@ if (appSetting['search.isShowHistorySearch']) {
   void getHistoryList()
 }
 
-const router = useRouter()
 const handleSearch = (text) => {
   void router.replace({
     path: '/search',
@@ -104,46 +185,53 @@ const handleSearch = (text) => {
   flex-flow: column nowrap;
 }
 
-.noitemListContainer {
-  padding: 12px 28px 24px;
+.scrollCanvas {
+  flex: 1 1 auto;
+  min-height: 0;
   height: 100%;
+  padding: 20px 40px 130px;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 36px;
 }
 
-.cardSection {
-  margin: 0;
-  padding: 18px 20px;
-  border-radius: 20px;
-  background-color: var(--ym-surface);
-  border: 1px solid var(--ym-line);
-  box-shadow: none;
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
-.noitemHotSearchList {
-  min-height: 92px;
-}
-
-.noitemListTitle {
+.sectionHead {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  color: var(--ym-ink);
-  padding-bottom: 12px;
-  font-size: 15px;
+  min-height: 28px;
+}
+
+.sectionTitle {
+  margin: 0;
+  font-size: 18px;
   font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ym-ink);
 }
 
-.titleBadge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
+.clearAction {
+  border: none;
+  background: transparent;
+  padding: 4px 6px;
+  border-radius: @radius-xs;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ym-muted);
+  cursor: pointer;
+  outline: none;
+  transition: color 140ms ease;
 
-.titleIcon {
-  color: var(--color-primary);
+  &:hover {
+    color: var(--ym-ink);
+  }
 }
 
 .tagGroup {
@@ -152,60 +240,136 @@ const handleSearch = (text) => {
   gap: 8px;
 }
 
-.noitemListItem {
+.historyTag {
+  position: relative;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: @radius-pill;
+  background-color: var(--ym-surface);
+  color: var(--ym-ink);
   display: inline-flex;
   align-items: center;
-  background-color: var(--ui-surface-muted);
-  padding: 6px 13px;
-  border-radius: @radius-pill;
-  .mixin-motion-crisp();
-  transition:
-    background-color var(--motion-dur-fast-xs) ease,
-    color var(--motion-dur-fast-xs) ease,
-    transform var(--motion-dur-press) var(--motion-spring-30);
-  .mixin-press-active(0.95);
+  gap: 6px;
+  max-width: 220px;
   cursor: pointer;
-  color: var(--color-font);
-  .mixin-ellipsis-1();
-  max-width: 180px;
-  font-size: 12.5px;
-  font-weight: 500;
+  outline: none;
+  transition: background-color 140ms ease;
 
-  &:hover {
-    background-color: var(--color-primary-alpha-900);
-    color: var(--color-primary);
+  &:hover,
+  &:focus-visible {
+    background-color: var(--ym-glass-hover);
+
+    .tagRemoveBtn {
+      opacity: 0.72;
+    }
   }
 }
 
-.historyClearBtn {
-  width: 26px;
-  height: 26px;
+.tagText {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  .mixin-ellipsis-1();
+}
+
+.tagRemoveBtn {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-right: -4px;
   padding: 0;
   border: none;
-  border-radius: @radius-pill;
+  border-radius: 50%;
   background: transparent;
-  color: var(--color-font-label);
-  cursor: pointer;
+  color: var(--ym-muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: color @transition-fast, background-color @transition-fast;
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 120ms ease,
+    color 120ms ease,
+    background-color 120ms ease;
 
   &:hover {
-    color: var(--color-primary);
-    background-color: var(--ui-hover-surface);
+    opacity: 1 !important;
+    color: var(--ym-ink);
+    background-color: var(--ym-glass-raised);
   }
 }
 
-.noitem_label {
+.hotColumns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 28px;
+  align-items: start;
+}
+
+.hotColumn {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.hotRow {
+  height: 48px;
+  margin: 0 -10px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 12px;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+  transition: background-color 140ms ease;
+
+  &:hover,
+  &:focus-visible {
+    background-color: var(--ym-surface);
+  }
+}
+
+.hotRank {
+  flex: none;
+  width: 28px;
+  text-align: center;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ym-faint);
+  .mixin-tabular-nums();
+
+  &.hotRankTop {
+    color: var(--ym-ink);
+    font-weight: 800;
+  }
+}
+
+.hotWord {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--ym-ink);
+  .mixin-ellipsis-1();
+}
+
+.emptyHint {
   height: 100%;
+  padding-bottom: 110px;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: center;
 
   p {
     margin: 0;
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 500;
     color: var(--ym-faint);
     text-align: center;
@@ -222,5 +386,27 @@ const handleSearch = (text) => {
 
 .blankHidden {
   opacity: 0;
+}
+
+:global(:root.disableAnimation) .blankEnterActive,
+:global(:root.disableAnimation) .blankLeaveActive {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .blankEnterActive,
+  .blankLeaveActive {
+    transition: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .scrollCanvas {
+    padding: 18px 24px 130px;
+  }
+
+  .hotColumns {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

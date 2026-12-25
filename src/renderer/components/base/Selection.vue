@@ -186,8 +186,8 @@ const handleValueChange = (encodedKey: string) => {
   }
 
   &[data-state='open'] {
-    background-color: var(--ui-card-bg);
-    border-color: var(--color-primary);
+    background-color: var(--ym-raised);
+    border-color: var(--ym-line-strong);
 
     .icon {
       transform: rotate(180deg);
@@ -195,12 +195,12 @@ const handleValueChange = (encodedKey: string) => {
   }
 
   &:hover:not([data-disabled]) {
-    background-color: var(--ui-hover-surface);
-    border-color: var(--ui-card-border-strong);
+    background-color: var(--ym-raised);
+    border-color: var(--ym-line-strong);
   }
 
   &:focus-visible {
-    box-shadow: 0 0 0 2.5px var(--color-primary-alpha-700);
+    box-shadow: 0 0 0 2px var(--ym-line-strong);
   }
 
   &[data-disabled] {
@@ -210,28 +210,22 @@ const handleValueChange = (encodedKey: string) => {
 }
 
 .list {
-  --select-shift: -4px;
   min-width: var(--radix-select-trigger-width);
   max-width: min(360px, 85vw);
   background-color: var(--ui-popover-bg);
-  border: 1px solid var(--ui-card-border);
-  box-shadow: @shadow-popover;
+  border: 1px solid var(--ym-line-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
   z-index: 1200;
-  border-radius: @radius-lg;
+  border-radius: 14px;
   overflow: hidden;
   max-height: min(320px, var(--radix-select-content-available-height, 320px));
   padding: 5px;
   box-sizing: border-box;
-  transform-origin: var(--radix-select-content-transform-origin);
   .mixin-motion-overlay();
-  animation: select-pop-in var(--motion-dur-fast) var(--motion-ease-snappy);
-
-  &[data-side='top'] {
-    --select-shift: 4px;
-  }
+  animation: select-pop-in var(--motion-dur-quick) var(--motion-ease-out);
 
   &[data-state='closed'] {
-    animation: select-pop-out var(--motion-dur-quick) var(--motion-ease-exit) forwards;
+    animation: select-pop-out var(--motion-dur-micro) var(--motion-ease-exit) forwards;
   }
 }
 
@@ -265,12 +259,12 @@ const handleValueChange = (encodedKey: string) => {
   }
 
   &[data-state='checked'] {
-    background-color: var(--color-primary-alpha-900);
-    color: var(--color-primary);
-    font-weight: 500;
+    background-color: var(--ym-surface);
+    color: var(--ym-ink);
+    font-weight: 600;
 
     &[data-highlighted] {
-      background-color: var(--color-primary-alpha-800);
+      background-color: var(--ym-raised);
     }
   }
 }
@@ -284,28 +278,24 @@ const handleValueChange = (encodedKey: string) => {
   flex: none;
   display: inline-flex;
   align-items: center;
-  color: var(--color-primary);
+  color: var(--ym-ink);
 }
 
 @keyframes select-pop-in {
   from {
     opacity: 0;
-    transform: scale(var(--motion-scale-popover)) translateY(var(--select-shift, -4px));
   }
   to {
     opacity: 1;
-    transform: scale(1) translateY(0);
   }
 }
 
 @keyframes select-pop-out {
   from {
     opacity: 1;
-    transform: scale(1) translateY(0);
   }
   to {
     opacity: 0;
-    transform: scale(var(--motion-scale-close)) translateY(var(--select-shift, -4px));
   }
 }
 </style>

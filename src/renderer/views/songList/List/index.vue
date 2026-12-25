@@ -5,7 +5,15 @@
         <tag-list :source="source" :tag-id="tagId" :sort-id="sortId" />
         <sort-tab :source="source" :tag-id="tagId" :sort-id="sortId" />
       </div>
-      <base-btn :class="$style.btn" outline min @click="visibleOpenSongListModal = true">{{ $t('songlist__import_input_show_btn') }}</base-btn>
+      <button
+        type="button"
+        :class="$style.importBtn"
+        ignore-tip
+        @click="visibleOpenSongListModal = true"
+      >
+        <Link2 :size="14" :stroke-width="2" aria-hidden="true" />
+        <span>{{ $t('songlist__import_input_show_btn') }}</span>
+      </button>
       <base-selection :model-value="source" :class="$style.select" :list="sourceList" item-key="id" item-name="name" @update:model-value="handleToggleSource" />
     </div>
     <list-view :source="source" :tag-id="tagId" :sort-id="sortId" :page="page">
@@ -49,7 +57,7 @@
 
 <script lang="ts">
 import { computed, ref } from '@common/utils/vueTools'
-import { ChevronLeft, ChevronRight } from '@lucide/vue'
+import { ChevronLeft, ChevronRight, Link2 } from '@lucide/vue'
 import { getSongListSetting, setSongListSetting } from '@renderer/utils/data'
 import DiscoverBentoHero from './components/DiscoverBentoHero.vue'
 import TagList from './components/TagList.vue'
@@ -112,6 +120,7 @@ export default {
   components: {
     ChevronLeft,
     ChevronRight,
+    Link2,
     DiscoverBentoHero,
     TagList,
     SortTab,
@@ -203,9 +212,36 @@ export default {
   gap: 10px;
 }
 
-.btn {
+.importBtn {
   flex: none;
-  border-radius: @radius-pill !important;
+  height: 32px;
+  padding: 0 13px;
+  border: 1px solid var(--ym-line);
+  border-radius: @radius-pill;
+  background-color: var(--ym-surface);
+  color: var(--ym-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  outline: none;
+  box-sizing: border-box;
+  transition:
+    background-color var(--motion-dur-fast-xs) var(--motion-ease-out),
+    border-color var(--motion-dur-fast-xs) var(--motion-ease-out);
+
+  svg {
+    flex: none;
+    opacity: 0.78;
+  }
+
+  &:hover {
+    background-color: var(--ym-raised);
+    border-color: var(--ym-line-strong);
+  }
 }
 
 
@@ -217,11 +253,11 @@ export default {
 
   :global {
     .label-content {
-      background-color: var(--ui-card-bg);
-      border-color: var(--ui-card-border);
+      background-color: var(--ym-surface);
+      border-color: var(--ym-line);
       border-radius: @radius-pill;
-      height: 30px;
-      color: var(--color-font);
+      height: 32px;
+      color: var(--ym-ink);
     }
   }
 }

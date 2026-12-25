@@ -7,7 +7,7 @@
     <div v-else :class="$style.topSpacer" :data-tauri-drag-region="isFullscreen ? null : 'deep'" />
 
     <div :data-tauri-drag-region="isFullscreen ? null : 'deep'" :class="$style.brandWrap">
-      <router-link to="/songList/list" :class="$style.brandMark" aria-label="LX Music">
+      <router-link to="/songList/list" :class="$style.brandMark" aria-label="LX Music" ignore-tip>
         <Music2 :size="20" :stroke-width="2.2" aria-hidden="true" />
       </router-link>
     </div>

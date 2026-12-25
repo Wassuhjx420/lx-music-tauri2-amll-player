@@ -1,13 +1,39 @@
 <template>
   <div :class="$style.list">
-    <div :class="$style.listToolbar">
-      <div :class="$style.listHeading">
-        <h2 v-if="listName" :class="$style.listTitle">{{ listName }}</h2>
-        <span :class="$style.listCount">{{ list.length }}</span>
-      </div>
-      <div :class="$style.toolbarRight">
-        <search-list :list="list" @action="handleMusicSearchAction" />
-      </div>
+    <div :class="[$style.listToolbar, { [$style.toolbarCompact]: hideTitle }]">
+      <template v-if="hideTitle">
+        <search-list :list="displayList" align="left" @action="handleMusicSearchAction" />
+        <div ref="sortTabsRef" :class="$style.sortTabs" role="tablist">
+          <div
+            v-show="sortUnderlineVisible"
+            :class="[$style.sortUnderline, { [$style.sortUnderlineAnimate]: sortUnderlineAnimate }]"
+            :style="sortUnderlineStyle"
+            aria-hidden="true"
+          />
+          <button
+            v-for="tab in sortOptions"
+            :key="tab.id"
+            :data-indicator-key="tab.id"
+            type="button"
+            role="tab"
+            ignore-tip
+            :aria-selected="sortMode === tab.id"
+            :class="[$style.sortTab, { [$style.active]: sortMode === tab.id }]"
+            @click="handleSelectSort(tab.id)"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
+      </template>
+      <template v-else>
+        <div :class="$style.listHeading">
+          <h2 v-if="listName" :class="$style.listTitle">{{ listName }}</h2>
+          <span :class="$style.listCount">{{ displayList.length }}</span>
+        </div>
+        <div :class="$style.toolbarRight">
+          <search-list :list="displayList" @action="handleMusicSearchAction" />
+        </div>
+      </template>
     </div>
     <div class="thead">
       <table>
@@ -30,19 +56,19 @@
         </thead>
       </table>
     </div>
-    <div v-show="list.length" ref="dom_listContent" :class="$style.content">
+    <div v-show="displayList.length" ref="dom_listContent" :class="$style.content">
       <base-virtualized-list
-        v-if="actionButtonsVisible" ref="listRef" v-slot="{ item, index }" :list="list" key-name="id"
-        :item-height="listItemHeight" container-class="scroll" content-class="list"
+        v-if="actionButtonsVisible" ref="listRef" v-slot="{ item, index }" :list="displayList" key-name="id"
+        :item-height="listItemHeight" container-class="scroll" :content-class="['list', $style.listPadBottom].join(' ')"
         @scroll="saveListPosition" @contextmenu.capture="handleListRightClick"
       >
         <div
-          class="list-item" :class="[{ [$style.active]: playerInfo.isPlayList && playerInfo.playIndex === index }, { selected: selectedIndex == index || rightClickSelectedIndex == index }, { active: selectedList.includes(item) }, { disabled: !assertApiSupport(item.source) }]"
+          class="list-item" :class="[{ [$style.active]: isPlayingItem(item) }, { selected: selectedIndex == index || rightClickSelectedIndex == index }, { active: selectedList.includes(item) }, { disabled: !assertApiSupport(item.source) }]"
           @click="handleListItemClick($event, index)" @contextmenu="handleListItemRightClick($event, index)"
         >
           <div class="list-item-cell no-select" :class="$style.num" style="flex: 0 0 5%;">
             <transition name="play-active">
-              <div v-if="playerInfo.isPlayList && playerInfo.playIndex === index" :class="$style.playIcon">
+              <div v-if="isPlayingItem(item)" :class="$style.playIcon">
                 <common-playing-bars :size="15" />
               </div>
               <div v-else class="num">{{ index + 1 }}</div>
@@ -62,25 +88,25 @@
             <span v-if="canOpenAlbum(item)" class="select album-link" :aria-label="item.meta.albumName" @click.stop="toAlbum(item)">{{ item.meta.albumName }}</span>
             <span v-else class="select" :aria-label="item.meta.albumName">{{ item.meta.albumName }}</span>
           </div>
-          <div class="list-item-cell" style="flex: 0 0 9%;"><span class="no-select">{{ item.interval || '--/--' }}</span></div>
+          <div class="list-item-cell" style="flex: 0 0 9%;"><span class="no-select" :class="$style.timeCell">{{ item.interval || '--/--' }}</span></div>
           <div class="list-item-cell list-item-actions" style="flex: 0 0 16%; padding-left: 0; padding-right: 0;">
             <material-list-buttons :index="index" :download-btn="assertApiSupport(item.source) && item.source != 'local'" @btn-click="handleListBtnClick" />
           </div>
         </div>
       </base-virtualized-list>
       <base-virtualized-list
-        v-else ref="listRef" v-slot="{ item, index }" :list="list" key-name="id"
-        :item-height="listItemHeight" container-class="scroll" content-class="list"
+        v-else ref="listRef" v-slot="{ item, index }" :list="displayList" key-name="id"
+        :item-height="listItemHeight" container-class="scroll" :content-class="['list', $style.listPadBottom].join(' ')"
         @scroll="saveListPosition" @contextmenu.capture="handleListRightClick"
       >
         <div
           class="list-item"
-          :class="[{ [$style.active]: playerInfo.isPlayList && playerInfo.playIndex === index }, { selected: selectedIndex == index || rightClickSelectedIndex == index }, { active: selectedList.includes(item) }, { disabled: !assertApiSupport(item.source) }]"
+          :class="[{ [$style.active]: isPlayingItem(item) }, { selected: selectedIndex == index || rightClickSelectedIndex == index }, { active: selectedList.includes(item) }, { disabled: !assertApiSupport(item.source) }]"
           @click="handleListItemClick($event, index)" @contextmenu="handleListItemRightClick($event, index)"
         >
           <div class="list-item-cell no-select" :class="$style.num" style="flex: 0 0 5%;">
             <transition name="play-active">
-              <div v-if="playerInfo.isPlayList && playerInfo.playIndex === index" :class="$style.playIcon">
+              <div v-if="isPlayingItem(item)" :class="$style.playIcon">
                 <common-playing-bars :size="15" />
               </div>
               <div v-else class="num">{{ index + 1 }}</div>
@@ -100,11 +126,14 @@
             <span v-if="canOpenAlbum(item)" class="select album-link" :aria-label="item.meta.albumName" @click.stop="toAlbum(item)">{{ item.meta.albumName }}</span>
             <span v-else class="select" :aria-label="item.meta.albumName">{{ item.meta.albumName }}</span>
           </div>
-          <div class="list-item-cell" style="flex: 0 0 10%;"><span class="no-select">{{ item.interval || '--/--' }}</span></div>
+          <div class="list-item-cell" style="flex: 0 0 10%;"><span class="no-select" :class="$style.timeCell">{{ item.interval || '--/--' }}</span></div>
         </div>
       </base-virtualized-list>
     </div>
-    <div v-show="!list.length" :class="$style.noItem">
+    <div v-show="!displayList.length" :class="$style.noItem">
+      <div :class="$style.emptyIcon">
+        <ListMusic :size="26" :stroke-width="1.7" aria-hidden="true" />
+      </div>
       <p v-text="$t('no_item')" />
     </div>
     <common-list-add-modal
@@ -134,7 +163,6 @@
       :show-remove="true"
       @update:show="handleMenuVisibleChange"
       @play="handleMenuPlay"
-      @play-next="handleMenuPlayNext"
       @add-to-queue="handleMenuAddToQueue"
       @toggle-like="handleMenuToggleLike"
       @add-to-playlist="handleMenuAddToPlaylist"
@@ -152,12 +180,14 @@
 <script>
 import { LIST_IDS } from '@common/constants'
 import { useRouter } from '@common/utils/vueRouter'
-import { computed, ref } from '@common/utils/vueTools'
+import { computed, ref, watch } from '@common/utils/vueTools'
+import { ListMusic } from '@lucide/vue'
 import { clipboardWriteText } from '@common/utils/electron'
 import { assertApiSupport } from '@renderer/store/utils'
 import { addTempPlayList } from '@renderer/store/player/action'
 import { addListMusics, removeListMusics, checkListExistMusic } from '@renderer/store/list/action'
 import { showToast } from '@renderer/utils/toast'
+import { useSlidingIndicator } from '@renderer/utils/compositions/useSlidingIndicator'
 import TrackContextMenu from '@renderer/components/common/TrackContextMenu.vue'
 import SearchList from './components/SearchList.vue'
 import MusicToggleModal from './components/MusicToggleModal.vue'
@@ -175,6 +205,7 @@ import useAlbumLink from '@renderer/utils/useAlbumLink'
 export default {
   name: 'MusicList',
   components: {
+    ListMusic,
     SearchList,
     TrackContextMenu,
     MusicToggleModal,
@@ -183,6 +214,10 @@ export default {
     listId: {
       type: String,
       required: true,
+    },
+    hideTitle: {
+      type: Boolean,
+      default: false,
     },
   },
   emits: ['show-menu'],
@@ -238,17 +273,72 @@ export default {
       excludeListIds,
     } = useListInfo({ props, onLoadedList })
 
+    const sortMode = ref('default')
+    const sortDir = ref('asc')
+    const sortTabsRef = ref(null)
+
+    const sortOptions = computed(() => {
+      const dirLabel = sortDir.value === 'desc' ? 'Z-A' : 'A-Z'
+      return [
+        { id: 'default', label: '默认' },
+        { id: 'title', label: `歌名 ${sortMode.value === 'title' ? dirLabel : 'A-Z'}` },
+        { id: 'album', label: `专辑 ${sortMode.value === 'album' ? dirLabel : 'A-Z'}` },
+      ]
+    })
+
+    const handleSelectSort = (mode) => {
+      if (mode === 'default') {
+        sortMode.value = 'default'
+        sortDir.value = 'asc'
+        return
+      }
+      if (sortMode.value === mode) {
+        sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc'
+      } else {
+        sortMode.value = mode
+        sortDir.value = 'asc'
+      }
+    }
+
+    const {
+      pillVisible: sortUnderlineVisible,
+      pillAnimate: sortUnderlineAnimate,
+      pillStyle: sortUnderlineStyle,
+    } = useSlidingIndicator(sortTabsRef, () => sortMode.value, {
+      mode: 'underline',
+      watchSource: () => sortOptions.value.map(t => t.label).join('|'),
+    })
+
+    watch(() => props.listId, () => {
+      sortMode.value = 'default'
+      sortDir.value = 'asc'
+    })
+
+    const displayList = computed(() => {
+      if (sortMode.value === 'default') return list.value
+      const dir = sortDir.value === 'desc' ? -1 : 1
+      return [...list.value].sort((a, b) => {
+        const av = sortMode.value === 'title' ? (a.name || '') : (a.meta?.albumName || '')
+        const bv = sortMode.value === 'title' ? (b.name || '') : (b.meta?.albumName || '')
+        return av.localeCompare(bv) * dir
+      })
+    })
+
+    const isPlayingItem = (item) => {
+      return Boolean(playerInfo.value.isPlayList && playerInfo.value.playingId && playerInfo.value.playingId === item.id)
+    }
+
     const {
       selectedList,
       listItemHeight,
       handleSelectData,
       removeAllSelect,
-    } = useList({ listRef, list })
+    } = useList({ listRef, list: displayList })
 
     const {
       handlePlayMusic,
       doubleClickPlay,
-    } = usePlay({ props, selectedList, list, removeAllSelect })
+    } = usePlay({ props, selectedList, list: displayList, removeAllSelect })
 
     const {
       isShowListAdd,
@@ -258,27 +348,27 @@ export default {
       selectedAddMusicInfo,
       handleShowMusicAddModal,
       handleShowMusicMoveModal,
-    } = useMusicAdd({ selectedList, list })
+    } = useMusicAdd({ selectedList, list: displayList })
 
     const {
       isShowDownload,
       isShowDownloadMultiple,
       selectedDownloadMusicInfo,
       handleShowDownloadModal,
-    } = useMusicDownload({ selectedList, list })
+    } = useMusicDownload({ selectedList, list: displayList })
 
     const {
       handleShowMusicToggleModal,
       isShowMusicToggleModal,
       selectedToggleMusicInfo,
       toggleSource,
-    } = useMusicToggle(props, list)
+    } = useMusicToggle(props, displayList, list)
 
     const {
       handleSearch,
       handleCopyName,
       handleRemoveMusic,
-    } = useMusicActions({ props, list, removeAllSelect, selectedList })
+    } = useMusicActions({ props, list: displayList, removeAllSelect, selectedList })
 
     const { handleMusicSearchAction } = useSearch({
       setSelectedIndex,
@@ -286,7 +376,7 @@ export default {
       listRef,
     })
 
-    const { saveListPosition, restoreScroll } = useListScroll({ props, listRef, list, handleRestoreScroll })
+    const { saveListPosition, restoreScroll } = useListScroll({ props, listRef, list: displayList, handleRestoreScroll })
 
 
     const handleListItemClick = (event, index) => {
@@ -295,7 +385,7 @@ export default {
       doubleClickPlay(index)
     }
     const handleListItemRightClick = (event, index) => {
-      const track = list.value[index]
+      const track = displayList.value[index]
       if (!track) return
       rightClickSelectedIndex.value = index
       menuTargetIndex.value = index
@@ -316,12 +406,6 @@ export default {
     }
     const handleMenuPlay = () => {
       if (menuTargetIndex.value >= 0) handlePlayMusic(menuTargetIndex.value)
-    }
-    const handleMenuPlayNext = () => {
-      const track = menuTargetTrack.value
-      if (!track) return
-      addTempPlayList([{ listId: props.listId, musicInfo: track, isTop: true }])
-      showToast('已添加到下一首播放')
     }
     const handleMenuAddToQueue = () => {
       const track = menuTargetTrack.value
@@ -430,7 +514,6 @@ export default {
       menuCanOpenAlbum,
       handleMenuVisibleChange,
       handleMenuPlay,
-      handleMenuPlayNext,
       handleMenuAddToQueue,
       handleMenuToggleLike,
       handleMenuAddToPlaylist,
@@ -460,8 +543,17 @@ export default {
       handleMusicSearchAction,
 
       list,
+      displayList,
       listName,
       playerInfo,
+      isPlayingItem,
+      sortMode,
+      sortOptions,
+      sortTabsRef,
+      sortUnderlineVisible,
+      sortUnderlineAnimate,
+      sortUnderlineStyle,
+      handleSelectSort,
 
       saveListPosition,
       isShowSource,
@@ -501,20 +593,27 @@ export default {
   }
   :global {
     .label-source {
-      color: var(--color-primary);
-      padding: 5px;
-      font-size: .8em;
-      line-height: 1.2;
-      opacity: .75;
       display: inline-block;
+      margin-left: 4px;
+      padding: 1.5px 6px;
+      border-radius: 5px;
+      background-color: var(--ym-glass-surface);
+      border: 1px solid var(--ym-line);
+      color: var(--ym-faint);
+      font-size: 10.5px;
+      font-weight: 600;
+      line-height: 1.25;
+      letter-spacing: 0.02em;
+      vertical-align: middle;
     }
   }
 }
 
 .listToolbar {
   flex: none;
-  height: 38px;
-  padding: 0 calc(var(--ym-lib-switch-w, 248px) + 38px) 0 24px;
+  height: 40px;
+  margin-bottom: 4px;
+  padding: 0 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -522,6 +621,70 @@ export default {
   box-sizing: border-box;
   position: relative;
   z-index: 25;
+}
+
+.toolbarCompact {
+  height: 44px;
+  padding: 2px 24px 8px;
+  margin-bottom: 2px;
+}
+
+.sortTabs {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.sortUnderline {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px;
+  background-color: var(--ym-ink);
+  pointer-events: none;
+  transition: none;
+  .mixin-motion-crisp();
+
+  &.sortUnderlineAnimate {
+    transition:
+      transform var(--motion-dur-glide) var(--motion-ease-glide),
+      width var(--motion-dur-fast) var(--motion-ease-snappy);
+  }
+}
+
+.sortTab {
+  position: relative;
+  border: none;
+  background: transparent;
+  padding: 6px 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ym-muted);
+  cursor: pointer;
+  outline: none;
+  white-space: nowrap;
+  transition: color var(--motion-dur-quick) var(--motion-ease-out);
+
+  &:hover {
+    color: var(--ym-ink);
+  }
+
+  &.active {
+    color: var(--ym-ink);
+  }
+}
+
+.timeCell {
+  font-size: 12.5px;
+  color: var(--ym-muted);
+  .mixin-tabular-nums();
+}
+
+.listPadBottom {
+  padding-bottom: 110px;
 }
 
 .listHeading {
@@ -587,15 +750,30 @@ export default {
 .noItem {
   position: relative;
   height: 100%;
+  padding-bottom: 72px;
   display: flex;
   flex-flow: column nowrap;
   justify-content: center;
   align-items: center;
+  gap: 12px;
 
   p {
-    font-size: 24px;
-    color: var(--color-font-label);
+    margin: 0;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--ym-faint);
   }
+}
+
+.emptyIcon {
+  width: 56px;
+  height: 56px;
+  border-radius: 18px;
+  background-color: var(--ym-surface);
+  color: var(--ym-faint);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 </style>

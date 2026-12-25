@@ -2,7 +2,7 @@
   <div :class="$style.settingRoot">
     <h1 :class="$style.pageHeroTitle">{{ $t('setting') }}</h1>
     <div :class="$style.main">
-      <div class="scroll" :class="$style.toc">
+      <div v-scroll-edge-fade class="scroll" :class="$style.toc">
         <ul ref="tocListRef" :class="$style.tocList" role="toolbar">
           <li
             v-show="tocPillVisible"
@@ -34,7 +34,7 @@
           </li>
         </ul>
       </div>
-      <div ref="dom_content_ref" class="scroll" :class="$style.setting">
+      <div ref="dom_content_ref" v-scroll-edge-fade class="scroll" :class="$style.setting">
         <div :class="$style.settingInner">
           <dl :class="$style.settingBody">
             <transition

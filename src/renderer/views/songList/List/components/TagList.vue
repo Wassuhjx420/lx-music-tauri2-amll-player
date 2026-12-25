@@ -130,8 +130,9 @@ onBeforeUnmount(() => {
 
   &.active {
     .label {
-      border-color: var(--color-primary);
-      color: var(--color-primary);
+      border-color: var(--ym-line-strong);
+      background-color: var(--ym-raised);
+      color: var(--ym-ink);
 
       .icon {
         transform: rotate(180deg);
@@ -139,24 +140,22 @@ onBeforeUnmount(() => {
     }
     .popup {
       opacity: 1;
-      transform: translateY(0) scale(1);
       pointer-events: initial;
     }
   }
 }
 
 .label {
-  height: 30px;
+  height: 32px;
   padding: 0 12px 0 14px;
-  background-color: var(--ui-card-bg);
-  border: 1px solid var(--ui-card-border);
+  background-color: var(--ym-surface);
+  border: 1px solid var(--ym-line);
   border-radius: @radius-pill;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
   transition: color @transition-fast, border-color @transition-fast, background-color @transition-fast;
   box-sizing: border-box;
-  color: var(--color-font);
+  color: var(--ym-ink);
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -166,13 +165,14 @@ onBeforeUnmount(() => {
   outline: none;
 
   &:hover {
-    border-color: var(--ui-card-border-strong);
+    background-color: var(--ym-raised);
+    border-color: var(--ym-line-strong);
   }
 }
 
 .icon {
   flex: none;
-  transition: transform @spring-snappy;
+  transition: transform var(--motion-dur-fast) var(--motion-ease-out);
 }
 
 .popup {
@@ -181,14 +181,12 @@ onBeforeUnmount(() => {
   width: 645px;
   left: 0;
   margin-top: 8px;
-  border-radius: @radius-lg;
+  border-radius: 16px;
   background-color: var(--ui-popover-bg);
-  border: 1px solid var(--ui-card-border);
-  box-shadow: @shadow-popover;
+  border: 1px solid var(--ym-line-strong);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.16);
   opacity: 0;
-  transform: translateY(-4px) scale(0.98);
-  transform-origin: 0 0;
-  transition: transform @spring-snappy, opacity @transition-fast;
+  transition: opacity var(--motion-dur-quick) var(--motion-ease-out);
   max-height: 280px;
   z-index: 50;
   pointer-events: none;
@@ -213,23 +211,23 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   margin: 4px;
-  background-color: var(--ui-surface-muted);
-  border: 1px solid transparent;
+  background-color: var(--ym-surface);
+  border: none;
   padding: 5px 12px;
   border-radius: @radius-pill;
   font-size: 12.5px;
-  color: var(--color-font);
-  transition: background-color @transition-fast, color @transition-fast, border-color @transition-fast;
+  font-weight: 500;
+  color: var(--ym-ink);
+  transition: background-color @transition-fast, color @transition-fast;
   cursor: pointer;
 
   &:hover {
-    background-color: var(--ui-hover-surface);
-    color: var(--color-primary);
+    background-color: var(--ym-raised);
   }
 
   &.activeTag {
-    background-color: var(--color-primary);
-    color: #fff;
+    background-color: var(--ym-cta-bg);
+    color: var(--ym-cta-ink);
     font-weight: 600;
   }
 }

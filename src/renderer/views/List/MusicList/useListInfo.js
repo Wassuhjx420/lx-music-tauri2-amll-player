@@ -30,6 +30,7 @@ export default ({ props, onLoadedList }) => {
   const playerInfo = computed(() => ({
     isPlayList: playMusicInfo.listId == props.listId,
     playIndex: playInfo.playIndex,
+    playingId: playMusicInfo.musicInfo?.id ?? '',
   }))
 
   const setSelectedIndex = index => {

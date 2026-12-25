@@ -1,5 +1,5 @@
 import { ref } from '@common/utils/vueTools'
-import { getAndSetSingerDetail, setSingerAlbumList } from '@renderer/store/singer/action'
+import { appendSingerAlbumPage, getAndSetSingerDetail, setSingerAlbumList } from '@renderer/store/singer/action'
 import { singerDetailInfo } from '@renderer/store/singer/state'
 import { playSingerDetail } from './action'
 
@@ -24,6 +24,10 @@ export default () => {
     }).catch(_ => _)
   }
 
+  const loadMoreAlbums = async() => {
+    return appendSingerAlbumPage(singerDetailInfo.source, singerDetailInfo.id, singerDetailInfo.name)
+  }
+
   const handlePlayList = (index: number) => {
     void playSingerDetail(singerDetailInfo.id, singerDetailInfo.source, singerDetailInfo.songList, index)
   }
@@ -34,6 +38,7 @@ export default () => {
     singerDetailInfo,
     getListData,
     getAlbumPage,
+    loadMoreAlbums,
     handlePlayList,
   }
 }

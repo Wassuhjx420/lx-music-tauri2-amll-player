@@ -1,5 +1,5 @@
 <template>
-  <div ref="scrollRef" :class="$style.overview" class="scroll">
+  <div ref="scrollRef" v-scroll-edge-fade :class="$style.overview" class="scroll">
     <div v-if="isAllEmpty && !isLoading" :class="$style.emptyState">
       <p>{{ emptyMessage }}</p>
     </div>
@@ -15,8 +15,15 @@
             <div
               v-for="song in songsPreview"
               :key="song.id"
-              :class="[$style.songRow, { [$style.playing]: isPlayingSong(song) }]"
+              :class="[
+                $style.songRow,
+                {
+                  [$style.playing]: isPlayingSong(song),
+                  [$style.menuSelected]: isShowItemMenu && menuTargetTrack?.id === song.id,
+                },
+              ]"
               @dblclick="handlePlaySong(song)"
+              @contextmenu.prevent="handleRowRightClick($event, song)"
             >
               <div :class="$style.songMain">
                 <div :class="$style.coverWrap" @click.stop="handlePlaySong(song)" @dblclick.stop>
@@ -147,13 +154,6 @@
                 </div>
               </div>
               <div :class="$style.artistName">{{ artist.name }}</div>
-              <button
-                type="button"
-                :class="$style.artistBtn"
-                @click.stop="openArtist(artist)"
-              >
-                {{ $t('search__artist_view') }}
-              </button>
             </div>
           </div>
         </section>
@@ -194,6 +194,36 @@
         </section>
       </div>
     </div>
+
+    <common-download-modal v-model:show="isShowDownload" :music-info="menuTargetTrack" teleport="#root" />
+    <MusicToggleModal
+      v-model:show="isShowMusicToggleModal"
+      :music-info="menuTargetTrack ?? undefined"
+      @toggle="handleConfirmToggleSource"
+    />
+    <TrackContextMenu
+      :show="isShowItemMenu"
+      :x="menuLocation.x"
+      :y="menuLocation.y"
+      :track="menuTargetTrack"
+      :liked="menuTargetLiked"
+      :show-like-action="true"
+      :show-add-to-playlist="true"
+      :show-download="menuCanDownload"
+      :show-toggle-source="menuCanToggleSource"
+      :show-copy-name="true"
+      :can-open-album="menuCanOpenAlbum"
+      @update:show="handleMenuVisibleChange"
+      @play="handleMenuPlay"
+      @add-to-queue="handleMenuAddToQueue"
+      @toggle-like="handleMenuToggleLike"
+      @add-to-playlist="handleMenuAddToPlaylist"
+      @download="handleMenuDownload"
+      @toggle-source="handleMenuToggleSource"
+      @copy-name="handleMenuCopyName"
+      @open-album="handleMenuOpenAlbum"
+      @open-artist="handleMenuOpenArtist"
+    />
   </div>
 </template>
 
@@ -211,10 +241,18 @@ import { search as searchSonglist, listInfos as songlistListInfos } from '@rende
 import type { ListInfoItem } from '@renderer/store/songList/state'
 import { loveList } from '@renderer/store/list/state'
 import { addListMusics, getListMusics, removeListMusics, setTempList } from '@renderer/store/list/action'
+import { addTempPlayList } from '@renderer/store/player/action'
 import { playMusicInfo } from '@renderer/store/player/state'
 import { playList } from '@renderer/core/player/action'
+import { playNext } from '@renderer/core/player'
+import { appSetting } from '@renderer/store/setting'
 import { assertApiSupport } from '@renderer/store/utils'
+import { clipboardWriteText } from '@common/utils/electron'
+import { formatMusicName } from '@renderer/utils'
+import { showToast } from '@renderer/utils/toast'
 import { toThumbPicUrl } from '@renderer/components/common/musicPicLoader'
+import TrackContextMenu from '@renderer/components/common/TrackContextMenu.vue'
+import MusicToggleModal from '@renderer/views/List/MusicList/components/MusicToggleModal.vue'
 import useAlbumLink from '@renderer/utils/useAlbumLink'
 import { useI18n } from '@root/lang'
 
@@ -372,11 +410,107 @@ const toggleLoveSong = async(song: LX.Music.MusicInfo) => {
     next.delete(song.id)
     lovedIds.value = next
     await removeListMusics({ listId: loveList.id, ids: [song.id] })
+    showToast('已取消喜欢')
   } else {
     next.add(song.id)
     lovedIds.value = next
     await addListMusics(loveList.id, [song])
+    showToast('已添加到我喜欢的音乐')
   }
+}
+
+// ---- right-click context menu ----
+const isShowItemMenu = ref(false)
+const menuLocation = ref({ x: 0, y: 0 })
+const menuTargetTrack = ref<LX.Music.MusicInfo | null>(null)
+const isShowDownload = ref(false)
+const isShowMusicToggleModal = ref(false)
+
+const menuTargetLiked = computed(() => {
+  const track = menuTargetTrack.value
+  return track ? lovedIds.value.has(track.id) : false
+})
+const menuCanDownload = computed(() => {
+  const track = menuTargetTrack.value
+  return Boolean(track && appSetting['download.enable'] && assertApiSupport(track.source))
+})
+const menuCanToggleSource = computed(() => Boolean(menuTargetTrack.value))
+const menuCanOpenAlbum = computed(() => {
+  const track = menuTargetTrack.value
+  return track ? canOpenAlbum(track) : false
+})
+
+const handleRowRightClick = (event: MouseEvent, song: LX.Music.MusicInfo) => {
+  menuTargetTrack.value = song
+  menuLocation.value = { x: event.clientX, y: event.clientY }
+  isShowItemMenu.value = true
+}
+
+const handleMenuVisibleChange = (val: boolean) => {
+  isShowItemMenu.value = val
+}
+
+const handleMenuPlay = () => {
+  if (menuTargetTrack.value) void handlePlaySong(menuTargetTrack.value)
+}
+
+const handleMenuAddToQueue = () => {
+  const track = menuTargetTrack.value
+  if (!track) return
+  addTempPlayList([{ listId: LIST_IDS.PLAY_LATER, musicInfo: track, isTop: false }])
+  showToast('已加入播放队列')
+}
+
+const handleMenuToggleLike = () => {
+  if (menuTargetTrack.value) void toggleLoveSong(menuTargetTrack.value)
+}
+
+const handleMenuAddToPlaylist = () => {
+  if (menuTargetTrack.value) emit('add-to-list', menuTargetTrack.value)
+}
+
+const handleMenuDownload = () => {
+  if (!menuTargetTrack.value) return
+  isShowDownload.value = true
+}
+
+const handleMenuToggleSource = () => {
+  if (!menuTargetTrack.value) return
+  isShowMusicToggleModal.value = true
+}
+
+const handleConfirmToggleSource = (nextInfo: LX.Music.MusicInfoOnline) => {
+  isShowMusicToggleModal.value = false
+  if (!nextInfo) return
+  const isPlaying = Boolean(playMusicInfo.musicInfo)
+  addTempPlayList([{ listId: LIST_IDS.PLAY_LATER, musicInfo: nextInfo, isTop: true }])
+  if (isPlaying) void playNext()
+  showToast('已切换音源并播放')
+}
+
+const handleMenuCopyName = () => {
+  const track = menuTargetTrack.value
+  if (!track) return
+  clipboardWriteText(formatMusicName(appSetting['download.fileName'], track.name, track.singer))
+  showToast('已复制歌曲名')
+}
+
+const handleMenuOpenAlbum = () => {
+  const track = menuTargetTrack.value
+  if (track && canOpenAlbum(track)) toAlbum(track)
+}
+
+const handleMenuOpenArtist = (artistName: string) => {
+  const track = menuTargetTrack.value
+  if (!track || !artistName) return
+  void router.push({
+    path: '/singer/detail',
+    query: {
+      source: track.source,
+      name: artistName.trim(),
+      fromName: route.name as string,
+    },
+  })
 }
 
 const openDetail = (path: string, item: ListInfoItem) => {
@@ -403,7 +537,7 @@ const openPlaylist = (item: ListInfoItem) => { openDetail('/songList/detail', it
 .overview {
   position: absolute;
   inset: 0;
-  padding: 14px 28px 28px;
+  padding: 14px 40px 110px;
   box-sizing: border-box;
 }
 
@@ -520,6 +654,10 @@ const openPlaylist = (item: ListInfoItem) => { openDetail('/songList/detail', it
     .playingBars {
       color: var(--color-primary);
     }
+  }
+
+  &.menuSelected {
+    background-color: var(--ym-glass-surface);
   }
 }
 
@@ -734,24 +872,6 @@ const openPlaylist = (item: ListInfoItem) => { openDetail('/songList/detail', it
   font-weight: 600;
   color: var(--ym-ink);
   .mixin-ellipsis-1();
-}
-
-.artistBtn {
-  flex: none;
-  height: 30px;
-  padding: 0 14px;
-  border-radius: @radius-pill;
-  border: 1px solid var(--ym-line-strong);
-  background-color: var(--ym-glass-surface);
-  color: var(--ym-ink);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color @transition-fast, border-color @transition-fast;
-
-  &:hover {
-    background-color: var(--ym-glass-raised);
-  }
 }
 
 .playlistRows {

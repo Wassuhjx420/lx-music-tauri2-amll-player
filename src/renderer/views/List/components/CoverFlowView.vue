@@ -992,7 +992,7 @@ onBeforeUnmount(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
-  padding: 6px 26px 18px;
+  padding: 6px 26px 108px;
   box-sizing: border-box;
   outline: none;
   overflow: hidden;

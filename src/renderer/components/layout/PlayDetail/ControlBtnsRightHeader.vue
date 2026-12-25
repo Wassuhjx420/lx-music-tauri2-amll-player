@@ -1,14 +1,14 @@
 <template>
   <div :data-tauri-drag-region="isFullscreen ? null : 'deep'" data-tauri-drag-dblclick="true" :class="$style.header">
-    <base-tooltip-group placement="bottom" :offset="8">
-      <div data-tauri-drag-region="false" :class="$style.controBtn" @pointerdown.passive="handleControlPress">
-        <!-- Fullscreen -->
-        <button
-          type="button"
-          :class="[$style.btn, $style.fullscreen]"
-          :aria-label="isFullscreen ? $t('fullscreen_exit') : $t('fullscreen_enter')"
-          @click="toggleFull"
-        >
+    <div data-tauri-drag-region="false" :class="$style.controBtn" @pointerdown.passive="handleControlPress">
+      <!-- Fullscreen -->
+      <button
+        type="button"
+        :class="[$style.btn, $style.fullscreen]"
+        ignore-tip
+        :aria-label="isFullscreen ? $t('fullscreen_exit') : $t('fullscreen_enter')"
+        @click="toggleFull"
+      >
           <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
             <path d="M1 4V1H4" />
             <path d="M8 1H11V4" />
@@ -21,6 +21,7 @@
         <button
           type="button"
           :class="[$style.btn, $style.min]"
+          ignore-tip
           :aria-label="$t('min')"
           @click="min"
         >
@@ -34,6 +35,7 @@
           type="button"
           :class="[$style.btn, $style.max, { [$style.disabled]: isFullscreen }]"
           :disabled="isFullscreen"
+          ignore-tip
           :aria-label="isMax ? $t('restore') : $t('max')"
           @click="max"
         >
@@ -50,6 +52,7 @@
         <button
           type="button"
           :class="[$style.btn, $style.close]"
+          ignore-tip
           :aria-label="$t('close')"
           @click="close"
         >
@@ -58,8 +61,7 @@
             <line x1="9" y1="1" x2="1" y2="9" />
           </svg>
         </button>
-      </div>
-    </base-tooltip-group>
+    </div>
   </div>
 </template>
 

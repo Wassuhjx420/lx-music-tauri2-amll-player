@@ -79,19 +79,19 @@ export default {
 
 .tips {
   position: fixed;
+  width: max-content;
   line-height: 1.35;
   word-wrap: break-word;
-  padding: 5px 11px;
+  padding: 6px 12px;
   z-index: 10001;
   font-size: 12px;
   font-family: inherit;
-  font-weight: 500;
-  color: var(--color-font);
-  border-radius: 9px;
-  background-color: var(--color-content-background);
-  background-color: color-mix(in srgb, var(--color-content-background, rgba(32, 32, 34, 1)) 95%, transparent);
-  border: 0.5px solid color-mix(in srgb, var(--color-font, #fff) 15%, transparent);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24), 0 2px 6px rgba(0, 0, 0, 0.12);
+  font-weight: 600;
+  color: #f7f7f8;
+  border-radius: 10px;
+  background-color: var(--ym-tip, #2e2e33);
+  border: none;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.36);
   overflow: hidden;
   pointer-events: none;
   white-space: pre-wrap;

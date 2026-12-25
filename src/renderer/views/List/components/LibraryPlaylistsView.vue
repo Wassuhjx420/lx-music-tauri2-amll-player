@@ -1,6 +1,6 @@
 <template>
   <div :class="$style.playlistsRoot">
-    <div v-if="playlists.length" class="scroll" :class="$style.scrollArea">
+    <div v-if="playlists.length" v-scroll-edge-fade class="scroll" :class="$style.scrollArea">
       <div :class="$style.grid">
         <article
           v-for="pl in playlists"
@@ -27,6 +27,7 @@
               type="button"
               :class="$style.playCircle"
               aria-label="播放歌单"
+              ignore-tip
               @click.stop="handlePlayPlaylist(pl)"
             >
               <Play :size="18" fill="currentColor" :stroke-width="2" aria-hidden="true" />
@@ -102,7 +103,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from '@common/utils/vueTools'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from '@common/utils/vueTools'
 import { ListMusic, Play } from '@lucide/vue'
 import { allMusicList } from '@renderer/store/list/state'
 import { getListMusics, removeUserList, updateUserList } from '@renderer/store/list/action'
@@ -169,9 +170,9 @@ const getCoverUrl = (pl: LX.List.UserListInfo): string | null => {
 }
 
 const getTrackCountLabel = (id: string): string => {
+  if (cardCounts[id] != null) return `${cardCounts[id]} 首`
   const cached = allMusicList.get(id)
   if (cached) return `${cached.length} 首`
-  if (cardCounts[id] != null) return `${cardCounts[id]} 首`
   return '歌单'
 }
 
@@ -197,16 +198,17 @@ const getCardStyle = (pl: LX.List.UserListInfo): Record<string, string> => {
 
 const ensurePlaylistMeta = async(pl: LX.List.UserListInfo) => {
   if (!loadedIds.has(pl.id)) {
-    loadedIds.add(pl.id)
     try {
       const tracks = await getListMusics(pl.id)
+      loadedIds.add(pl.id)
       cardCounts[pl.id] = tracks.length
       if (!pl.coverUrl) {
         const firstPic = tracks.find(t => t.meta?.picUrl)?.meta?.picUrl
-        if (firstPic) cardCovers[pl.id] = firstPic
+        cardCovers[pl.id] = firstPic ?? ''
       }
     } catch {
-      // ignore metadata hydration failure
+      // transient failure: allow a later retry
+      loadedIds.delete(pl.id)
     }
   }
   const coverUrl = getCoverUrl(pl)
@@ -214,11 +216,13 @@ const ensurePlaylistMeta = async(pl: LX.List.UserListInfo) => {
     tonedUrls.add(coverUrl)
     try {
       const tone = await resolveCoverTone(coverUrl)
-      if (tone?.card && tone?.onCard) {
+      if (tone?.sourceUrl && tone.card && tone.onCard) {
         cardTones[coverUrl] = { bg: tone.card, fg: tone.onCard }
+      } else {
+        tonedUrls.delete(coverUrl)
       }
     } catch {
-      // keep neutral surface
+      tonedUrls.delete(coverUrl)
     }
   }
 }
@@ -241,6 +245,24 @@ watch(
   },
   { immediate: true },
 )
+
+const handleMyListUpdate = (ids: string[]) => {
+  if (!ids?.length) return
+  const updatedIds = new Set(ids)
+  for (const pl of props.playlists) {
+    if (!updatedIds.has(pl.id)) continue
+    loadedIds.delete(pl.id)
+    void ensurePlaylistMeta(pl)
+  }
+}
+
+onMounted(() => {
+  window.app_event.on('myListUpdate', handleMyListUpdate)
+})
+
+onBeforeUnmount(() => {
+  window.app_event.off('myListUpdate', handleMyListUpdate)
+})
 
 const handlePlayPlaylist = async(pl: LX.List.UserListInfo) => {
   const tracks = await getListMusics(pl.id)
@@ -333,7 +355,7 @@ const handleConfirmRename = async() => {
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-gutter: stable;
-  padding: 6px 36px 104px;
+  padding: 6px 36px 110px;
   box-sizing: border-box;
 }
 

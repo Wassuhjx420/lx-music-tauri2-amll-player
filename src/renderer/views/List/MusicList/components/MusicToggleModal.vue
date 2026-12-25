@@ -1,27 +1,45 @@
 <template>
-  <material-modal :show="show" teleport="#view" bg-close height="100%" @close="handleClose">
+  <material-modal :show="show" :close-btn="false" teleport="#view" bg-close max-width="calc(100vw - 32px)" max-height="80%" @close="handleClose">
     <main :class="$style.main">
-      <base-tab v-model="source" :class="$style.tab" :list="tabs" />
+      <header :class="$style.header">
+        <div :class="$style.heading">
+          <h2 :class="$style.title">歌曲换源</h2>
+          <p v-if="musicInfo" :class="$style.subtitle">
+            <span>{{ musicInfo.name }}</span>
+            <span v-if="musicInfo.singer"> · {{ musicInfo.singer }}</span>
+            <span :class="$style.sourceChip">{{ musicInfo.source }}</span>
+          </p>
+        </div>
+        <button type="button" :class="$style.closeBtn" :aria-label="$t('close')" @click="handleClose">
+          <X :size="16" :stroke-width="2.1" aria-hidden="true" />
+        </button>
+      </header>
+
+      <div v-if="tabs.length" :class="$style.tabBar">
+        <base-tab v-model="source" :class="$style.tab" :list="tabs" />
+      </div>
+
       <div class="scroll" :class="$style.list">
         <template v-if="list.length">
-          <div v-for="item in list" :key="item.id" :class="$style.listItem">
-            <!-- <div :class="$style.num">{{ index + 1 }}</div> -->
+          <div
+            v-for="item in list"
+            :key="item.id"
+            :class="[$style.listItem, { [$style.itemSelected]: toggleMusicInfo && toggleMusicInfo.id === item.id }]"
+            @click="handleSelect(item)"
+          >
             <div :class="$style.textContent">
-              <h3 :class="$style.text" :aria-label="`${item.name} - ${item.singer}`">{{ item.name }}</h3>
-              <h3 v-if="item.meta.albumName" :class="[$style.text, $style.albumName]" :aria-label="item.meta.albumName">
-                {{ item.singer }}
-                <span v-if="item.meta.albumName"> / {{ item.meta.albumName }}</span>
-              </h3>
+              <div :class="$style.trackName" :title="item.name">{{ item.name }}</div>
+              <div :class="$style.trackSub">
+                {{ item.singer }}<span v-if="item.meta.albumName"> · {{ item.meta.albumName }}</span>
+              </div>
             </div>
-            <div :class="$style.label">{{ item.interval }}</div>
+            <div :class="$style.interval">{{ item.interval || '--:--' }}</div>
             <div :class="$style.btns">
-              <button type="button" :class="$style.btn" @click="openDetail(item)">
-                <svg-icon name="share" />
+              <button type="button" :class="$style.iconBtn" aria-label="打开详情" @click.stop="openDetail(item)">
+                <ExternalLink :size="14" :stroke-width="2" aria-hidden="true" />
               </button>
-              <button type="button" :class="$style.btn" @click="handlePlay(item)">
-                <svg v-once version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" height="50%" viewBox="0 0 287.386 287.386" space="preserve">
-                  <use xlink:href="#icon-testPlay" />
-                </svg>
+              <button type="button" :class="[$style.iconBtn, $style.playBtn]" aria-label="试听" @click.stop="handlePlay(item)">
+                <Play :size="14" fill="currentColor" :stroke-width="2" aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -30,39 +48,42 @@
           <p v-text="noItemLabel" />
         </div>
       </div>
-      <div :class="$style.footer">
-        <div :class="$style.info">
-          <h2>
-            <div :class="$style.nameLabel">
-              <span :class="$style.name">{{ musicInfo.name }}</span>
-              <span :class="$style.label">{{ musicInfo.source }} {{ musicInfo.interval }}</span>
+
+      <footer :class="$style.footer">
+        <div v-if="musicInfo" :class="$style.compare">
+          <div :class="$style.compareItem">
+            <div :class="$style.compareTop">
+              <span :class="$style.compareName">{{ musicInfo.name }}</span>
+              <span :class="$style.sourceChip">{{ musicInfo.source }}</span>
             </div>
-            <div :class="$style.singer">
-              {{ musicInfo.singer }}
-              <span v-if="musicInfo.meta.albumName"> / {{ musicInfo.meta.albumName }}</span>
-            </div>
-          </h2>
+            <div :class="$style.compareSub">{{ musicInfo.singer }} · {{ musicInfo.interval || '--:--' }}</div>
+          </div>
           <template v-if="toggleMusicInfo">
-            <span style="flex: none;">→</span>
-            <h2>
-              <div :class="$style.nameLabel">
-                <span :class="$style.name">{{ toggleMusicInfo.name }}</span>
-                <span :class="$style.label">{{ toggleMusicInfo.source }} {{ musicInfo.interval }}</span>
+            <ArrowRight :size="15" :stroke-width="2.1" :class="$style.arrowIcon" aria-hidden="true" />
+            <div :class="$style.compareItem">
+              <div :class="$style.compareTop">
+                <span :class="$style.compareName">{{ toggleMusicInfo.name }}</span>
+                <span :class="$style.sourceChip">{{ toggleMusicInfo.source }}</span>
               </div>
-              <div :class="$style.singer">
-                {{ toggleMusicInfo.singer }}
-                <span v-if="toggleMusicInfo.meta.albumName"> / {{ toggleMusicInfo.meta.albumName }}</span>
-              </div>
-            </h2>
+              <div :class="$style.compareSub">{{ toggleMusicInfo.singer }} · {{ toggleMusicInfo.interval || '--:--' }}</div>
+            </div>
           </template>
         </div>
-        <base-btn :disabled="!toggleMusicInfo || musicInfo.id == toggleMusicInfo.id" :class="$style.btn" @click="handleConfirm">{{ $t('music_toggle_confirm') }}</base-btn>
-      </div>
+        <button
+          type="button"
+          :class="$style.confirmBtn"
+          :disabled="!toggleMusicInfo || musicInfo?.id == toggleMusicInfo.id"
+          @click="handleConfirm"
+        >
+          {{ $t('music_toggle_confirm') }}
+        </button>
+      </footer>
     </main>
   </material-modal>
 </template>
 
 <script>
+import { ArrowRight, ExternalLink, Play, X } from '@lucide/vue'
 import { LIST_IDS } from '@common/constants'
 import { openUrl } from '@common/utils/electron'
 import { playNext } from '@renderer/core/player'
@@ -74,6 +95,12 @@ import musicSdk from '@renderer/utils/musicSdk'
 import { markRaw } from 'vue'
 
 export default {
+  components: {
+    ArrowRight,
+    ExternalLink,
+    Play,
+    X,
+  },
   props: {
     show: {
       type: Boolean,
@@ -112,6 +139,7 @@ export default {
         this.isError = false
         this.toggleMusicInfo = null
         const musicInfo = this.musicInfo
+        if (!musicInfo) return
         this.tabs = []
         this.lists = {}
         this.loading = true
@@ -120,7 +148,7 @@ export default {
           name: musicInfo.name,
           singer: musicInfo.singer,
           source: '',
-          albumName: musicInfo.meta.albumName,
+          albumName: musicInfo.meta?.albumName,
           interval: musicInfo.interval ?? '',
         }).then((lists) => {
           if (this.searchKey != searchKey) return
@@ -132,7 +160,7 @@ export default {
             }
           })
           if (lists.length) this.source = lists[0].source
-          for (const s of lists) this.lists[s.source] = s.list.map(s => markRaw(toNewMusicInfo(s)))
+          for (const s of lists) this.lists[s.source] = s.list.map(m => markRaw(toNewMusicInfo(m)))
         }).catch(() => {
           if (this.searchKey != searchKey) return
           this.isError = true
@@ -146,6 +174,9 @@ export default {
   methods: {
     handleClose() {
       this.$emit('update:show', false)
+    },
+    handleSelect(musicInfo) {
+      this.toggleMusicInfo = musicInfo
     },
     handleConfirm() {
       this.$emit('toggle', this.toggleMusicInfo)
@@ -165,205 +196,282 @@ export default {
 }
 </script>
 
-
 <style lang="less" module>
 @import '@renderer/assets/styles/layout.less';
 
 .main {
-  padding: 10px 7px 0;
-  width: 560px;
+  width: min(620px, calc(100vw - 40px));
   max-width: 100%;
+  height: min(560px, calc(100vh - 120px));
   box-sizing: border-box;
-  // min-width: 280px;
   display: flex;
-  flex-flow: column nowrap;
+  flex-direction: column;
   min-height: 0;
-  // max-height: 100%;
-  // overflow: hidden;
-  height: 100%;
+  color: var(--color-font);
 }
+
+.header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px 14px;
+  box-sizing: border-box;
+  border-bottom: 1px solid var(--ui-divider, var(--color-list-header-border-bottom));
+}
+
+.heading {
+  min-width: 0;
+  flex: 1;
+}
+
+.title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--color-font);
+}
+
+.subtitle {
+  margin: 5px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-font-label);
+  .mixin-ellipsis-1();
+}
+
+.sourceChip {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--color-button-background);
+  color: var(--color-font);
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.closeBtn {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: var(--ym-surface);
+  color: var(--color-font);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color var(--motion-dur-fast-xs) var(--motion-ease-out);
+
+  &:hover {
+    background: var(--ym-raised);
+  }
+}
+
+.tabBar {
+  flex: none;
+  padding: 10px 16px 6px;
+}
+
 .tab {
   flex: none;
 }
 
 .list {
-  flex: auto;
-  min-height: 100px;
-  min-width: 460px;
-  // background-color: @color-search-form-background;
-  font-size: 13px;
-  transition-property: height;
-  margin-top: 10px;
-  padding: 0 7px;
-  // position: relative;
-  .listItem {
-    position: relative;
-    padding: 10px 5px;
-    transition: background-color .2s ease;
-    line-height: 1.4;
-    // height: 100%;
-    // overflow: hidden;
-    display: flex;
-    flex-flow: row nowrap;
-    align-items: center;
-    border-radius: 4px;
+  flex: 1 1 auto;
+  min-height: 120px;
+  overflow-y: auto;
+  padding: 6px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
 
-    &:hover {
-      background-color: var(--color-primary-background-hover);
-    }
-    // &:last-child {
-    //   border-bottom-left-radius: 4px;
-    //   border-bottom-right-radius: 4px;
-    // }
+.listItem {
+  position: relative;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-dur-fast-xs) var(--motion-ease-out),
+    border-color var(--motion-dur-fast-xs) var(--motion-ease-out);
+
+  &:hover {
+    background-color: var(--ym-surface);
   }
 
-  .num {
-    flex: none;
-    font-size: 12px;
-    width: 20px;
-    text-align: center;
+  &.itemSelected {
+    background-color: var(--ym-surface);
+    border-color: var(--ym-line-strong);
+  }
+}
+
+.textContent {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.trackName {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--color-font);
+  line-height: 1.3;
+  .mixin-ellipsis-1();
+}
+
+.trackSub {
+  font-size: 12px;
+  color: var(--color-font-label);
+  line-height: 1.25;
+  .mixin-ellipsis-1();
+}
+
+.interval {
+  flex: none;
+  font-size: 12px;
+  color: var(--color-font-label);
+  .mixin-tabular-nums();
+}
+
+.btns {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.iconBtn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-font-label);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  outline: none;
+  transition:
+    background-color var(--motion-dur-fast-xs) var(--motion-ease-out),
+    color var(--motion-dur-fast-xs) var(--motion-ease-out);
+
+  &:hover {
+    background: var(--ym-raised);
+    color: var(--color-font);
+  }
+}
+
+.playBtn {
+  background: var(--color-button-background);
+  color: var(--color-font);
+
+  &:hover {
+    background: var(--color-button-background-hover);
+  }
+}
+
+.noItem {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px 20px;
+
+  p {
+    margin: 0;
+    font-size: 13.5px;
     color: var(--color-font-label);
-  }
-  .textContent {
-    flex: auto;
-    min-width: 0;
-    display: flex;
-    flex-flow: column nowrap;
-    align-items: flex-start;
-    overflow: hidden;
-  }
-  .text {
-    max-width: 100%;
-    .mixin-ellipsis-1();
-  }
-  .albumName {
-    font-size: 12px;
-    opacity: 0.6;
-    // .mixin-ellipsis-1();
-  }
-  .label {
-    flex: none;
-    font-size: 12px;
-    opacity: 0.5;
-    padding: 0 5px;
-    display: flex;
-    align-items: center;
-    // transform: rotate(45deg);
-    // background-color:
-  }
-  .btns {
-    flex: none;
-    font-size: 12px;
-    padding: 0 5px;
-    display: flex;
-    align-items: center;
-  }
-  .btn {
-    background-color: transparent;
-    border: none;
-    border-radius: @form-radius;
-    margin-right: 5px;
-    cursor: pointer;
-    padding: 4px 7px;
-    color: var(--color-button-font);
-    outline: none;
-    transition: background-color 0.2s ease;
-    line-height: 0;
-    &:last-child {
-      margin-right: 0;
-    }
-
-    svg {
-      width: 16px;
-      height: 16px;
-    }
-
-    &:hover {
-      background-color: var(--color-primary-background-hover);
-    }
-    &:active {
-      background-color: var(--color-primary-font-active);
-    }
-  }
-
-  .noItem {
-    position: relative;
-    display: flex;
-    flex-flow: column nowrap;
-    justify-content: center;
-    align-items: center;
-    height: 100%;
-
-    p {
-      font-size: 16px;
-      color: var(--color-font-label);
-    }
   }
 }
 
 .footer {
   flex: none;
   display: flex;
-  flex-flow: row nowrap;
-  justify-content: space-between;
   align-items: center;
-  padding: 10px 7px;
-  .info {
-    min-width: 0;
-    display: flex;
-    flex-flow: row nowrap;
-    padding-right: 10px;
-    gap: 10px;
-    font-size: 12px;
-    align-items: center;
-
-    h2 {
-      min-width: 0;
-      color: var(--color-font);
-      line-height: 1.5;
-      word-break: break-all;
-    }
-    .nameLabel {
-      display: flex;
-      flex-flow: row nowrap;
-    }
-    .name {
-      .mixin-ellipsis();
-    }
-    .label {
-      flex: none;
-      font-size: 12px;
-      opacity: 0.8;
-      padding: 0 5px;
-      color: var(--color-primary);
-      // display: flex;
-      // align-items: center;
-      // transform: rotate(45deg);
-      // background-color:
-    }
-    .singer {
-      // font-size: 0.9em;
-      color: var(--color-font-label);
-      .mixin-ellipsis();
-    }
-  }
-
-  .btn {
-    flex: none;
-    // box-sizing: border-box;
-    // margin-left: 15px;
-    // margin-bottom: 15px;
-    // height: 36px;
-    // line-height: 36px;
-    // padding: 0 10px !important;
-    min-width: 70px;
-    // .mixin-ellipsis-1();
-
-    +.btn {
-      margin-left: 10px;
-    }
-  }
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 18px 16px;
+  border-top: 1px solid var(--ui-divider, var(--color-list-header-border-bottom));
 }
 
+.compare {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
 
+.compareItem {
+  min-width: 0;
+  flex: 0 1 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.compareTop {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.compareName {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-font);
+  .mixin-ellipsis-1();
+}
+
+.compareSub {
+  font-size: 11.5px;
+  color: var(--color-font-label);
+  .mixin-ellipsis-1();
+}
+
+.arrowIcon {
+  flex: none;
+  color: var(--color-font-label);
+}
+
+.confirmBtn {
+  flex: none;
+  height: 36px;
+  padding: 0 20px;
+  border: none;
+  border-radius: 999px;
+  background: var(--ym-ink, var(--color-font));
+  color: var(--color-content-background);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  outline: none;
+  transition: opacity var(--motion-dur-fast-xs) var(--motion-ease-out);
+
+  &:hover:not(:disabled) {
+    opacity: 0.88;
+  }
+
+  &:disabled {
+    opacity: 0.36;
+    cursor: not-allowed;
+  }
+}
 </style>

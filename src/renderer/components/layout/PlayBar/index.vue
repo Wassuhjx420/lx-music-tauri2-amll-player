@@ -2,7 +2,7 @@
   <footer :class="$style.playerDock">
     <div :class="$style.bottomFade" aria-hidden="true" />
 
-    <base-tooltip-group placement="top" :offset="10" selector="button[aria-label], [data-tooltip-target]">
+    <base-tooltip-group placement="top" :offset="10" :delay="600" selector="button[aria-label], [data-tooltip-target]">
       <div :class="$style.segRow">
         <!-- Seg 1: Now Playing Track Card -->
         <div
@@ -61,28 +61,72 @@
         </div>
 
         <!-- Seg 2: Block Scrubber Pill -->
-        <div
-          v-if="progressStyle !== 'mini'"
-          ref="scrubberRef"
-          :class="[$style.seg, $style.scrubberSeg, { [$style.scrubDragging]: dragging }]"
-          role="slider"
-          :aria-valuemin="0"
-          :aria-valuemax="100"
-          :aria-valuenow="Math.round(displayProgress * 100)"
-        >
+        <div v-if="progressStyle !== 'mini'" :class="$style.scrubberWrap">
           <div
-            v-if="!isShowPlayerDetail"
-            :class="[$style.scrubberFill, { [$style.barTransition]: isActiveTransition && !dragging }]"
-            :style="{ transform: `scaleX(${displayProgress})` }"
-            @transitionend="handleTransitionEnd"
-          />
-          <div :class="$style.scrubberTimes">
-            <span :class="$style.timeText">
-              <common-odometer-number :value="nowPlayTimeStr" :instant="dragging" />
-            </span>
-            <span :class="$style.timeText">
-              <common-odometer-number :value="maxPlayTimeStr" />
-            </span>
+            :class="[$style.hoverBubble, { [$style.hoverBubbleVisible]: showHoverPreview }]"
+            :style="{ transform: `translate3d(${hoverBubbleX}px, 0, 0) translateX(-50%)` }"
+            aria-hidden="true"
+          >
+            {{ hoverTimeStr }}
+          </div>
+          <div
+            ref="scrubberRef"
+            :class="[$style.seg, $style.scrubberSeg, { [$style.scrubDragging]: dragging }]"
+            role="slider"
+            :aria-valuemin="0"
+            :aria-valuemax="100"
+            :aria-valuenow="Math.round(displayProgress * 100)"
+            ignore-tip
+            @pointermove="handleScrubPointerMove"
+            @pointerleave="handleScrubPointerLeave"
+          >
+            <div
+              v-if="!isShowPlayerDetail"
+              :class="[$style.scrubberFill, { [$style.barTransition]: isActiveTransition && !dragging }]"
+              :style="{ transform: `scaleX(${displayProgress})` }"
+              @transitionend="handleTransitionEnd"
+            />
+            <div
+              v-if="showHoverGhost"
+              :class="$style.hoverGhost"
+              :style="{ left: displayProgress * 100 + '%', width: Math.max(0, hoverRatio - displayProgress) * 100 + '%' }"
+              aria-hidden="true"
+            />
+            <div
+              v-if="dragging"
+              :class="$style.scrubHairlineActive"
+              :style="{ transform: `translate3d(${dragX - 1}px, 0, 0)` }"
+              aria-hidden="true"
+            />
+            <div
+              v-else-if="showHoverPreview"
+              :class="$style.scrubHairline"
+              :style="{ transform: `translate3d(${hoverX - 1}px, 0, 0)` }"
+              aria-hidden="true"
+            />
+            <div
+              :class="[$style.miniLyricStage, { [$style.miniLyricStageVisible]: showMiniLyric }]"
+              aria-hidden="true"
+            >
+              <transition
+                mode="out-in"
+                :css="!dragging"
+                :enter-active-class="$style.lyricLineEnterActive"
+                :enter-from-class="$style.lyricLineHidden"
+                :leave-active-class="$style.lyricLineLeaveActive"
+                :leave-to-class="$style.lyricLineHidden"
+              >
+                <span v-if="activeLineInfo.text" :key="activeLineInfo.key" :class="$style.miniLyricLine">{{ activeLineInfo.text }}</span>
+              </transition>
+            </div>
+            <div :class="[$style.scrubberTimes, { [$style.timesWithLyric]: showMiniLyric }]">
+              <span :class="[$style.timeText, $style.elapsedText]">
+                <common-odometer-number :value="displayedElapsedStr" :instant="dragging" />
+              </span>
+              <span :class="$style.timeText">
+                <common-odometer-number :value="maxPlayTimeStr" />
+              </span>
+            </div>
           </div>
         </div>
 
@@ -226,9 +270,13 @@ import { playProgress } from '@renderer/store/player/playProgress'
 import { appSetting } from '@renderer/store/setting'
 import { loveList, tempListMeta } from '@renderer/store/list/state'
 import { checkListExistMusic } from '@renderer/store/list/action'
+import { isPendingUnlike } from '@renderer/store/library/pendingUnlike'
 import { collectMusic, playNext, playPrev, togglePlay, uncollectMusic } from '@renderer/core/player'
 import { LIST_IDS } from '@common/constants'
+import { formatPlayTime2 } from '@common/utils/common'
+import { lyric } from '@renderer/store/player/lyric'
 import { formatMusicName } from '@renderer/utils'
+import { showToast } from '@renderer/utils/toast'
 import { canOpenAlbum } from '@renderer/utils/useAlbumLink'
 
 const ONLINE_SOURCES = new Set(['kw', 'kg', 'tx', 'wy', 'mg', 'qs'])
@@ -249,7 +297,14 @@ export default {
   setup() {
     const router = useRouter()
     const isShowAddMusicTo = ref(false)
-    const isLoved = ref(false)
+    const inLoveList = ref(false)
+    const currentTrackId = computed(() => {
+      const info = playMusicInfo.musicInfo
+      if (!info) return ''
+      return 'progress' in info ? info.metadata.musicInfo.id : info.id
+    })
+    const isLoved = computed(() => inLoveList.value && !isPendingUnlike(currentTrackId.value))
+    let loveSyncSeq = 0
     const heartRef = ref(null)
     const pressedBtn = ref(null)
 
@@ -263,6 +318,9 @@ export default {
     const scrubberRef = ref(null)
     const dragging = ref(false)
     const dragProgress = ref(0)
+    const hoverX = ref(0)
+    const hoverRatio = ref(null)
+    const scrubberWidth = ref(0)
     let disposeScrubDrag = null
 
     const {
@@ -279,10 +337,86 @@ export default {
       return Math.min(1, Math.max(0, val))
     })
 
+    const showHoverPreview = computed(() => hoverRatio.value !== null && !dragging.value && playProgress.maxPlayTime > 0)
+    const showHoverGhost = computed(() => showHoverPreview.value && hoverRatio.value > displayProgress.value)
+    const hoverBubbleX = computed(() => Math.min(Math.max(hoverX.value, 26), Math.max(26, scrubberWidth.value - 26)))
+    const hoverTimeStr = computed(() => formatPlayTime2((hoverRatio.value ?? 0) * playProgress.maxPlayTime))
+    const dragX = computed(() => displayProgress.value * scrubberWidth.value)
+    const displayedElapsedStr = computed(() => (
+      dragging.value && playProgress.maxPlayTime > 0
+        ? formatPlayTime2(dragProgress.value * playProgress.maxPlayTime)
+        : nowPlayTimeStr.value
+    ))
+    const cleanLyricText = (raw) => String(raw ?? '')
+      .replace(/<\d+,\d+>|\[[0-9:.]+\]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+
+    const activeLineInfo = computed(() => {
+      if (!musicInfo.id) return { key: '', text: '' }
+      const lines = lyric.lines
+      if (lines.length > 0) {
+        const timeSec = dragging.value && playProgress.maxPlayTime > 0
+          ? dragProgress.value * playProgress.maxPlayTime
+          : playProgress.nowPlayTime
+        const effectiveMs = Math.max(0, timeSec * 1000) + (lyric.offset || 0) + (lyric.tempOffset || 0)
+        let lo = 0
+        let hi = lines.length - 1
+        let idx = -1
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1
+          if (lines[mid].time <= effectiveMs) {
+            idx = mid
+            lo = mid + 1
+          } else {
+            hi = mid - 1
+          }
+        }
+        if (idx < 0) return { key: '', text: '' }
+        let text = ''
+        let matchedIdx = idx
+        for (let step = 0; step < 3 && idx - step >= 0; step++) {
+          text = cleanLyricText(lines[idx - step].text)
+          if (text) {
+            matchedIdx = idx - step
+            break
+          }
+        }
+        if (!text) return { key: '', text: '' }
+        return { key: `${musicInfo.id}:${matchedIdx}`, text }
+      }
+      const raw = typeof lyric.text === 'string'
+        ? lyric.text
+        : (lyric.text?.text ?? '')
+      const text = cleanLyricText(raw)
+      if (!text) return { key: '', text: '' }
+      return { key: `${musicInfo.id}:${lyric.line}`, text }
+    })
+    const alwaysShowMiniLyric = computed(() => Boolean(appSetting['common.miniLyricAlwaysShow']))
+    const showMiniLyric = computed(() => (
+      Boolean(activeLineInfo.value.text) && (alwaysShowMiniLyric.value || hoverRatio.value !== null || dragging.value)
+    ))
+
+    const handleScrubPointerMove = (e) => {
+      if (e.pointerType === 'touch') return
+      const el = scrubberRef.value
+      if (!el) return
+      const rect = el.getBoundingClientRect()
+      scrubberWidth.value = rect.width
+      const x = Math.min(rect.width, Math.max(0, e.clientX - rect.left))
+      hoverX.value = x
+      hoverRatio.value = rect.width > 0 ? x / rect.width : null
+    }
+
+    const handleScrubPointerLeave = () => {
+      hoverRatio.value = null
+    }
+
     const computeRatio = (clientX) => {
       const el = scrubberRef.value
       if (!el) return 0
       const rect = el.getBoundingClientRect()
+      scrubberWidth.value = rect.width
       if (rect.width <= 0) return 0
       return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
     }
@@ -321,13 +455,15 @@ export default {
     })
 
     const syncLoveStatus = async() => {
-      const info = playMusicInfo.musicInfo
-      if (!info) {
-        isLoved.value = false
+      const seq = ++loveSyncSeq
+      const id = currentTrackId.value
+      if (!id) {
+        inLoveList.value = false
         return
       }
-      const id = 'progress' in info ? info.metadata.musicInfo.id : info.id
-      isLoved.value = await checkListExistMusic(loveList.id, id)
+      const exists = await checkListExistMusic(loveList.id, id)
+      if (seq !== loveSyncSeq) return
+      inLoveList.value = exists
     }
 
     const handleListUpdate = (listIds) => {
@@ -336,7 +472,7 @@ export default {
       }
     }
 
-    watch(() => playMusicInfo.musicInfo, () => {
+    watch(currentTrackId, () => {
       void syncLoveStatus()
     }, { immediate: true })
 
@@ -351,13 +487,15 @@ export default {
     const toggleLove = () => {
       if (!playMusicInfo.musicInfo) return
       if (isLoved.value) {
-        isLoved.value = false
         heartRef.value?.playBurst(false)
         uncollectMusic()
+        showToast('已取消喜欢')
       } else {
-        isLoved.value = true
+        const wasPending = isPendingUnlike(currentTrackId.value)
         heartRef.value?.playBurst(true)
         collectMusic()
+        inLoveList.value = true
+        showToast(wasPending ? '已重新喜欢' : '已添加到我喜欢的音乐')
       }
     }
 
@@ -502,7 +640,19 @@ export default {
       playMusicInfo,
       nowPlayTimeStr,
       maxPlayTimeStr,
+      displayedElapsedStr,
       displayProgress,
+      showHoverPreview,
+      showHoverGhost,
+      hoverBubbleX,
+      hoverTimeStr,
+      hoverX,
+      hoverRatio,
+      dragX,
+      activeLineInfo,
+      showMiniLyric,
+      handleScrubPointerMove,
+      handleScrubPointerLeave,
       isActiveTransition,
       handleTransitionEnd,
       scrubberRef,
@@ -556,7 +706,7 @@ export default {
   left: 0;
   right: 0;
   bottom: 0;
-  height: 106px;
+  height: 110px;
   background: var(--ym-bottom-fade);
   pointer-events: none;
   z-index: 0;
@@ -761,16 +911,54 @@ export default {
   }
 }
 
+.scrubberWrap {
+  position: relative;
+  flex: none;
+  width: clamp(210px, 25vw, 300px);
+  height: @height-player;
+}
+
+.hoverBubble {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  pointer-events: none;
+  z-index: 20;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background-color: #2e2e33;
+  color: #f7f7f8;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24);
+  opacity: 0;
+  transition: opacity 150ms cubic-bezier(0.33, 1, 0.68, 1);
+  .mixin-tabular-nums();
+  .mixin-motion-crisp();
+}
+
+.hoverBubbleVisible {
+  opacity: 1;
+}
+
+:global(html.theme-dark) .hoverBubble {
+  background-color: #2b2b30;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
 .scrubberSeg {
   position: relative;
-  width: clamp(180px, 23vw, 272px);
+  width: 100%;
+  height: 100%;
   overflow: hidden;
   cursor: pointer;
   display: flex;
   align-items: center;
   user-select: none;
   touch-action: pan-y;
-  transition: background-color 160ms ease, transform var(--motion-dur-instant) var(--motion-ease-press);
+  transition: background-color 160ms ease;
 
   &:hover .scrubberFill,
   &.scrubDragging .scrubberFill {
@@ -779,7 +967,6 @@ export default {
 
   &.scrubDragging {
     cursor: grabbing;
-    transform: scaleY(0.975);
   }
 }
 
@@ -787,7 +974,7 @@ export default {
   position: absolute;
   inset: 0;
   transform-origin: left center;
-  background-color: var(--ym-glass-raised);
+  background-color: rgba(11, 11, 13, 0.08);
   pointer-events: none;
   will-change: transform;
 
@@ -796,11 +983,91 @@ export default {
   }
 }
 
+:global(html.theme-dark) .scrubberFill {
+  background-color: rgba(255, 255, 255, 0.18);
+}
+
+.hoverGhost {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  pointer-events: none;
+  background-color: rgba(11, 11, 13, 0.04);
+}
+
+:global(html.theme-dark) .hoverGhost {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.scrubHairline,
+.scrubHairlineActive {
+  position: absolute;
+  left: 0;
+  width: 2px;
+  z-index: 3;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.scrubHairline {
+  top: 0;
+  bottom: 0;
+  background-color: var(--ym-ink);
+}
+
+.scrubHairlineActive {
+  top: 12px;
+  bottom: 12px;
+  border-radius: 1px;
+  background-color: var(--ym-accent, var(--color-primary));
+}
+
+.miniLyricStage {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  top: 10px;
+  height: 20px;
+  overflow: hidden;
+  z-index: 2;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 140ms cubic-bezier(0.33, 1, 0.68, 1) 0ms;
+}
+
+.miniLyricStageVisible {
+  opacity: 1;
+  transition: opacity 210ms cubic-bezier(0.33, 1, 0.68, 1) 30ms;
+}
+
+.miniLyricLine {
+  display: block;
+  width: 100%;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--ym-ink);
+  .mixin-ellipsis-1();
+}
+
+.lyricLineEnterActive {
+  transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lyricLineLeaveActive {
+  transition: opacity 90ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.lyricLineHidden {
+  opacity: 0;
+}
+
 .scrubberTimes {
   position: relative;
   z-index: 2;
   width: 100%;
-  padding: 0 14px;
+  padding: 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -808,10 +1075,31 @@ export default {
   font-size: 12px;
   font-weight: 500;
   color: var(--ym-muted);
+  transform: translate3d(0, 0, 0);
+  transition: transform 240ms cubic-bezier(0.33, 1, 0.68, 1);
+}
+
+.timesWithLyric {
+  transform: translate3d(0, 12px, 0);
+
+  .elapsedText {
+    opacity: 0.66;
+  }
+}
+
+:global(html.theme-dark) .timesWithLyric .elapsedText {
+  opacity: 0.62;
 }
 
 .timeText {
   .mixin-tabular-nums();
+}
+
+.elapsedText {
+  color: var(--ym-ink);
+  font-weight: 600;
+  opacity: 1;
+  transition: opacity 240ms cubic-bezier(0.33, 1, 0.68, 1);
 }
 
 .transportSeg {
@@ -921,14 +1209,28 @@ export default {
 
 :global(:root.disableAnimation) .pressWrap,
 :global(:root.disableAnimation) .playIconEnterActive,
-:global(:root.disableAnimation) .playIconLeaveActive {
+:global(:root.disableAnimation) .playIconLeaveActive,
+:global(:root.disableAnimation) .lyricLineEnterActive,
+:global(:root.disableAnimation) .lyricLineLeaveActive,
+:global(:root.disableAnimation) .miniLyricStage,
+:global(:root.disableAnimation) .miniLyricStageVisible,
+:global(:root.disableAnimation) .scrubberTimes,
+:global(:root.disableAnimation) .hoverBubble,
+:global(:root.disableAnimation) .elapsedText {
   transition: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .pressWrap,
   .playIconEnterActive,
-  .playIconLeaveActive {
+  .playIconLeaveActive,
+  .lyricLineEnterActive,
+  .lyricLineLeaveActive,
+  .miniLyricStage,
+  .miniLyricStageVisible,
+  .scrubberTimes,
+  .hoverBubble,
+  .elapsedText {
     transition: none;
   }
 }

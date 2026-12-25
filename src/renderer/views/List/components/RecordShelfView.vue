@@ -103,15 +103,19 @@
             :class="[$style.shelfItem, { [$style.active]: slot.index === windowCenter }]"
             @click="handleItemClick(slot)"
           >
-            <div :class="$style.shelfItemLift">
-              <div
-                :ref="getShadowRefBinder(slot.record.key)"
-                :class="$style.cardShadow"
-                aria-hidden="true"
-              />
-              <div
-                :ref="getCardRefBinder(slot.record.key)"
-                :class="$style.shelfCard"
+            <div
+              :class="[$style.shelfItemEntrance, { [$style.shelfItemEntering]: isSlotEntering(slot.record.key) }]"
+              :style="getEntranceStyle(slot)"
+            >
+              <div :class="$style.shelfItemLift">
+                <div
+                  :ref="getShadowRefBinder(slot.record.key)"
+                  :class="$style.cardShadow"
+                  aria-hidden="true"
+                />
+                <div
+                  :ref="getCardRefBinder(slot.record.key)"
+                  :class="$style.shelfCard"
                 :style="{
                   backgroundColor: slot.palette.bg,
                   color: slot.palette.fg,
@@ -211,6 +215,7 @@
             </div>
           </div>
         </div>
+      </div>
 
         <div v-else :key="`empty:${listId}`" :class="$style.emptyState">
           <template v-if="isAlbumsMode">
@@ -400,6 +405,7 @@ import {
   onMounted,
   reactive,
   ref,
+  shallowRef,
   watch,
 } from '@common/utils/vueTools'
 import {
@@ -414,7 +420,7 @@ import {
 import { LIST_IDS } from '@common/constants'
 import { useRoute, useRouter } from '@common/utils/vueRouter'
 import { useSlidingIndicator } from '@renderer/utils/compositions/useSlidingIndicator'
-import { bindDrag, createScalarSpring, rubberBand, SPRING_PRESETS } from '@renderer/utils/springMotion'
+import { bindDrag, createScalarSpring, isMotionEnabled, rubberBand, SPRING_PRESETS } from '@renderer/utils/springMotion'
 import { playList, togglePlay } from '@renderer/core/player/action'
 import { addTempPlayList } from '@renderer/store/player/action'
 import { isPlay, playMusicInfo } from '@renderer/store/player/state'
@@ -839,6 +845,60 @@ const visibleSlots = computed<VisibleShelfSlot[]>(() => {
 
 const isShelfStill = computed(() => !isShelfDragging.value && !isScrubbing.value && !isShelfAnimating.value)
 
+// YesPlayMusic RecordShelf entrance wave: cards fan out from the center slot with a
+// per-distance stagger of min(|index - center| * 25, 400)ms, 360ms easeOutCubic.
+const ENTRANCE_STAGGER_MS = 25
+const ENTRANCE_STAGGER_MAX_MS = 400
+const ENTRANCE_DURATION_MS = 360
+const ENTRANCE_CLEANUP_PAD_MS = 60
+const entranceKeys = shallowRef<Set<string>>(new Set())
+const entranceCenter = ref(0)
+let entranceTimer: ReturnType<typeof setTimeout> | null = null
+
+const clearEntranceWave = () => {
+  if (entranceTimer) {
+    clearTimeout(entranceTimer)
+    entranceTimer = null
+  }
+  if (entranceKeys.value.size) entranceKeys.value = new Set()
+}
+
+const getEntranceDelay = (index: number, center: number): number =>
+  Math.min(Math.abs(index - center) * ENTRANCE_STAGGER_MS, ENTRANCE_STAGGER_MAX_MS)
+
+const triggerEntranceWave = () => {
+  clearEntranceWave()
+  if (!props.active || !sortedRecords.value.length || !isMotionEnabled()) return
+  entranceCenter.value = windowCenter.value
+  const center = entranceCenter.value
+  const keys = new Set<string>()
+  let maxDelay = 0
+  for (const slot of visibleSlots.value) {
+    const delay = getEntranceDelay(slot.index, center)
+    if (delay > maxDelay) maxDelay = delay
+    keys.add(slot.record.key)
+  }
+  if (!keys.size) return
+  entranceKeys.value = keys
+  entranceTimer = setTimeout(() => {
+    entranceTimer = null
+    entranceKeys.value = new Set()
+  }, ENTRANCE_DURATION_MS + maxDelay + ENTRANCE_CLEANUP_PAD_MS)
+}
+
+const isSlotEntering = (key: string): boolean => entranceKeys.value.has(key)
+
+interface EntranceSlot {
+  index: number
+  record: { key: string }
+}
+
+const getEntranceStyle = (slot: EntranceSlot): Record<string, string> | undefined => {
+  if (!entranceKeys.value.has(slot.record.key)) return undefined
+  const delay = getEntranceDelay(slot.index, entranceCenter.value)
+  return { '--entrance-delay': `${delay}ms` }
+}
+
 const timelineHoverLabel = computed(() => {
   const ratio = timelineHoverRatio.value
   const list = sortedRecords.value
@@ -1245,6 +1305,12 @@ watch(() => props.listId, () => {
   invalidatePaintCaches()
 })
 
+watch(() => sortedRecords.value.length, (nextLen, prevLen) => {
+  if (nextLen > 0 && !prevLen && props.active) {
+    void nextTick(() => { triggerEntranceWave() })
+  }
+})
+
 const queueVisibleMissingAlbumCounts = () => {
   if (!props.active || props.albums === undefined) return
   const center = windowCenter.value
@@ -1289,6 +1355,7 @@ watch(
 )
 
 const selectIndex = (idx: number, velocity?: number) => {
+  clearEntranceWave()
   const max = Math.max(0, sortedRecords.value.length - 1)
   const clamped = Math.max(0, Math.min(max, idx))
   activeIndex.value = clamped
@@ -1517,6 +1584,7 @@ const setupShelfDrag = (el: HTMLElement | null) => {
     ignoreSelector: '[data-no-drag]',
     enabled: () => sortedRecords.value.length > 1 && !showTracksDrawer.value,
     start() {
+      clearEntranceWave()
       shelfSpring.stop()
       dragOriginPos = currentShelfPos
       moved = false
@@ -1572,6 +1640,7 @@ const handleWheel = (rawEvent: Event) => {
     return
   }
   event.preventDefault()
+  clearEntranceWave()
   const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY
   if (Math.abs(delta) <= 4) return
   // Discrete mouse wheel notches step immediately with zero dropped ticks.
@@ -1678,6 +1747,10 @@ const activateShelf = () => {
   syncStageMetrics()
   invalidatePaintCaches()
   paintShelfMotion(currentShelfPos)
+  triggerEntranceWave()
+  void nextTick(() => {
+    paintShelfMotion(currentShelfPos)
+  })
   syncLeftTabUnderline(false)
   syncSortUnderline(false)
 }
@@ -1685,6 +1758,7 @@ const activateShelf = () => {
 watch(() => props.active, (active) => {
   if (active) activateShelf()
   else {
+    clearEntranceWave()
     shelfSpring.stop()
     isShelfAnimating.value = false
     cancelTonePrefetch()
@@ -1705,6 +1779,7 @@ onMounted(() => {
   if (stageRef.value) setupShelfDrag(stageRef.value)
   syncStageMetrics()
   invalidatePaintCaches()
+  if (props.active && sortedRecords.value.length) triggerEntranceWave()
   void nextTick(() => {
     paintShelfMotion(currentShelfPos)
   })
@@ -1715,6 +1790,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', handleWindowResize)
   disposeShelfDrag?.()
   disposeShelfDrag = null
+  clearEntranceWave()
   cancelTonePrefetch()
   cancelPendingMediaFlush()
   cancelWheelIdle()
@@ -1734,7 +1810,7 @@ onBeforeUnmount(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
-  padding: 6px 26px 18px;
+  padding: 6px 26px 108px;
   box-sizing: border-box;
   outline: none;
   overflow: hidden;
@@ -1981,6 +2057,41 @@ onBeforeUnmount(() => {
   height: 100%;
   .mixin-motion-crisp();
   transition: transform var(--motion-dur-fast) cubic-bezier(0.215, 0.61, 0.355, 1);
+}
+
+// YesPlayMusic RecordShelf entrance wave: fan out from the center slot with a
+// per-distance stagger (see triggerEntranceWave) and easeOutCubic rise.
+@keyframes shelfFanIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, calc(24 * var(--shelf-unit, 1px)), 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.shelfItemEntrance {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  .mixin-motion-crisp();
+}
+
+.shelfItemEntering {
+  will-change: transform, opacity;
+  animation: shelfFanIn 360ms cubic-bezier(0.33, 1, 0.68, 1) var(--entrance-delay, 0ms) both;
+}
+
+:global(:root.disableAnimation) .shelfItemEntering {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shelfItemEntering {
+    animation: none;
+  }
 }
 
 // Stationary spine hover lift — YesPlayMusic's exact -10 design px, 220ms easeOutCubic.

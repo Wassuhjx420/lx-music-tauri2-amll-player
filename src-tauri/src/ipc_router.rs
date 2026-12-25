@@ -23,14 +23,14 @@ pub const WINDOW_SIZES: &[(u32, u32)] = &[
     (828, 540),
     (960, 620),
     (1140, 736),
-    (1360, 860),
+    (1440, 900),
     (1460, 920),
     (1580, 990),
     (1700, 1070),
 ];
 
 pub fn size_for_id(id: usize) -> (u32, u32) {
-    WINDOW_SIZES.get(id).copied().unwrap_or((1360, 860))
+    WINDOW_SIZES.get(id).copied().unwrap_or((1440, 900))
 }
 
 pub fn now_unix_ms() -> u64 {

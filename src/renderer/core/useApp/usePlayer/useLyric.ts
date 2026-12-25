@@ -6,6 +6,7 @@ import {
   pause,
   play,
   setLyric,
+  seek,
   stop,
   init,
   sendInfo,
@@ -35,6 +36,7 @@ export default () => {
   window.app_event.on('musicToggled', setPlayInfo)
   window.app_event.on('lyricUpdated', setLyric)
   window.app_event.on('setPlaybackRate', handleApplyPlaybackRate)
+  window.app_event.on('setProgress', seek)
 
   onBeforeUnmount(() => {
     window.app_event.off('play', play)
@@ -44,5 +46,6 @@ export default () => {
     window.app_event.off('musicToggled', setPlayInfo)
     window.app_event.off('lyricUpdated', setLyric)
     window.app_event.off('setPlaybackRate', handleApplyPlaybackRate)
+    window.app_event.off('setProgress', seek)
   })
 }

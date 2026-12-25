@@ -1,5 +1,14 @@
 <template>
   <div>
+    <SettingSection id="lyric_display" :title="$t('setting__lyric')">
+      <SettingRow :label="$t('setting__lyric_mini_player')">
+        <base-switch
+          id="setting_lyric_mini_player_always_show"
+          :model-value="appSetting['common.miniLyricAlwaysShow']"
+          @update:model-value="updateSetting({ 'common.miniLyricAlwaysShow': $event })"
+        />
+      </SettingRow>
+    </SettingSection>
     <SettingSection id="lyric_apple" :title="$t('setting__lyric_apple')">
       <template #actions>
         <base-btn min :disabled="isTesting || !isAppleMusicConfigured()" @click="testConnection">
@@ -154,6 +163,8 @@ export default {
     }
 
     return {
+      appSetting,
+      updateSetting,
       draftAuthorization,
       draftMediaUserToken,
       draftStorefront,

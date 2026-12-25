@@ -1,7 +1,7 @@
 import { nextTick, onMounted, onBeforeUnmount, watch, reactive, ref } from '@common/utils/vueTools'
 
-const OPEN_TRANSITION = 'transform var(--motion-dur-fast) var(--motion-ease-snappy), opacity var(--motion-dur-fast) var(--motion-ease-out)'
-const CLOSE_TRANSITION = 'transform var(--motion-dur-quick) var(--motion-ease-exit), opacity var(--motion-dur-quick) var(--motion-ease-exit)'
+const OPEN_TRANSITION = 'opacity var(--motion-dur-quick) var(--motion-ease-out)'
+const CLOSE_TRANSITION = 'opacity var(--motion-dur-micro) var(--motion-ease-exit)'
 
 export default ({ visible, location, onHide }) => {
   let show = false
@@ -11,59 +11,48 @@ export default ({ visible, location, onHide }) => {
     left: '0px',
     top: '0px',
     opacity: 0,
-    transform: 'scale(var(--motion-scale-popover)) translate3d(0px, 0px, 0)',
-    transformOrigin: '0% 0%',
+    transform: 'translate3d(0px, 0px, 0)',
     transition: OPEN_TRANSITION,
     pointerEvents: 'none',
   })
 
   const setPositionXY = (left, top) => {
-    menuStyles.left = left - window.lx.rootOffset + 2 + 'px'
-    menuStyles.top = top - window.lx.rootOffset + 'px'
+    menuStyles.left = Math.round(left - window.lx.rootOffset + 2) + 'px'
+    menuStyles.top = Math.round(top - window.lx.rootOffset) + 'px'
   }
 
-  const computeOffsetAndOrigin = (left, top) => {
+  const computeOffset = (left, top) => {
     const menuEl = dom_menu.value
-    if (!menuEl) return { offset: '0px, 0px', origin: '0% 0%' }
+    if (!menuEl) return '0px, 0px'
     const listWidth = menuEl.clientWidth
     const listHeight = menuEl.clientHeight
     const dom_container_parant = menuEl.offsetParent ?? document.getElementById('root') ?? document.body
-    if (!dom_container_parant) return { offset: '0px, 0px', origin: '0% 0%' }
+    if (!dom_container_parant) return '0px, 0px'
     const containerWidth = dom_container_parant.clientWidth
     const containerHeight = dom_container_parant.clientHeight
     const offsetWidth = containerWidth - left - listWidth
     const offsetHeight = containerHeight - top - listHeight
     let x = 0
     let y = 0
-    let originX = '0%'
-    let originY = '0%'
     if (containerWidth > listWidth && offsetWidth < 12) {
-      x = offsetWidth - 12
-      originX = '100%'
+      x = Math.round(offsetWidth - 12)
     }
     if (containerHeight > listHeight && offsetHeight < 5) {
-      y = offsetHeight - 5
-      originY = '100%'
+      y = Math.round(offsetHeight - 5)
     }
-    return {
-      offset: `${x}px, ${y}px`,
-      origin: `${originX} ${originY}`,
-    }
+    return `${x}px, ${y}px`
   }
 
   const applyOffsetXY = (left, top, snapOrigin = true) => {
     if (!show) return
     const menuEl = dom_menu.value
     setPositionXY(left, top)
-    const { offset, origin } = computeOffsetAndOrigin(left, top)
+    const offset = computeOffset(left, top)
     lastOffset = offset
-    menuStyles.transformOrigin = origin
 
     if (snapOrigin && menuEl) {
-      // Commit pre-open anchor offset synchronously so the menu grows smoothly from its final edge
       menuEl.style.transition = 'none'
-      menuEl.style.transformOrigin = origin
-      menuEl.style.transform = `scale(var(--motion-scale-popover)) translate3d(${offset}, 0)`
+      menuEl.style.transform = `translate3d(${offset}, 0)`
       menuEl.style.opacity = '0'
       menuEl.getBoundingClientRect()
       menuEl.style.transition = ''
@@ -71,7 +60,7 @@ export default ({ visible, location, onHide }) => {
 
     menuStyles.transition = OPEN_TRANSITION
     menuStyles.opacity = 1
-    menuStyles.transform = `scale(1) translate3d(${offset}, 0)`
+    menuStyles.transform = `translate3d(${offset}, 0)`
     menuStyles.pointerEvents = 'auto'
   }
 
@@ -90,8 +79,7 @@ export default ({ visible, location, onHide }) => {
     show = false
     menuStyles.transition = CLOSE_TRANSITION
     menuStyles.opacity = 0
-    // Keep final translation during exit so edge-flipped menus never jump back across screen
-    menuStyles.transform = `scale(var(--motion-scale-close)) translate3d(${lastOffset}, 0)`
+    menuStyles.transform = `translate3d(${lastOffset}, 0)`
     menuStyles.pointerEvents = 'none'
   }
 

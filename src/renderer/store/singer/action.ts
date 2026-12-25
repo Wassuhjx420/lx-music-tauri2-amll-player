@@ -222,6 +222,47 @@ export const setSingerAlbumList = async(source: LX.OnlineSource, id: string, nam
   })
 }
 
+let appendingAlbumKey: string | null = null
+
+/**
+ * 横向专辑行翻页到末尾时无感追加下一页，保持已有滚动位置不重置。
+ */
+export const appendSingerAlbumPage = async(source: LX.OnlineSource, id: string, name: string): Promise<boolean> => {
+  const detailKey = singerDetailInfo.key
+  if (!detailKey || !id) return false
+  const currentCount = singerDetailInfo.albumInfo.list.length
+  const total = singerDetailInfo.albumInfo.total
+  if (total > 0 && currentCount >= total) return false
+
+  const nextPage = singerDetailInfo.albumInfo.page + 1
+  const reqKey = `${detailKey}__p${nextPage}`
+  if (appendingAlbumKey === reqKey) return false
+  appendingAlbumKey = reqKey
+
+  try {
+    const data = await getSingerAlbumList(source, id, name, nextPage, false)
+    if (detailKey != singerDetailInfo.key) return false
+    const existingIds = new Set(singerDetailInfo.albumInfo.list.map(item => item.id))
+    const appended = data.list.filter(item => !existingIds.has(item.id))
+    if (!appended.length) {
+      singerDetailInfo.albumInfo.total = singerDetailInfo.albumInfo.list.length
+      return false
+    }
+    singerDetailInfo.albumInfo.list = markRaw([...singerDetailInfo.albumInfo.list, ...appended])
+    singerDetailInfo.albumInfo.page = nextPage
+    singerDetailInfo.albumInfo.limit = data.limit
+    if (data.total > 0) {
+      singerDetailInfo.albumInfo.total = Math.max(data.total, singerDetailInfo.albumInfo.list.length)
+    }
+    return true
+  } catch (error: any) {
+    console.log(error)
+    return false
+  } finally {
+    if (appendingAlbumKey === reqKey) appendingAlbumKey = null
+  }
+}
+
 export const setVisibleSingerDetail = (visible: boolean) => {
   isVisibleSingerDetail.value = visible
 }

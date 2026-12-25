@@ -109,6 +109,11 @@ declare global {
       'common.playBarProgressStyle': 'mini' | 'full' | 'middle'
 
       /**
+       * 迷你播放器始终显示歌词
+       */
+      'common.miniLyricAlwaysShow': boolean
+
+      /**
        * 启用透明窗口
        */
       'common.transparentWindow': boolean

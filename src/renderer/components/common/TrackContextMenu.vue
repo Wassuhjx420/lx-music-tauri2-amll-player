@@ -7,7 +7,7 @@
         :class="$style.panel"
         :style="panelStyle"
         role="menu"
-        class="no-select"
+        class="no-select scroll"
         @contextmenu.prevent
       >
         <div :class="$style.header">
@@ -36,10 +36,6 @@
         <button type="button" role="menuitem" :class="$style.row" @click="invoke('play')">
           <Play :class="$style.icon" :size="17" :stroke-width="2" aria-hidden="true" />
           <span :class="$style.label">播放</span>
-        </button>
-        <button type="button" role="menuitem" :class="$style.row" @click="invoke('play-next')">
-          <FastForward :class="$style.icon" :size="17" :stroke-width="2" aria-hidden="true" />
-          <span :class="$style.label">下一首播放</span>
         </button>
         <button type="button" role="menuitem" :class="$style.row" @click="invoke('add-to-queue')">
           <ListPlus :class="$style.icon" :size="17" :stroke-width="2" aria-hidden="true" />
@@ -180,7 +176,7 @@
         :class="$style.subPanel"
         :style="subPanelStyle"
         role="menu"
-        class="no-select"
+        class="no-select scroll"
         @mouseenter="clearSubCloseTimer"
         @mouseleave="scheduleSubClose"
       >
@@ -208,7 +204,6 @@ import {
   Copy,
   Disc3,
   Download,
-  FastForward,
   FolderInput,
   Heart,
   ListPlus,
@@ -249,7 +244,6 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   'update:show': [value: boolean]
   'play': []
-  'play-next': []
   'add-to-queue': []
   'toggle-like': []
   'add-to-playlist': []
@@ -264,7 +258,6 @@ const emit = defineEmits<{
 
 type MenuAction =
   | 'play'
-  | 'play-next'
   | 'add-to-queue'
   | 'toggle-like'
   | 'add-to-playlist'
@@ -492,9 +485,6 @@ const invoke = (action: MenuAction) => {
   switch (action) {
     case 'play':
       emit('play')
-      break
-    case 'play-next':
-      emit('play-next')
       break
     case 'add-to-queue':
       emit('add-to-queue')

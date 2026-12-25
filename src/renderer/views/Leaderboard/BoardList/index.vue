@@ -1,5 +1,5 @@
 <template>
-  <ul ref="dom_lists_list" class="scroll" :class="$style.listsContent">
+  <ul ref="dom_lists_list" v-scroll-edge-fade class="scroll" :class="$style.listsContent">
     <li
       v-show="boardPillVisible"
       :class="[$style.boardSlidingPill, { [$style.boardPillAnimate]: boardPillAnimate }]"
@@ -111,7 +111,7 @@ defineExpose({ hideMenu: handleMenuClick })
   position: relative;
   flex: auto;
   min-width: 0;
-  overflow-y: scroll;
+  overflow-y: auto;
   padding: 8px 0;
 }
 
@@ -139,12 +139,14 @@ defineExpose({ hideMenu: handleMenuClick })
   z-index: 1;
   transition: color @transition-fast, background-color @transition-fast;
   background-color: transparent;
+  color: var(--ym-muted);
   margin: 2px 8px;
   border-radius: @radius-sm;
-  font-weight: 500;
+  font-weight: 600;
 
   &:hover:not(.active) {
     background-color: var(--ym-glass-surface);
+    color: var(--ym-ink);
     cursor: pointer;
   }
 
@@ -154,16 +156,18 @@ defineExpose({ hideMenu: handleMenuClick })
   }
 
   &.selected {
-    background-color: var(--color-primary-font-active);
+    background-color: var(--ym-glass-raised);
+    color: var(--ym-ink);
   }
 
   &.clicked {
-    background-color: var(--color-primary-background-hover);
+    background-color: var(--ym-glass-surface);
+    color: var(--ym-ink);
   }
 
   &.editing {
     padding: 0 10px;
-    background-color: var(--color-primary-background-hover);
+    background-color: var(--ym-glass-surface);
     .listsLabel {
       display: none;
     }

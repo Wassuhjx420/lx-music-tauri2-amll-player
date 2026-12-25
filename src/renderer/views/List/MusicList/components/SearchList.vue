@@ -1,21 +1,29 @@
 <template>
   <div ref="dom_container" :class="$style.container">
     <div :class="$style.search">
-      <div :class="$style.form">
+      <div :class="$style.form" @click="focusInput">
+        <Search :size="14" :stroke-width="2" :class="$style.searchIcon" aria-hidden="true" />
         <input
-          ref="dom_input" v-model.trim="text" class="ignore-esc" :placeholder="placeholder" @focus="handleFocus" @input="handleDelaySearch"
+          ref="dom_input" v-model.trim="text" class="ignore-esc" :placeholder="placeholder" aria-label="筛选歌曲" ignore-tip @focus="handleFocus" @input="handleDelaySearch"
           @keydown.arrow-down.arrow-up.prevent @keyup.arrow-down.prevent.exact="handleKeyDown" @keyup.arrow-up.prevent.exact="handleKeyUp"
-          @keyup.enter="handleTemplistClick(selectIndex)"
+          @keyup.enter="handleEnter"
           @keyup.escape.prevent.exact="handleKeyEsc" @keydown.control.prevent="handle_key_mod_down" @keydown.meta.prevent="handle_key_mod_down"
           @keyup.control.prevent="handle_key_mod_up" @keyup.meta.prevent="handle_key_mod_up" @contextmenu="handleContextMenu"
         >
-        <button type="button" aria-label="Search" @click="handleSearch(true)">
-          <Search :size="14" :stroke-width="2.1" aria-hidden="true" />
+        <button
+          v-if="text"
+          type="button"
+          :class="$style.clearBtn"
+          aria-label="清空筛选"
+          ignore-tip
+          @click.stop="handleClear"
+        >
+          <X :size="13" :stroke-width="2.2" aria-hidden="true" />
         </button>
       </div>
-      <div v-if="resultList.length" ref="dom_scrollContainer" class="scroll" :class="$style.list" :style="listStyle">
+      <div v-if="resultList.length" ref="dom_scrollContainer" class="scroll" :class="[$style.list, align === 'left' ? $style.listLeft : null]" :style="listStyle">
         <ul ref="dom_list">
-          <li v-for="(item, index) in resultList" :key="item.songmid" :class="selectIndex === index ? $style.select : null" @mouseenter="selectIndex = index" @click="handleTemplistClick(index)">
+          <li v-for="(item, index) in resultList" :key="item.id || item.songmid || index" :class="selectIndex === index ? $style.select : null" @mouseenter="selectIndex = index" @click="handleTemplistClick(index)">
             <div :class="$style.img" />
             <div :class="$style.text">
               <h3 :class="$style.text">{{ item.name }} - {{ item.singer }}</h3>
@@ -33,22 +41,27 @@
 import { debounce } from '@common/utils'
 import { clipboardReadText } from '@common/utils/electron'
 import { toRaw } from '@common/utils/vueTools'
-import { Search } from '@lucide/vue'
+import { Search, X } from '@lucide/vue'
 
 export default {
   components: {
     Search,
+    X,
   },
   props: {
     placeholder: {
       type: String,
-      default: '过滤',
+      default: '筛选歌曲、艺人或专辑',
     },
     list: {
       type: Array,
       default() {
         return []
       },
+    },
+    align: {
+      type: String,
+      default: 'right',
     },
   },
   emits: ['action'],
@@ -105,6 +118,9 @@ export default {
     document.removeEventListener('pointerdown', this.handleDocumentPointerDown)
   },
   methods: {
+    focusInput() {
+      this.$refs.dom_input?.focus()
+    },
     handleDocumentPointerDown(event) {
       if (this.$refs.dom_container?.contains(event.target)) return
       this.isSearchActive = false
@@ -115,6 +131,9 @@ export default {
     },
     handleFocus() {
       this.isSearchActive = true
+      if (this.text.length && !this.resultList.length) {
+        void this.handleSearch(true)
+      }
     },
     init() {
       this.handleSearch()
@@ -131,21 +150,33 @@ export default {
       this.searchId++
       this.text = ''
       this.resultList = []
+      this.selectIndex = -1
+    },
+    handleClear() {
+      this.handleKeyEsc()
+      this.focusInput()
+    },
+    handleEnter() {
+      if (!this.resultList.length) return
+      const idx = this.selectIndex >= 0 ? this.selectIndex : 0
+      this.handleTemplistClick(idx)
     },
     handle_key_mod_down() {
-      console.log('handle_key_mod_down')
       this.isModDown ||= true
     },
     handle_key_mod_up() {
       this.isModDown &&= false
     },
     handleTemplistClick(index) {
-      if (index < 0) return
+      if (index < 0 || index >= this.resultList.length) return
       const id = this.resultList[index].id
       this.sendEvent('listClick', {
         index: this.list.findIndex(m => m.id == id),
         isPlay: this.isModDown,
       })
+      this.isSearchActive = false
+      this.resultList = []
+      this.selectIndex = -1
     },
     sendEvent(action, data) {
       this.$emit('action', {
@@ -212,9 +243,9 @@ export default {
 
 .container {
   position: relative;
-  flex: 0 1 280px;
-  width: min(100%, 280px);
-  height: 32px;
+  flex: none;
+  width: 220px;
+  height: 34px;
   z-index: 99;
 }
 
@@ -223,70 +254,93 @@ export default {
   width: 100%;
   display: flex;
   flex-flow: column nowrap;
+
   .form {
+    position: relative;
     display: flex;
     align-items: center;
-    height: 32px;
+    height: 34px;
+    padding: 0 10px 0 12px;
     gap: 6px;
-    position: relative;
+    border-radius: 999px;
+    background-color: var(--color-button-background);
+    box-sizing: border-box;
+    cursor: text;
+    transition:
+      background-color var(--motion-dur-fast) var(--motion-ease-out),
+      box-shadow var(--motion-dur-fast) var(--motion-ease-out);
+
+    &:focus-within {
+      background-color: var(--color-button-background-hover);
+      box-shadow: 0 0 0 1px var(--ym-line-strong);
+    }
+
     input {
       box-sizing: border-box;
       flex: 1 1 auto;
       min-width: 0;
       height: 100%;
-      padding: 0 13px;
-      border: 1px solid var(--ym-line);
-      border-radius: @radius-pill;
-      background-color: var(--ym-surface);
-      color: var(--ym-ink);
-      outline: none;
-      overflow: hidden;
-      font-size: 13px;
-      line-height: 30px;
-      box-shadow: none;
-      transition: border-color .2s ease, box-shadow .2s ease, background-color .2s ease;
-      &::placeholder {
-        color: var(--ym-faint);
-      }
-      &:focus {
-        background-color: var(--ym-raised);
-        border-color: var(--color-primary);
-        box-shadow: 0 0 0 2.5px var(--color-primary-alpha-800);
-      }
-    }
-    button {
-      flex: none;
-      width: 32px;
-      height: 32px;
       padding: 0;
       border: none;
-      border-radius: @radius-pill;
-      background-color: var(--color-primary);
-      color: var(--ym-accent-ink, #fff);
-      cursor: pointer;
+      background: transparent;
+      color: var(--color-font);
       outline: none;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      transition: background-color .2s ease;
+      overflow: hidden;
+      font-size: 12.5px;
+      line-height: 34px;
+      box-shadow: none;
 
-      &:hover {
-        background-color: var(--color-primary-dark-100);
-      }
-      &:active {
-        background-color: var(--color-primary-dark-200);
+      &::placeholder {
+        color: var(--color-font);
+        opacity: 0.42;
       }
     }
   }
+
+  .searchIcon {
+    flex: none;
+    color: var(--color-font);
+    opacity: 0.5;
+    pointer-events: none;
+  }
+
+  .clearBtn {
+    flex: none;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--color-font);
+    opacity: 0.56;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: opacity var(--motion-dur-fast) var(--motion-ease-out);
+
+    &:hover {
+      opacity: 1;
+    }
+  }
+
   .list {
     position: absolute;
     top: calc(100% + 6px);
-    left: 0;
     right: 0;
+    width: 300px;
+
+    &.listLeft {
+      left: 0;
+      right: auto;
+    }
+    max-width: calc(100vw - 120px);
+    padding: 4px;
+    box-sizing: border-box;
     font-size: 13px;
-    transition: .3s ease;
     height: 0;
-    transition-property: height;
+    transition: height var(--motion-dur-fast) var(--motion-ease-out);
     scroll-behavior: smooth;
     border-radius: @radius-lg;
     border: 1px solid var(--ui-card-border);
@@ -297,15 +351,15 @@ export default {
       position: relative;
       cursor: pointer;
       padding: 8px 10px;
-      transition: background-color .2s ease;
+      transition: background-color var(--motion-dur-quick) var(--motion-ease-out);
       line-height: 1.3;
       display: flex;
       flex-flow: row nowrap;
+      border-radius: @radius-sm;
 
       &.select {
-        background-color: var(--color-primary-alpha-900);
+        background-color: var(--ym-glass-surface);
       }
-      border-radius: @radius-sm;
     }
   }
 }
@@ -329,8 +383,6 @@ export default {
   padding: 0 5px;
   display: flex;
   align-items: center;
-  // transform: rotate(45deg);
-  // background-color:
 }
 
 </style>

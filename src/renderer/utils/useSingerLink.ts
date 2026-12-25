@@ -1,8 +1,8 @@
 import { useRoute, useRouter } from '@common/utils/vueRouter'
 import musicSdk from '@renderer/utils/musicSdk'
 
-// 各源的 filter 都用 formatSingerName 拼歌手，分隔符统一是这个
-const SINGER_SEPARATOR = '、'
+// 多歌手分隔符：顿号、斜杠、逗号+空格。故意不拆 '&'，避免把「Above & Beyond」这类乐队名拆散
+const SINGER_SEPARATOR = /[、/]|,\s+/
 
 /**
  * 把「周杰伦、费玉清」拆成单个歌手。

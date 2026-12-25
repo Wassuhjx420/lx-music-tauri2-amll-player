@@ -139,7 +139,6 @@
       :can-open-album="menuCanOpenAlbum"
       @update:show="handleMenuVisibleChange"
       @play="handleMenuPlay"
-      @play-next="handleMenuPlayNext"
       @add-to-queue="handleMenuAddToQueue"
       @toggle-like="handleMenuToggleLike"
       @add-to-playlist="handleMenuAddToPlaylist"
@@ -340,12 +339,6 @@ export default {
     const handleMenuPlay = () => {
       if (menuTargetIndex.value >= 0) emit('play-list', menuTargetIndex.value)
     }
-    const handleMenuPlayNext = () => {
-      const track = menuTargetTrack.value
-      if (!track) return
-      addTempPlayList([{ listId: LIST_IDS.PLAY_LATER, musicInfo: track, isTop: true }])
-      showToast('已添加到下一首播放')
-    }
     const handleMenuAddToQueue = () => {
       const track = menuTargetTrack.value
       if (!track) return
@@ -467,7 +460,6 @@ export default {
       menuCanOpenAlbum,
       handleMenuVisibleChange,
       handleMenuPlay,
-      handleMenuPlayNext,
       handleMenuAddToQueue,
       handleMenuToggleLike,
       handleMenuAddToPlaylist,
@@ -532,7 +524,7 @@ export default {
 
 .pagination {
   text-align: center;
-  padding: 15px 0;
+  padding: 15px 0 110px;
   // left: 50%;
   // transform: translateX(-50%);
 }

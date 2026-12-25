@@ -90,19 +90,21 @@ export function formatAddedDate(ts?: number | null, nowTs: number = Date.now()):
   return `${d.getFullYear()} 年 ${d.getMonth() + 1} 月 ${d.getDate()} 日`
 }
 
-export function getMonthGroupMeta(ts?: number | null): { key: string, label: string, yearMarker: string } {
+export function getMonthGroupMeta(ts?: number | null): { key: string, label: string, yearMarker: string, hoverLabel: string } {
   if (!ts || ts <= 0) {
-    return { key: 'earlier', label: '较早加入', yearMarker: '更早' }
+    return { key: 'earlier', label: '较早加入', yearMarker: '更早', hoverLabel: '更早' }
   }
   const d = new Date(ts)
   if (Number.isNaN(d.getTime())) {
-    return { key: 'earlier', label: '较早加入', yearMarker: '更早' }
+    return { key: 'earlier', label: '较早加入', yearMarker: '更早', hoverLabel: '更早' }
   }
   const y = d.getFullYear()
   const m = d.getMonth() + 1
+  const mm = String(m).padStart(2, '0')
   return {
-    key: `${y}-${String(m).padStart(2, '0')}`,
+    key: `${y}-${mm}`,
     label: `${y} 年 ${m} 月`,
     yearMarker: String(y),
+    hoverLabel: `${y}.${mm}`,
   }
 }

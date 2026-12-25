@@ -7,21 +7,21 @@
         </span>
       </li>
       <li v-else>
-        <button type="button" :aria-label="$t('pagination__prev')" @click="handleClick(page - 1)">
+        <button type="button" ignore-tip :aria-label="$t('pagination__prev')" @click="handleClick(page - 1)">
           <ChevronLeft :size="14" :stroke-width="2.1" aria-hidden="true" />
         </button>
       </li>
       <li v-if="maxPage > btnLength && page > pageEvg+1" :class="$style.first">
-        <button type="button" :aria-label="$t('pagination__page', { num: 1 })" @click="handleClick(1)">
+        <button type="button" ignore-tip :aria-label="$t('pagination__page', { num: 1 })" @click="handleClick(1)">
           <ChevronsLeft :size="14" :stroke-width="2.1" aria-hidden="true" />
         </button>
       </li>
       <li v-for="p in pages" :key="p" :class="{[$style.active] : p == page}">
         <span v-if="p === page" v-text="page" />
-        <button v-else type="button" :aria-label="$t('pagination__page', { num: p })" @click="handleClick(p)" v-text="p" />
+        <button v-else type="button" ignore-tip :aria-label="$t('pagination__page', { num: p })" @click="handleClick(p)" v-text="p" />
       </li>
       <li v-if="maxPage > btnLength && maxPage - page > pageEvg" :class="$style.last">
-        <button type="button" :aria-label="$t('pagination__page', { num: maxPage })" @click="handleClick(maxPage)">
+        <button type="button" ignore-tip :aria-label="$t('pagination__page', { num: maxPage })" @click="handleClick(maxPage)">
           <ChevronsRight :size="14" :stroke-width="2.1" aria-hidden="true" />
         </button>
       </li>
@@ -31,7 +31,7 @@
         </span>
       </li>
       <li v-else>
-        <button type="button" :aria-label="$t('pagination__next')" @click="handleClick(page + 1)">
+        <button type="button" ignore-tip :aria-label="$t('pagination__next')" @click="handleClick(page + 1)">
           <ChevronRight :size="14" :stroke-width="2.1" aria-hidden="true" />
         </button>
       </li>
@@ -141,8 +141,8 @@ export default {
 
       &.active {
         span {
-          background-color: var(--color-primary);
-          color: var(--ym-accent-ink, #fff);
+          background-color: var(--ym-cta-bg);
+          color: var(--ym-cta-ink);
           font-weight: 600;
         }
       }
@@ -155,12 +155,12 @@ export default {
         transition: background-color @transition-fast, color @transition-fast;
 
         &:hover {
-          background-color: var(--ui-hover-surface);
-          color: var(--color-primary);
+          background-color: var(--ym-glass-raised);
+          color: var(--ym-ink);
         }
 
         &:active {
-          background-color: var(--ui-active-surface);
+          background-color: var(--ym-glass-hover);
         }
       }
 
