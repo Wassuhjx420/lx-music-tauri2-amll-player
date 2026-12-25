@@ -780,6 +780,18 @@ impl SqliteDb {
         )
         .map_err(|e| e.to_string())?;
 
+        // Raw provider lyrics are mutually exclusive per track: replacing the
+        // raw lyric must remove other provider rows so an older higher-priority
+        // provider cannot resurrect on the next read after a refresh fallback.
+        // Edited lyrics live under source = 'edited' and stay untouched.
+        if source == "raw" {
+            tx.execute(
+                "DELETE FROM lyric WHERE id = ?1 AND source = 'raw' AND provider <> ?2",
+                params![id, provider_str],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
         let entries: [(&str, Option<&str>); 5] = [
             ("lyric", Some(lyrics.lyric.as_str())),
             ("tlyric", lyrics.tlyric.as_deref()),

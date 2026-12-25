@@ -21,6 +21,9 @@ import { LyricPlayer } from '@applemusic-like-lyrics/core'
  *    visibility restore helper is exported.
  * 6. `0.7.2` writes literal `blur(0.00px)` on zero-blur line wrappers, forcing a
  *    redundant Chromium GPU filter RenderPass for every visible line.
+ * 7. `LyricLineEl.measureWords()` reads `paddingLeft` from only the first word
+ *    and applies it to every word; per-word measurement is required because
+ *    non-emphasized words use `.4em` padding while emphasized words use `1em`.
  */
 
 const ACTIVE_CLASS = 'FmKaba_active'
@@ -34,6 +37,10 @@ const BACKGROUND_OVERSCAN_PX = 240
 type TimerId = ReturnType<typeof setTimeout>
 
 interface LineWordInternal {
+  mainElement?: HTMLElement | null
+  width?: number
+  height?: number
+  padding?: number
   elementAnimations?: Animation[]
 }
 
@@ -219,6 +226,41 @@ const patchLinePrototype = (lineProto: Record<string, any>) => {
   const origDisable = lineProto.disable as (() => void) | undefined
   const origDispose = lineProto.dispose as (() => void) | undefined
   const origOnLineSizeChange = lineProto.onLineSizeChange as ((size: [number, number]) => void) | undefined
+  const origMeasureWords = lineProto.measureWords as (() => void) | undefined
+
+  // 7. Measure padding / size per word (upstream reuses the first word's padding for all words).
+  if (typeof origMeasureWords === 'function') {
+    lineProto.measureWords = function(this: LyricLineInternal) {
+      const words = this.splittedWords
+      if (!words || words.length === 0) return
+      const paddingCache = new Map<string, [number, number, number, number]>()
+      for (const word of words) {
+        const el = word.mainElement
+        if (!el) {
+          word.width = 0
+          word.height = 0
+          word.padding = 0
+          continue
+        }
+        let paddings = paddingCache.get(el.className)
+        if (!paddings) {
+          const style = getComputedStyle(el)
+          paddings = [
+            Number.parseFloat(style.paddingLeft) || 0,
+            Number.parseFloat(style.paddingRight) || 0,
+            Number.parseFloat(style.paddingTop) || 0,
+            Number.parseFloat(style.paddingBottom) || 0,
+          ]
+          paddingCache.set(el.className, paddings)
+        }
+        const [paddingLeft, paddingRight, paddingTop, paddingBottom] = paddings
+        // `word.padding` models one horizontal side; left/right padding are symmetric in CSS.
+        word.padding = paddingLeft
+        word.width = Math.max(0, el.clientWidth - paddingLeft - paddingRight)
+        word.height = Math.max(0, el.clientHeight - paddingTop - paddingBottom)
+      }
+    }
+  }
 
   // 5. Never record a `0×0` line size (it corrupts `lastLineSize` and the mask).
   if (typeof origOnLineSizeChange === 'function') {

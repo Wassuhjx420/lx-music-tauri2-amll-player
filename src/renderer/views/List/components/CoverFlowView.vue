@@ -208,6 +208,7 @@ import {
   type LibraryRecordGroup,
   type PlaylistOption,
 } from '@renderer/utils/libraryRecords'
+import { resolveAlbumDisplayTrackCount } from '@renderer/store/library/selectors'
 
 export interface CoverFlowEntityItem {
   key: string
@@ -394,18 +395,21 @@ const displayItems = computed<NormalizedFlowItem[]>(() => {
       isPlaying: item.isPlaying,
     }))
   }
-  return records.value.map(rec => ({
-    key: rec.key,
-    title: rec.title,
-    subtitle: rec.artist,
-    metaLabel: `${rec.tracks.length} 首`,
-    coverUrl: '',
-    circular: false,
-    leadTrack: rec.leadTrack,
-    canOpen: canOpenAlbum(rec.leadTrack),
-    canPlay: true,
-    record: rec,
-  }))
+  return records.value.map(rec => {
+    const displayTrackCount = resolveAlbumDisplayTrackCount(rec.songCount, rec.tracks.length)
+    return {
+      key: rec.key,
+      title: rec.title,
+      subtitle: rec.artist,
+      metaLabel: displayTrackCount != null ? `${displayTrackCount} 首` : '',
+      coverUrl: '',
+      circular: false,
+      leadTrack: rec.leadTrack,
+      canOpen: canOpenAlbum(rec.leadTrack),
+      canPlay: true,
+      record: rec,
+    }
+  })
 })
 
 const activeItem = computed<NormalizedFlowItem | null>(() => {

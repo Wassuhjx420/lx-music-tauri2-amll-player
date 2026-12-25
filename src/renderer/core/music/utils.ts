@@ -18,7 +18,6 @@ import {
   hasLineSyncedLyric,
   hasAnyLyric,
   hasLyricTranslation,
-  lyricProviderPriority,
   getLyricQualityTier,
   isLyricBetter,
 } from './lyricProvider'
@@ -519,12 +518,14 @@ export const getOnlineOtherSourceLyricInfo = async({ musicInfos, onToggleSource,
  * 获取在线歌词信息
  */
 const automaticLyricProviderIds = ['amll', 'apple', 'tx', 'wy', 'kg', 'kw', 'mg'] as const
-const wordLyricProviderIds: ReadonlyArray<typeof automaticLyricProviderIds[number]> = ['amll', 'apple', 'tx', 'wy']
 
-export const getPrioritizedLyricInfo = async({ musicInfo, isRefresh, onProgressiveLyric }: {
+export const getPrioritizedLyricInfo = async({ musicInfo, interactiveDeadlineMs, wordSyncGraceDeadlineMs, requestTimeoutMs, onLateHigherPriorityLyric, bypassAmllBreaker }: {
   musicInfo: LX.Music.MusicInfo
-  isRefresh: boolean
-  onProgressiveLyric?: (lyricInfo: LX.Music.LyricInfo) => void
+  interactiveDeadlineMs?: number
+  wordSyncGraceDeadlineMs?: number
+  requestTimeoutMs?: number
+  onLateHigherPriorityLyric?: (lyric: LX.Music.LyricInfo) => void
+  bypassAmllBreaker?: boolean
 }): Promise<{
   lyricInfo: LX.Music.LyricInfo | LX.Player.LyricInfo
   isFromCache: boolean
@@ -532,69 +533,50 @@ export const getPrioritizedLyricInfo = async({ musicInfo, isRefresh, onProgressi
   const cachedLyric = await getCachedLyricInfo(musicInfo)
   if (cachedLyric?.isOverride) return { lyricInfo: cachedLyric, isFromCache: true }
 
-  const cachedTier = getLyricQualityTier(cachedLyric)
-  const cachedProvider = cachedLyric?.provider ?? 'legacy'
-  const cachedPriority = lyricProviderPriority.indexOf(cachedProvider)
-  const cachedHasTrans = hasLyricTranslation(cachedLyric)
-
-  // If cached lyric already has word timing and translation, return it immediately when not refreshing.
-  if (!isRefresh && cachedLyric && cachedTier == 3 && cachedHasTrans) {
-    return { lyricInfo: cachedLyric, isFromCache: true }
-  }
-
-  let providersToTry: Array<typeof automaticLyricProviderIds[number]>
-  if (isRefresh || cachedTier <= 1 || !cachedHasTrans) {
-    // When refreshing, when the cached lyric has NO timestamps (untimed),
-    // or when the cached lyric LACKS translation, try all providers to find a complete lyric with translation.
-    providersToTry = [...automaticLyricProviderIds]
-  } else if (cachedTier == 3) {
-    // Cached has word timing (e.g. from apple or tx). Only higher providers can beat it.
-    providersToTry = automaticLyricProviderIds.filter(provider => {
-      return lyricProviderPriority.indexOf(provider) < cachedPriority && wordLyricProviderIds.includes(provider)
-    })
-  } else {
-    // Cached has line timing (tier 2).
-    // Candidates that can beat it:
-    // 1) Any higher-priority provider
-    // 2) Any provider that could provide word timing (wordLyricProviderIds)
-    providersToTry = automaticLyricProviderIds.filter(provider => {
-      return lyricProviderPriority.indexOf(provider) < cachedPriority ||
-        (provider != cachedProvider && wordLyricProviderIds.includes(provider))
-    })
-  }
-
-  if (!providersToTry.length) {
-    if (cachedLyric && cachedTier > 0) return { lyricInfo: cachedLyric, isFromCache: true }
-    providersToTry = [...automaticLyricProviderIds]
-  }
-
-  const lyricInfo = await getAutomaticLyric(getLyricQueryFromMusicInfo(musicInfo), providersToTry, onProgressiveLyric)
-  if (lyricInfo && (!cachedLyric || isLyricBetter(lyricInfo, cachedLyric))) {
+  // Always query in full lyricProviderPriority order; getAutomaticLyric returns
+  // the first valid provider strictly in priority order.
+  const lyricInfo = await getAutomaticLyric(getLyricQueryFromMusicInfo(musicInfo), [...automaticLyricProviderIds], {
+    interactiveDeadlineMs,
+    wordSyncGraceDeadlineMs,
+    requestTimeoutMs,
+    onLateHigherPriorityLyric,
+    bypassAmllBreaker,
+  })
+  if (lyricInfo && hasAnyLyric(lyricInfo)) {
     return { lyricInfo, isFromCache: false }
   }
-  if (cachedLyric && cachedTier > 0) {
+  if (cachedLyric) {
     return { lyricInfo: cachedLyric, isFromCache: true }
-  }
-  if (lyricInfo) {
-    return { lyricInfo, isFromCache: false }
   }
   throw new Error('failed to get lyric from every provider')
 }
 
-export const handleGetOnlineLyricInfo = async({ musicInfo, onToggleSource, isRefresh, allowToggleSource, onProgressiveLyric }: {
+export const handleGetOnlineLyricInfo = async({ musicInfo, onToggleSource, isRefresh, allowToggleSource, interactiveDeadlineMs, wordSyncGraceDeadlineMs, requestTimeoutMs, onLateHigherPriorityLyric, bypassAmllBreaker }: {
   musicInfo: LX.Music.MusicInfoOnline
   onToggleSource: (musicInfo?: LX.Music.MusicInfoOnline) => void
   isRefresh: boolean
   allowToggleSource: boolean
-  onProgressiveLyric?: (lyricInfo: LX.Music.LyricInfo) => void
+  interactiveDeadlineMs?: number
+  wordSyncGraceDeadlineMs?: number
+  requestTimeoutMs?: number
+  onLateHigherPriorityLyric?: (lyric: LX.Music.LyricInfo) => void
+  bypassAmllBreaker?: boolean
 }): Promise<{
   musicInfo: LX.Music.MusicInfoOnline
   lyricInfo: LX.Music.LyricInfo | LX.Player.LyricInfo
   isFromCache: boolean
 }> => {
   void onToggleSource
+  void isRefresh
   void allowToggleSource
-  return getPrioritizedLyricInfo({ musicInfo, isRefresh, onProgressiveLyric }).then(result => ({
+  return getPrioritizedLyricInfo({
+    musicInfo,
+    interactiveDeadlineMs,
+    wordSyncGraceDeadlineMs,
+    requestTimeoutMs,
+    onLateHigherPriorityLyric,
+    bypassAmllBreaker,
+  }).then(result => ({
     musicInfo,
     ...result,
   }))

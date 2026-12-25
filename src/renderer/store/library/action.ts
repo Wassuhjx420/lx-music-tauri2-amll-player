@@ -10,6 +10,7 @@ import {
   makeLibraryAlbumId,
   makeLibraryArtistId,
 } from './state'
+import { normalizeSongCount } from './selectors'
 
 const normalizeName = (name: string) => name.trim().toLowerCase()
 
@@ -44,7 +45,7 @@ const normalizeAlbum = (raw: AlbumInput | null | undefined): LX.Library.AlbumInf
   if (!albumId && !name) return null
   const id = (typeof raw.id === 'string' && raw.id) || makeLibraryAlbumId(source, albumId || `name:${normalizeName(name)}`)
   const addedAt = raw.addedAt == null ? NaN : Number(raw.addedAt)
-  const songCount = raw.songCount == null ? null : Number(raw.songCount)
+  const songCount = normalizeSongCount(raw.songCount)
   return {
     id,
     source,
@@ -54,7 +55,7 @@ const normalizeAlbum = (raw: AlbumInput | null | undefined): LX.Library.AlbumInf
     artistId: raw.artistId ?? null,
     picUrl: raw.picUrl ?? null,
     publishTime: raw.publishTime ?? null,
-    songCount: Number.isFinite(songCount) ? songCount : null,
+    songCount,
     addedAt: Number.isFinite(addedAt) ? addedAt : Date.now(),
   }
 }

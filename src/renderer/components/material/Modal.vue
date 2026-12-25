@@ -126,6 +126,9 @@ export default {
       this.handleShowChange(val)
     },
   },
+  created() {
+    this.modalParent = null
+  },
   mounted() {
     if (this.show) this.handleShowChange(true)
     this.setRandomAnimation()
@@ -153,7 +156,10 @@ export default {
         this.modalCount = ++modalCount
         this.showModal = true
         void nextTick(() => {
-          const node = this.$refs.dom_container.parentNode
+          if (!this.showModal) return
+          const node = this.$refs.dom_container?.parentNode
+          if (!node) return
+          this.modalParent = node
           if (!node.classList.contains('show-modal')) {
             node.classList.add('show-modal')
             this.isAddedClass = true
@@ -170,7 +176,11 @@ export default {
     },
     removeClass() {
       if (!this.isAddedClass) return
-      this.$refs.dom_container?.parentNode.classList.remove('show-modal')
+      const node = this.modalParent ?? this.$refs.dom_container?.parentNode
+      this.modalParent = null
+      this.isAddedClass = false
+      if (!node) return
+      node.classList.remove('show-modal')
     },
     setRandomAnimation() {
       if (this.animateIn && this.animateOut) {

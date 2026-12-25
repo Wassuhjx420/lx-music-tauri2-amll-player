@@ -77,8 +77,8 @@
       <div :class="$style.tracksHeader">
         <h3 :class="$style.tracksHeading">{{ labels.tracksHeading }}</h3>
         <div :class="$style.tracksStats">
-          <span v-if="albumDetailInfo.info.songCount || albumDetailInfo.total">
-            {{ $t('album__song_count', { num: albumDetailInfo.info.songCount || albumDetailInfo.total }) }}
+          <span v-if="resolvedSongCount != null">
+            {{ $t('album__song_count', { num: resolvedSongCount }) }}
           </span>
         </div>
       </div>
@@ -106,7 +106,7 @@ import { computed, ref, watch } from '@common/utils/vueTools'
 import { Disc3, Play, Shuffle } from '@lucide/vue'
 import { albumDetailInfo } from '@renderer/store/album/state'
 import { setVisibleAlbumDetail } from '@renderer/store/album/action'
-import { isAlbumSaved } from '@renderer/store/library'
+import { isAlbumSaved, normalizeSongCount } from '@renderer/store/library'
 import { showToast } from '@renderer/utils/toast'
 import { useRouter, useRoute } from '@common/utils/vueRouter'
 import { useI18n } from '@root/lang'
@@ -229,6 +229,11 @@ export default {
 
     const heartRef = ref<{ playBurst: (liking: boolean) => void } | null>(null)
     const isCollected = computed(() => Boolean(albumDetailInfo.id) && isAlbumSaved(albumDetailInfo.source, albumDetailInfo.id))
+    const resolvedSongCount = computed(() => (
+      normalizeSongCount(albumDetailInfo.info.songCount) ??
+      normalizeSongCount(albumDetailInfo.total) ??
+      normalizeSongCount(albumDetailInfo.list.length)
+    ))
 
     const handleCollect = () => {
       if (!albumDetailInfo.id) return
@@ -240,7 +245,7 @@ export default {
         artist: pickText(albumDetailInfo.info.author, albumDetailInfo.list[0]?.singer) ?? '',
         picUrl: pickText(albumDetailInfo.info.img, albumDetailInfo.list[0]?.meta?.picUrl),
         publishTime: pickText(albumDetailInfo.info.publishTime),
-        songCount: Number(albumDetailInfo.info.songCount) || albumDetailInfo.total || albumDetailInfo.list.length || null,
+        songCount: resolvedSongCount.value,
       }).then((added) => {
         heartRef.value?.playBurst(added)
         showToast(added ? (albumName ? `已收藏「${albumName}」` : '已收藏专辑') : '已取消收藏')
@@ -294,6 +299,7 @@ export default {
       togglePage,
       heartRef,
       isCollected,
+      resolvedSongCount,
       handleCollect,
       playAlbumDetail,
       handleShufflePlay,

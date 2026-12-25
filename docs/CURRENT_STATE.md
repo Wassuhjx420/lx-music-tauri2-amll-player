@@ -2,9 +2,9 @@
 
 *Keep concise (< 60 lines). Update after each major milestone or release build.*
 
-- **Last updated**: 2026-12-21
-- **Branch**: `main` (merged from `feat/ui-yesplaymusic-v3` and pushed to `origin`)
-- **Verification baseline**: `tsc` (0 errors), `check-vue-ts.cjs` (0 errors), `eslint` (0 errors), `cargo check` (0 warnings), `cargo test -- --skip rsa_spki_and_dev_user_apis_load_in_quickjs` (34 passed, 0 failed), forbidden CSS scan (0 hits).
+- **Last updated**: 2026-12-22
+- **Branch**: `fix/download-album-volume-lyric-bugs` (based on `main` `582c62a`)
+- **Verification baseline**: `tsc` (0 errors), Vue SFC TS check (0 errors), `eslint` (0 errors), `cargo check` (0 warnings), `cargo test -- --skip rsa_spki_and_dev_user_apis_load_in_quickjs` (34 passed, 0 failed), forbidden CSS scan (0 hits).
 
 ## Recently Completed Milestones
 1. **YesPlayMusic v3.0 UI, Motion & Library Refactor**:
@@ -15,9 +15,13 @@
    - Upgraded AMLL core/lyric, refactored `amllPerfPatch.ts`, added `'titanium'` (`TitaniumRenderer`) background mode, fixed `pixi-stub.js` (`utils`), and fixed PlayDetail tab-switch lyric focus/scroll/disappear bug.
 4. **Cross-Machine PlayDetail Lag / Click / Seek / Desync Root-Cause Fixes**:
    - Prevented hidden duplicate `AppleMusicCover` mount, enabled `hls.js` worker + `preload="metadata"`, split `rawDelta`/`springDelta` + continuous clock anchoring + adaptive low-FPS blur rescue, prioritized `'seek'` emit before sync layout, stripped `blur(0.00px)` RenderPass & permanent `will-change`, rejected software WebGL, fixed Rust `apply_active_seek` silent desync + throttled `LowFreq` IPC + `seekSeq`/`1500ms` guard, raised WebView2 JS heap cap to `512MB`.
+5. **Download, Album Library, Volume, Lyric Pipeline & PlayDetail Idle-Freeze Fixes** (`fix/download-album-volume-lyric-bugs`):
+   - Fixed Download page blank screen, album real track count enrichment (`albumCountEnrichment.ts`), isolated song vs. album library favorites, VolumeBtn mute hitbox, and FPS overlay visibility in PlayDetail.
+   - Lyric pipeline: single-commit zero-overwrite delivery, Apple Music 1-RTT album track ID cache & connection warmup, syllable-lyric grace budget, album-priority scoring & artwork matching, monotonic syllable clock, and AMLL `measureWords()` mixed-padding fix.
+   - PlayDetail idle/occluded freeze root-cause fix: lock-free atomic live-stream gating & event coalescing in Rust (`queue.rs`/`ipc_router.rs`), WebView2 occlusion anti-throttling flags, backend-minimized-only 15s deep-sleep guard, 0ms optimistic play/pause with IPC latency compensation, AMLL `RebuildView` instant snap & substep spring catch-up, plus `runner-dev.js` wait-for-Webpack-200 startup.
 
 ## Latest Release Artifact
-- `src-tauri/target/release/bundle/nsis/LX Music_1.2.2_x64-setup.exe` (**12.09 MiB**, built 2026-12-19 15:06) — **up to date**, includes all milestones above.
+- `src-tauri/target/release/bundle/nsis/LX Music_1.2.2_x64-setup.exe` (**12.09 MiB**, built 2026-12-22 14:26) & `portable/LX-Music_1.2.2_x64-portable.zip` (**13.71 MiB**) — **up to date**, includes all milestones above.
 
 ## Open / Pending Items
-1. **Awaiting friend's test feedback** on the latest `LX Music_1.2.2_x64-setup.exe` (whether cross-machine PlayDetail click/seek/sync issues are fully resolved; if any persist, investigate `player.audioVisualization`, G-Sync/MPO, or WASAPI shared/exclusive device differences).
+1. **PR review & merge** of `fix/download-album-volume-lyric-bugs` into `main` (`582c62a`).

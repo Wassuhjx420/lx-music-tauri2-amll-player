@@ -21,8 +21,9 @@ import { setProgress } from '@renderer/store/player/playProgress'
 import { appSetting } from '@renderer/store/setting'
 import { getMusicUrl, getPicPath, getLyricInfo } from '../music/index'
 import { resolveAudioProxyUrl } from '@renderer/utils/audioProxy'
-import { prefetchCachedLyricToRam } from '../music/online'
-import { recordForegroundActivity } from '@renderer/core/windowLifecycle'
+import { prefetchCachedLyricToRam, prefetchOnlineLyric } from '../music/online'
+import { warmUpLyricConnections } from '../music/lyricProvider'
+import { onWindowWake, recordForegroundActivity } from '@renderer/core/windowLifecycle'
 import { filterList } from './utils'
 import { requestMsg } from '@renderer/utils/message'
 import { getRandom } from '@renderer/utils/index'
@@ -32,6 +33,14 @@ import { loveList } from '@renderer/store/list/state'
 import { addDislikeInfo } from '@renderer/core/dislikeList'
 
 const hasTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+setTimeout(() => {
+  warmUpLyricConnections()
+}, 600)
+
+onWindowWake(() => {
+  warmUpLyricConnections()
+})
 
 export interface RustQueueTrack {
   id: string
@@ -440,8 +449,32 @@ export const setMusicUrl = (musicInfo: LX.Music.MusicInfo | LX.Download.ListItem
   })
 }
 
-const applyPlayerLyric = (musicInfo: LX.Music.MusicInfo | LX.Download.ListItem, lyricInfo: LX.Player.LyricInfo) => {
-  if (musicInfo.id != playMusicInfo.musicInfo?.id) return
+let lyricLoadSeq = 0
+
+const getLyricTrackMeta = (musicInfo: LX.Music.MusicInfo | LX.Download.ListItem) => {
+  if ('progress' in musicInfo) {
+    return {
+      source: musicInfo.metadata.musicInfo.source,
+      id: musicInfo.id,
+    }
+  }
+  return {
+    source: musicInfo.source,
+    id: musicInfo.id,
+  }
+}
+
+const isCurrentLyricTrack = (musicInfo: LX.Music.MusicInfo | LX.Download.ListItem) => {
+  const current = playMusicInfo.musicInfo
+  if (!current) return false
+  const target = getLyricTrackMeta(musicInfo)
+  const active = getLyricTrackMeta(current)
+  return target.id == active.id && target.source == active.source
+}
+
+const applyPlayerLyric = (musicInfo: LX.Music.MusicInfo | LX.Download.ListItem, lyricInfo: LX.Player.LyricInfo, seq: number) => {
+  if (seq !== lyricLoadSeq) return
+  if (!isCurrentLyricTrack(musicInfo)) return
   if (
     _musicInfo.id == musicInfo.id &&
     _musicInfo.lrc == lyricInfo.lyric &&
@@ -468,20 +501,17 @@ const applyPlayerLyric = (musicInfo: LX.Music.MusicInfo | LX.Download.ListItem, 
 }
 
 const loadTrackLyric = (musicInfo: LX.Music.MusicInfo | LX.Download.ListItem) => {
+  const seq = ++lyricLoadSeq
   setLyricLoading(true)
-  void getLyricInfo({
-    musicInfo,
-    onLyricUpdate: (lyricInfo) => {
-      applyPlayerLyric(musicInfo, lyricInfo)
-      if (musicInfo.id == playMusicInfo.musicInfo?.id) setLyricLoading(false)
-    },
-  }).then((lyricInfo) => {
-    applyPlayerLyric(musicInfo, lyricInfo)
-    if (musicInfo.id == playMusicInfo.musicInfo?.id) setLyricLoading(false)
+  void getLyricInfo({ musicInfo }).then((lyricInfo) => {
+    if (seq !== lyricLoadSeq || !isCurrentLyricTrack(musicInfo)) return
+    applyPlayerLyric(musicInfo, lyricInfo, seq)
+    setLyricLoading(false)
   }).catch((err) => {
     console.log(err)
-    if (musicInfo.id == playMusicInfo.musicInfo?.id) setLyricLoading(false)
-    if (musicInfo.id != playMusicInfo.musicInfo?.id || _musicInfo.lrc || _musicInfo.ttml) return
+    if (seq !== lyricLoadSeq || !isCurrentLyricTrack(musicInfo)) return
+    setLyricLoading(false)
+    if (_musicInfo.lrc || _musicInfo.ttml) return
     setAllStatus(window.i18n.t('lyric__load_error'))
   })
 }
@@ -504,6 +534,7 @@ const handleRestorePlay = async(restorePlayInfo: LX.Player.SavedPlayInfo) => {
     setLyricLoading(false)
     return
   }
+  warmUpLyricConnections()
 
   setImmediate(() => {
     if (musicInfo.id != playMusicInfo.musicInfo?.id) return
@@ -523,11 +554,16 @@ const handleRestorePlay = async(restorePlayInfo: LX.Player.SavedPlayInfo) => {
 
 
 let prefetchTimer: ReturnType<typeof setTimeout> | null = null
+let onlineLyricPrefetchTimer: ReturnType<typeof setTimeout> | null = null
 
 const scheduleNextTrackPrefetch = (activeId: string) => {
   if (prefetchTimer) {
     clearTimeout(prefetchTimer)
     prefetchTimer = null
+  }
+  if (onlineLyricPrefetchTimer) {
+    clearTimeout(onlineLyricPrefetchTimer)
+    onlineLyricPrefetchTimer = null
   }
   prefetchTimer = setTimeout(() => {
     prefetchTimer = null
@@ -535,9 +571,13 @@ const scheduleNextTrackPrefetch = (activeId: string) => {
     void getNextPlayMusicInfo().then(nextInfo => {
       if (!nextInfo || playMusicInfo.musicInfo?.id !== activeId) return
       const target = 'progress' in nextInfo.musicInfo ? null : nextInfo.musicInfo
-      if (target && target.source !== 'local') {
-        void prefetchCachedLyricToRam(target)
-      }
+      if (!target || target.source === 'local') return
+      void prefetchCachedLyricToRam(target)
+      onlineLyricPrefetchTimer = setTimeout(() => {
+        onlineLyricPrefetchTimer = null
+        if (playMusicInfo.musicInfo?.id !== activeId) return
+        void prefetchOnlineLyric(target)
+      }, 1200)
     }).catch(() => {})
   }, 450)
 }
@@ -560,6 +600,7 @@ const handlePlay = () => {
   window.app_event.pause()
   recordForegroundActivity('track')
 
+  warmUpLyricConnections()
   clearDelayNextTimeout()
   clearLoadTimeout()
 

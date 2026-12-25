@@ -12,6 +12,8 @@ export default (activeTab) => {
   const listAll = ref([])
   getDownloadList().then(l => {
     listAll.value = l
+  }).catch(err => {
+    console.error(err)
   })
 
   const list = computed(() => {

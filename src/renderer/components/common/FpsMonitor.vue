@@ -167,6 +167,7 @@ onBeforeUnmount(() => {
   position: fixed;
   top: 10px;
   left: 10px;
+  // Stay above PlayDetail (z-index 10) and its inner layers, below global toasts/menus (9400+).
   z-index: 2000;
   pointer-events: none;
   user-select: none;

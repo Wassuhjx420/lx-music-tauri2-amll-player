@@ -114,4 +114,6 @@ void applyTauriInitState().then(() => getSetting()).then(setting => {
   initPlugins(app)
   mountComponents(app)
   app.mount('#root')
+}).catch(err => {
+  console.error('[main] bootstrap failed:', err)
 })

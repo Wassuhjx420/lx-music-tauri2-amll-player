@@ -3,7 +3,7 @@ import { getAlbumDetail, getAlbumDetailAll } from '@renderer/store/album/action'
 import { setTempList } from '@renderer/store/list/action'
 import { playList } from '@renderer/core/player/action'
 import { LIST_IDS } from '@common/constants'
-import { isAlbumSaved, makeLibraryAlbumId, toggleLibraryAlbum } from '@renderer/store/library'
+import { isAlbumSaved, makeLibraryAlbumId, normalizeSongCount, toggleLibraryAlbum } from '@renderer/store/library'
 
 // 带 album 段是为了不和同 id 的歌单撞车
 const getListId = (id: string, source: LX.OnlineSource) => `${source}__album__${id}`
@@ -22,7 +22,7 @@ export const toggleAlbumCollect = async(info: {
   songCount?: number | string | null
 }): Promise<boolean> => {
   if (!info.id) return false
-  const songCount = info.songCount == null ? null : Number(info.songCount) || null
+  const songCount = normalizeSongCount(info.songCount)
   return toggleLibraryAlbum({
     id: makeLibraryAlbumId(info.source, info.id),
     source: info.source,

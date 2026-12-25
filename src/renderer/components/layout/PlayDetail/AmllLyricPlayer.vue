@@ -13,7 +13,7 @@ import { LayoutReason, LyricPlayer } from '@applemusic-like-lyrics/core'
 import type { LyricLineMouseEvent, OptimizeLyricOptions } from '@applemusic-like-lyrics/core'
 import { onBeforeUnmount, onMounted, ref, watch } from '@common/utils/vueTools'
 import { getCurrentTime } from '@renderer/plugins/player'
-import { getHeavyRenderResumeAt, isWindowVisible, onHeavyRenderPause, onWindowSleep, onWindowWake } from '@renderer/core/windowLifecycle'
+import { getHeavyRenderResumeAt, isWindowVisible, onHeavyRenderPause, onWindowFocus, onWindowSleep, onWindowWake } from '@renderer/core/windowLifecycle'
 import {
   parseAmllLyric,
   type AmllLyricOptions,
@@ -63,6 +63,7 @@ let player: LyricPlayer | null = null
 let animationFrame = 0
 let lastFrameTime = 0
 let estimatedPlayTime = 0
+let lastSubmittedTimeMs = -1
 let slowFrameStreak = 0
 let hasFailed = false
 let lyricLoadId = 0
@@ -81,6 +82,8 @@ let emptyClearTimer: ReturnType<typeof setTimeout> | null = null
 let pendingVisualRelayout = false
 let lastRootWidth = 0
 let lastRootHeight = 0
+let lastDriftSeekPerfMs = 0
+let idleRecoveryPending = false
 
 const isRenderActive = () => isWindowVisible.value && props.visible
 
@@ -206,14 +209,25 @@ const updateVisualConfig = () => {
 const syncCurrentTime = (isSeek = false) => {
   if (!player) return
   const currentTime = getEffectiveTime(estimatedPlayTime)
-  player.setCurrentTime(currentTime, isSeek)
+  let submittedTime = currentTime
+  if (isSeek) {
+    lastSubmittedTimeMs = currentTime
+    player.setCurrentTime(currentTime, true)
+  } else if (props.isPlaying) {
+    submittedTime = lastSubmittedTimeMs >= 0 ? Math.max(lastSubmittedTimeMs, currentTime) : currentTime
+    lastSubmittedTimeMs = submittedTime
+    player.setCurrentTime(submittedTime, false)
+  } else {
+    lastSubmittedTimeMs = currentTime
+    player.setCurrentTime(currentTime, false)
+  }
   if (!bgGroups.length) {
     player.update(0)
     return
   }
-  syncBackgroundLinePlayback(currentTime)
+  syncBackgroundLinePlayback(submittedTime)
   player.update(0)
-  syncBackgroundLinePlayback(currentTime)
+  syncBackgroundLinePlayback(submittedTime)
 }
 
 interface AmllAnimationWord {
@@ -366,6 +380,30 @@ const syncBackgroundLinePlayback = (currentTime: number) => {
   }
 }
 
+const snapToLiveTime = (targetTimeSec: number) => {
+  if (!player || hasFailed) return
+  estimatedPlayTime = targetTimeSec
+  const effectiveTime = getEffectiveTime(estimatedPlayTime)
+  lastSubmittedTimeMs = effectiveTime
+  player.resetScroll()
+  player.setCurrentTime(effectiveTime, true)
+  player.calcLayout(LayoutReason.RebuildView)
+  player.update(0)
+  syncBackgroundLinePlayback(effectiveTime)
+}
+
+const stepPlayerPhysics = (deltaMs: number) => {
+  if (!player || deltaMs <= 0) return
+  // AMLL core clamps each update() call to MAX_FRAME_DELTA=100ms;
+  // sub-stepping preserves real-time spring speed even during transient low-FPS frames.
+  let remaining = Math.min(deltaMs, 450)
+  while (remaining > 0) {
+    const step = Math.min(100, remaining)
+    player.update(step)
+    remaining -= step
+  }
+}
+
 const animationTick = (time: number) => {
   if (!player || hasFailed || !isRenderActive() || (!props.isPlaying && time >= pausedUpdateUntil)) {
     animationFrame = 0
@@ -383,20 +421,44 @@ const animationTick = (time: number) => {
     lastFrameTime = time
     if (props.isPlaying) {
       const rate = Math.max(props.playbackRate, 0)
-      // Only the spring physics step is clamped; the playback clock must always
-      // advance by the real elapsed time or a stalled frame permanently desyncs it.
-      const springDelta = Math.min(100, rawDelta)
-      estimatedPlayTime += rawDelta / 1000 * rate
-      const liveTime = getCurrentTime()
-      if (liveTime > 0 || estimatedPlayTime > 0) {
+      let currentTime: number
+      if (rawDelta > 450) {
+        // rAF just recovered from background throttling/freeze; snap to the live
+        // audio clock in a single frame instead of letting the spring chase lines.
+        snapToLiveTime(getCurrentTime())
+        currentTime = getEffectiveTime(estimatedPlayTime)
+      } else {
+        const liveTime = getCurrentTime()
         const diff = liveTime - estimatedPlayTime
-        if (Math.abs(diff) > 0.25) estimatedPlayTime = liveTime
-        else estimatedPlayTime += diff * 0.25
+        if (Math.abs(diff) > 1.5) {
+          snapToLiveTime(liveTime)
+          currentTime = getEffectiveTime(estimatedPlayTime)
+        } else if (Math.abs(diff) > 0.6) {
+          estimatedPlayTime = liveTime
+          syncCurrentTime(true)
+          stepPlayerPhysics(rawDelta * rate)
+          currentTime = getEffectiveTime(estimatedPlayTime)
+        } else {
+          // Only the spring physics step is clamped; the playback clock must always
+          // advance by the real elapsed time or a stalled frame permanently desyncs it.
+          const prevEstimated = estimatedPlayTime
+          const stepSec = rawDelta / 1000 * rate
+          estimatedPlayTime += stepSec
+          if (diff > 0.03) {
+            estimatedPlayTime += Math.min(diff * 0.15, stepSec * 0.5)
+          } else if (diff < -0.03) {
+            // Soften forward advance only; never rewind the lyric clock.
+            estimatedPlayTime = Math.max(prevEstimated, estimatedPlayTime + Math.max(diff * 0.1, -stepSec * 0.3))
+          }
+          const rawTimeMs = getEffectiveTime(estimatedPlayTime)
+          const safeTimeMs = lastSubmittedTimeMs >= 0 ? Math.max(lastSubmittedTimeMs, rawTimeMs) : rawTimeMs
+          lastSubmittedTimeMs = safeTimeMs
+          player.setCurrentTime(safeTimeMs, false)
+          currentTime = safeTimeMs
+          stepPlayerPhysics(rawDelta * rate)
+        }
       }
-      const currentTime = getEffectiveTime(estimatedPlayTime)
-      player.setCurrentTime(currentTime)
-      player.update(springDelta * rate)
-      if (rawDelta > 0 && !blurDegraded.value) {
+      if (rawDelta > 0 && rawDelta <= 450 && !blurDegraded.value) {
         if (rawDelta > 55) {
           slowFrameStreak++
           if (slowFrameStreak >= 10) {
@@ -438,9 +500,14 @@ const syncPlayingState = () => {
   try {
     if (props.isPlaying && isRenderActive()) {
       const liveTime = getCurrentTime()
-      if (Math.abs(liveTime - estimatedPlayTime) > 0.35) {
+      const liveDiff = Math.abs(liveTime - estimatedPlayTime)
+      if (liveDiff > 1.5) {
+        snapToLiveTime(liveTime)
+      } else if (liveDiff > 0.35) {
         estimatedPlayTime = liveTime
-        player.setCurrentTime(getEffectiveTime(estimatedPlayTime), true)
+        const seekTime = getEffectiveTime(estimatedPlayTime)
+        lastSubmittedTimeMs = seekTime
+        player.setCurrentTime(seekTime, true)
       }
       player.resume()
       const currentTime = getEffectiveTime(estimatedPlayTime)
@@ -489,6 +556,7 @@ const scheduleVisibilityRestore = (retry = 0) => {
       lastRootHeight = root.value?.clientHeight ?? 0
       estimatedPlayTime = props.isPlaying ? getCurrentTime() : props.nowPlayTime
       const effectiveTime = getEffectiveTime(estimatedPlayTime)
+      lastSubmittedTimeMs = effectiveTime
       player.resetScroll()
       player.setCurrentTime(effectiveTime, true)
       player.calcLayout(LayoutReason.RebuildView)
@@ -503,6 +571,7 @@ const scheduleVisibilityRestore = (retry = 0) => {
 
 const clearLyricDisplay = (currentPlayer: LyricPlayer) => {
   stopAnimation()
+  lastSubmittedTimeMs = -1
   bgGroups = []
   delayedBackgroundLines = new WeakSet<object>()
   frozenBackgroundLines = new WeakSet<object>()
@@ -547,6 +616,7 @@ const loadLyric = async() => {
     }
 
     estimatedPlayTime = props.nowPlayTime
+    lastSubmittedTimeMs = -1
     slowFrameStreak = 0
     delayedBackgroundLines = new WeakSet<object>()
     frozenBackgroundLines = new WeakSet<object>()
@@ -556,6 +626,7 @@ const loadLyric = async() => {
       optimizeOptions: parsed.format == 'ttml' ? ttmlOptimizeOptions : lrcOptimizeOptions,
     })
     currentPlayer.setLyricLines(parsed.lines, getEffectiveTime(estimatedPlayTime))
+    lastSubmittedTimeMs = getEffectiveTime(estimatedPlayTime)
     prepareAmllLyricGroups(currentPlayer)
     bgGroups = currentPlayer.currentLyricGroups.filter(group => Boolean(group.bgLine))
     lastRootWidth = root.value?.clientWidth ?? 0
@@ -613,12 +684,14 @@ const handleLineContextMenu = (event: Event) => {
 
 let removeWindowSleepListener: (() => void) | null = null
 let removeWindowWakeListener: (() => void) | null = null
+let removeWindowFocusListener: (() => void) | null = null
 let removeHeavyPauseListener: (() => void) | null = null
 
 onMounted(() => {
   try {
     if (!root.value) throw new Error('AMLL lyric root is unavailable')
     player = new LyricPlayer()
+    player.setEnableAutoSeekDetection(false)
     installAmllPerfPatch(player)
     root.value.appendChild(player.getElement())
     player.addEventListener('line-click', handleLineClick)
@@ -635,16 +708,27 @@ onMounted(() => {
       window.addEventListener('resize', handleResize)
     }
     removeWindowSleepListener = onWindowSleep(() => {
+      idleRecoveryPending = true
       slowFrameStreak = 0
       stopAnimation()
       player?.pause()
     })
     removeWindowWakeListener = onWindowWake(() => {
-      estimatedPlayTime = getCurrentTime()
+      const liveTime = getCurrentTime()
+      estimatedPlayTime = liveTime
       if (!player || hasFailed || !props.visible) return
+      idleRecoveryPending = false
       restoreAmllPlayerVisibility(player)
-      syncCurrentTime(true)
+      snapToLiveTime(liveTime)
       syncPlayingState()
+    })
+    removeWindowFocusListener = onWindowFocus(() => {
+      if (!player || hasFailed || !isRenderActive()) return
+      const liveTime = getCurrentTime()
+      if (idleRecoveryPending || Math.abs(liveTime - estimatedPlayTime) > 0.35) {
+        idleRecoveryPending = false
+        snapToLiveTime(liveTime)
+      }
     })
     removeHeavyPauseListener = onHeavyRenderPause(durationMs => {
       stopAnimation()
@@ -698,11 +782,24 @@ watch(
       return
     }
 
-    if (isSeek || !props.isPlaying || !animationFrame || drift > 0.45) {
-      estimatedPlayTime = time
-      syncCurrentTime(isSeek)
-    } else {
-      estimatedPlayTime += (time - estimatedPlayTime) * 0.35
+    // Normal playback is driven by animationTick; ignore 220ms timeupdate chatter
+    // unless it represents a real seek or a large desync.
+    if (props.isPlaying && animationFrame && !isSeek && drift <= 0.6) return
+
+    const isDriftCorrection = !isSeek && drift > 0.6
+    if (isDriftCorrection) {
+      const nowPerf = performance.now()
+      if (nowPerf - lastDriftSeekPerfMs < 500) return
+      lastDriftSeekPerfMs = nowPerf
+    }
+
+    if (isSeek || !props.isPlaying || !animationFrame || drift > 0.6) {
+      if (!isSeek && drift > 1.5) {
+        snapToLiveTime(time)
+      } else {
+        estimatedPlayTime = time
+        syncCurrentTime(isSeek || isDriftCorrection)
+      }
     }
   },
 )
@@ -728,6 +825,10 @@ onBeforeUnmount(() => {
   if (removeWindowWakeListener) {
     removeWindowWakeListener()
     removeWindowWakeListener = null
+  }
+  if (removeWindowFocusListener) {
+    removeWindowFocusListener()
+    removeWindowFocusListener = null
   }
   if (removeHeavyPauseListener) {
     removeHeavyPauseListener()

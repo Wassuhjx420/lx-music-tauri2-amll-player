@@ -5,6 +5,7 @@ import { LruCache } from '@renderer/utils/lruCache'
 import { onForegroundMemoryTrim, onWindowDeepSleep } from '@renderer/core/windowLifecycle'
 import { albumDetailInfo, isVisibleAlbumDetail } from './state'
 import type { AlbumDetailInfo } from './state'
+import { normalizeSongCount, saveLibraryAlbum, savedAlbums } from '@renderer/store/library'
 import router from '@renderer/router'
 
 const cache = new LruCache<string, any>(8)
@@ -72,6 +73,21 @@ export const clearAlbumDetail = () => {
   albumDetailInfo.noItemLabel = ''
 }
 
+const syncSavedAlbumSongCountFromDetail = (id: string, source: LX.OnlineSource, result: AlbumDetailInfo) => {
+  const albumId = String(id ?? '').trim()
+  if (!albumId) return
+  const songCount = normalizeSongCount(result.info?.songCount) ??
+    normalizeSongCount(result.total) ??
+    normalizeSongCount(result.list?.length ?? 0)
+  if (songCount == null) return
+  const saved = savedAlbums.value.find(album => (
+    album.source === source && String(album.albumId ?? '').trim() === albumId
+  ))
+  if (!saved || normalizeSongCount(saved.songCount) != null) return
+  // 静默回写已收藏专辑缺失的曲目数，保留原有全部字段并持久化到 SQLite。
+  void saveLibraryAlbum({ ...saved, songCount }).catch(() => {})
+}
+
 /**
  * 获取专辑内单页歌曲
  * @param id 专辑id（tx 为 albumMid）
@@ -80,13 +96,18 @@ export const clearAlbumDetail = () => {
  */
 export const getAlbumDetail = async(id: string, source: LX.OnlineSource, page: number, isRefresh = false): Promise<AlbumDetailInfo> => {
   let key = `adetail__${source}__${id}__${page}`
-  if (!isRefresh && cache.has(key)) return cache.get(key)
+  if (!isRefresh && cache.has(key)) {
+    const cached = cache.get(key) as AlbumDetailInfo
+    syncSavedAlbumSongCountFromDetail(id, source, cached)
+    return cached
+  }
 
   return musicSdk[source]?.album.getAlbumDetail(id, page).then((result: AlbumDetailInfo) => {
     const { list, explicitIds } = toListWithExplicit(result.list)
     result.list = list
     result.explicitIds = explicitIds
     cache.set(key, result)
+    syncSavedAlbumSongCountFromDetail(id, source, result)
     return result
   })
 }

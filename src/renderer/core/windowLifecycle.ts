@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { onWindowVisibilityChange } from '@renderer/utils/ipc'
 import { triggerNodeGc } from '@common/utils/nodejs'
 
-const DEEP_SLEEP_DELAY = 5_000
+const DEEP_SLEEP_DELAY = 15_000
 const POST_UNMOUNT_CACHE_CLEAR_DELAY = 150
 const ROUTE_CHANGE_TRIM_THRESHOLD = 5
 const TRACK_CHANGE_TRIM_THRESHOLD = 4
@@ -23,8 +23,60 @@ export const isViewHibernated = ref(false)
 const sleepListeners = new Set<() => void>()
 const deepSleepListeners = new Set<() => void>()
 const wakeListeners = new Set<() => void>()
+const focusListeners = new Set<() => void>()
 const foregroundTrimListeners = new Set<() => void>()
 const heavyRenderPauseListeners = new Set<(durationMs: number) => void>()
+
+const HEARTBEAT_THROTTLE_MS = 1200
+const HEARTBEAT_CHECK_INTERVAL_MS = 1500
+
+const notifyBackendFrontendVisibility = (visible: boolean) => {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return
+  try {
+    void invoke('window_set_frontend_visibility', { visible }).catch(() => {})
+  } catch {}
+}
+
+let lastHeartbeatSentAt = Number.NEGATIVE_INFINITY
+let heartbeatTimer: ReturnType<typeof setTimeout> | null = null
+let heartbeatRafId: number | null = null
+
+const sendRendererHeartbeat = (force = false) => {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return
+  const now = performance.now()
+  if (!force && now - lastHeartbeatSentAt < HEARTBEAT_THROTTLE_MS) return
+  lastHeartbeatSentAt = now
+  try {
+    void invoke('window_renderer_heartbeat').catch(() => {})
+  } catch {}
+}
+
+const stopHeartbeatKeepalive = () => {
+  if (heartbeatTimer != null) {
+    clearTimeout(heartbeatTimer)
+    heartbeatTimer = null
+  }
+  if (heartbeatRafId != null) {
+    window.cancelAnimationFrame(heartbeatRafId)
+    heartbeatRafId = null
+  }
+}
+
+const scheduleHeartbeatCheck = () => {
+  if (heartbeatTimer != null) return
+  if (!isWindowVisible.value || document.hidden) return
+  heartbeatTimer = setTimeout(() => {
+    heartbeatTimer = null
+    if (!isWindowVisible.value || document.hidden) return
+    scheduleHeartbeatCheck()
+    if (heartbeatRafId != null) return
+    heartbeatRafId = window.requestAnimationFrame(() => {
+      heartbeatRafId = null
+      if (!isWindowVisible.value || document.hidden) return
+      sendRendererHeartbeat()
+    })
+  }, HEARTBEAT_CHECK_INTERVAL_MS)
+}
 
 let heavyRenderResumeAt = 0
 
@@ -55,6 +107,7 @@ let routeChangeCount = 0
 let trackChangeCount = 0
 let lastForegroundTrimTime = 0
 let initialized = false
+let hiddenByBackend = false
 
 const triggerGc = () => {
   const gcFn = (window as unknown as { gc?: () => void }).gc
@@ -209,21 +262,36 @@ const triggerDeepSleep = () => {
 
 const setVisibility = (visible: boolean, minimized = false) => {
   isWindowMinimized.value = minimized
-  if (isWindowVisible.value === visible) return
+  notifyBackendFrontendVisibility(visible)
+  if (isWindowVisible.value === visible) {
+    if (!visible && (minimized || hiddenByBackend) && deepSleepTimer == null && !isDeepSleeping.value) {
+      deepSleepTimer = setTimeout(triggerDeepSleep, DEEP_SLEEP_DELAY)
+    }
+    return
+  }
   isWindowVisible.value = visible
 
   if (!visible) {
+    stopHeartbeatKeepalive()
     clearWakeViewSchedule()
     clearForegroundTrimTimers()
     for (const listener of sleepListeners) {
       try { listener() } catch (err) { console.warn('[windowLifecycle] sleep listener error', err) }
     }
     clearTimers()
-    deepSleepTimer = setTimeout(triggerDeepSleep, DEEP_SLEEP_DELAY)
+    // Only truly minimized/hidden-to-tray windows may enter deep sleep. A window
+    // that merely lost focus or is covered by other desktop windows must never
+    // unload the router view or destroy WebGL/HLS resources.
+    if (minimized || hiddenByBackend) {
+      deepSleepTimer = setTimeout(triggerDeepSleep, DEEP_SLEEP_DELAY)
+    }
   } else {
+    hiddenByBackend = false
     clearTimers()
     isDeepSleeping.value = false
     setBackendMemoryTargetLow(false)
+    sendRendererHeartbeat(true)
+    scheduleHeartbeatCheck()
     for (const listener of wakeListeners) {
       try { listener() } catch (err) { console.warn('[windowLifecycle] wake listener error', err) }
     }
@@ -245,21 +313,36 @@ export const initWindowLifecycle = () => {
       scheduleViewWake()
     }
   }
+  const handleWindowFocus = () => {
+    handleWindowWakeSignal()
+    sendRendererHeartbeat(true)
+    for (const listener of focusListeners) {
+      try { listener() } catch (err) { console.warn('[windowLifecycle] focus listener error', err) }
+    }
+  }
   document.addEventListener('visibilitychange', handleDocumentVisibility)
-  window.addEventListener('focus', handleWindowWakeSignal)
+  window.addEventListener('focus', handleWindowFocus)
   window.addEventListener('pageshow', handleWindowWakeSignal)
 
   const offIpc = onWindowVisibilityChange(({ params }) => {
+    hiddenByBackend = !params.visible
     setVisibility(params.visible, params.minimized)
   })
 
+  if (isWindowVisible.value && !document.hidden) {
+    notifyBackendFrontendVisibility(true)
+    sendRendererHeartbeat(true)
+    scheduleHeartbeatCheck()
+  }
+
   return () => {
     initialized = false
+    stopHeartbeatKeepalive()
     clearTimers()
     clearWakeViewSchedule()
     clearForegroundTrimTimers()
     document.removeEventListener('visibilitychange', handleDocumentVisibility)
-    window.removeEventListener('focus', handleWindowWakeSignal)
+    window.removeEventListener('focus', handleWindowFocus)
     window.removeEventListener('pageshow', handleWindowWakeSignal)
     offIpc()
   }
@@ -278,6 +361,11 @@ export const onWindowDeepSleep = (listener: () => void) => {
 export const onWindowWake = (listener: () => void) => {
   wakeListeners.add(listener)
   return () => { wakeListeners.delete(listener) }
+}
+
+export const onWindowFocus = (listener: () => void) => {
+  focusListeners.add(listener)
+  return () => { focusListeners.delete(listener) }
 }
 
 export const onForegroundMemoryTrim = (listener: () => void) => {

@@ -99,6 +99,8 @@ pub enum AudioInternalEvent {
         duration_ms: u64,
         #[serde(rename = "playbackRate")]
         playback_rate: f32,
+        #[serde(rename = "sentUnixMs")]
+        sent_unix_ms: u64,
     },
     LowFreq { value: f32 },
     Spectrum { bins: Vec<u8> },
@@ -2160,6 +2162,7 @@ fn apply_active_seek(
         position_ms: engine.shared.position_us.load(Ordering::Relaxed) / 1000,
         duration_ms: engine.shared.duration_ms.load(Ordering::Relaxed),
         playback_rate: f32::from_bits(engine.shared.playback_rate_bits.load(Ordering::Relaxed)),
+        sent_unix_ms: crate::ipc_router::now_unix_ms(),
     });
     if engine.shared.playing.load(Ordering::Acquire) && !engine.shared.loading.load(Ordering::Acquire) {
         engine.shared.set_status(PlaybackStatus::Playing);
@@ -2298,7 +2301,7 @@ fn event_tick_loop(engine_weak: std::sync::Weak<AudioEngine>) {
                 }
             }
 
-            if last_progress_tick.elapsed() >= Duration::from_millis(220)
+            if last_progress_tick.elapsed() >= Duration::from_millis(350)
                 && !engine.shared.seeking.load(Ordering::Acquire)
             {
                 last_progress_tick = Instant::now();
@@ -2312,6 +2315,7 @@ fn event_tick_loop(engine_weak: std::sync::Weak<AudioEngine>) {
                     position_ms,
                     duration_ms,
                     playback_rate,
+                    sent_unix_ms: crate::ipc_router::now_unix_ms(),
                 });
             }
         } else {
