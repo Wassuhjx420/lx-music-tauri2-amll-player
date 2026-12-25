@@ -390,6 +390,9 @@ const requestAmll = async(
   }
   const body = response?.body
   if (response?.statusCode != null && response.statusCode >= 400) {
+    if (automatic && !bypassBreaker && (response.statusCode >= 500 || response.statusCode === 429)) {
+      recordAmllFailure()
+    }
     const message = isRecord(body) && typeof body.message == 'string' ? body.message : 'AMLL TTML DB request failed'
     throw new Error(`${message}${response.statusCode ? ` (${response.statusCode})` : ''}`)
   }

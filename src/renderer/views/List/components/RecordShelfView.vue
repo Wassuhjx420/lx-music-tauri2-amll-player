@@ -1249,7 +1249,7 @@ const queueVisibleMissingAlbumCounts = () => {
   if (!props.active || props.albums === undefined) return
   const center = windowCenter.value
   const nearby = [...visibleWindow.value]
-    .sort((a, b) => Math.abs(a.index - center) - Math.abs(b.index - center))
+    .sort((a, b) => Math.abs(b.index - center) - Math.abs(a.index - center))
   for (const { record } of nearby) {
     if (!record.isSaved) continue
     queueAlbumCountEnrichment({
@@ -1257,7 +1257,7 @@ const queueVisibleMissingAlbumCounts = () => {
       source: record.source,
       albumId: record.albumId,
       songCount: record.songCount,
-    })
+    }, { prioritize: true })
   }
 }
 

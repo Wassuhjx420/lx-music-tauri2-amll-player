@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
@@ -40,6 +40,12 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn now_mono_ms() -> u64 {
+    static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+    let origin = MONO_EPOCH.get_or_init(Instant::now);
+    origin.elapsed().as_millis() as u64
+}
+
 pub struct WindowState {
     pub inited_sent: AtomicBool,
     pub is_playing: AtomicBool,
@@ -63,7 +69,7 @@ impl WindowState {
             last_minimized: AtomicBool::new(false),
             window_hidden: AtomicBool::new(false),
             frontend_visible: AtomicBool::new(true),
-            last_renderer_heartbeat_ms: AtomicU64::new(now_unix_ms()),
+            last_renderer_heartbeat_ms: AtomicU64::new(now_mono_ms()),
             tray_icon: Mutex::new(None),
             last_tray_tooltip: Mutex::new(String::new()),
         }
@@ -71,7 +77,7 @@ impl WindowState {
 
     pub fn touch_renderer_heartbeat(&self) {
         self.last_renderer_heartbeat_ms
-            .store(now_unix_ms(), Ordering::Relaxed);
+            .store(now_mono_ms(), Ordering::Relaxed);
     }
 
     /// Lock-free, cross-thread-safe check used on the background queue hot path.
@@ -84,7 +90,7 @@ impl WindowState {
         {
             return false;
         }
-        now_unix_ms().saturating_sub(self.last_renderer_heartbeat_ms.load(Ordering::Relaxed)) <= 4_500
+        now_mono_ms().saturating_sub(self.last_renderer_heartbeat_ms.load(Ordering::Relaxed)) <= 4_500
     }
 
     pub fn set_tray_tooltip(&self, tip: String) {

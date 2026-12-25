@@ -319,7 +319,9 @@ const resolvedAlbums = computed(() => {
 })
 
 watch([activeTab, coverFlowOpen], () => {
-  if (activeTab.value !== 'albums') return
+  // RecordShelfView drives viewport-prioritized enrichment when active;
+  // only bulk-enqueue from List when CoverFlow is shown.
+  if (activeTab.value !== 'albums' || !coverFlowOpen.value) return
   for (const album of resolvedAlbums.value) {
     if (album.isSaved) queueAlbumCountEnrichment(album)
   }

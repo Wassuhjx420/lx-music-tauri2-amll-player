@@ -1,4 +1,5 @@
 import { log } from '@common/utils'
+import { onWindowDeepSleep } from '@renderer/core/windowLifecycle'
 import musicSdk from '@renderer/utils/musicSdk'
 import { normalizeSongCount } from './selectors'
 import { saveLibraryAlbum } from './action'
@@ -31,6 +32,11 @@ const queuedKeys = new Set<string>()
 const inFlightKeys = new Set<string>()
 const failureUntil = new Map<string, number>()
 let activeCount = 0
+
+onWindowDeepSleep(() => {
+  queue.length = 0
+  queuedKeys.clear()
+})
 
 const normalizeAlbumId = (albumId?: string | null): string => {
   if (albumId == null) return ''
@@ -109,9 +115,12 @@ const runNext = () => {
 
 /**
  * 把缺少 songCount 的已收藏在线专辑加入受控后台补全队列。
- * 同一专辑 key 去重；失败后进入冷却 TTL，避免无限重试。
+ * 同一专辑 key 去重；支持 prioritize 把可见项提到队首；失败后进入冷却 TTL，避免无限重试。
  */
-export const queueAlbumCountEnrichment = (album: AlbumCountEnrichmentInput | null | undefined): void => {
+export const queueAlbumCountEnrichment = (
+  album: AlbumCountEnrichmentInput | null | undefined,
+  options?: { prioritize?: boolean },
+): void => {
   if (!album || album.isSaved === false) return
   const source = album.source
   if (source === 'local') return
@@ -119,15 +128,27 @@ export const queueAlbumCountEnrichment = (album: AlbumCountEnrichmentInput | nul
   const albumId = normalizeAlbumId(album.albumId)
   if (!albumId) return
   const key = `${source}::album::${albumId}`
-  if (queuedKeys.has(key) || inFlightKeys.has(key)) return
+  if (inFlightKeys.has(key)) return
+  if (queuedKeys.has(key)) {
+    if (options?.prioritize) {
+      const idx = queue.findIndex(item => item.key === key)
+      if (idx > 0) {
+        const [existing] = queue.splice(idx, 1)
+        queue.unshift(existing)
+      }
+    }
+    return
+  }
   if (isInFailureCooldown(key, Date.now())) return
   queuedKeys.add(key)
-  queue.push({
+  const task: AlbumCountTask = {
     key,
     id: album.id ?? '',
     source,
     albumId,
-  })
+  }
+  if (options?.prioritize) queue.unshift(task)
+  else queue.push(task)
   runNext()
 }
 

@@ -99,6 +99,23 @@ let clockProgressAnchored = false
 // Guards against stale opposite playing/paused IPC events during rapid optimistic play/pause clicks
 let playToggleSeq = 0
 let inFlightPlayToggle = false
+let playToggleQueue: Promise<void> = Promise.resolve()
+
+const enqueuePlayToggle = (cmd: 'audio_play' | 'audio_pause', seq: number) => {
+  playToggleQueue = playToggleQueue.then(async() => {
+    if (seq !== playToggleSeq) return
+    try {
+      await invoke(cmd)
+      if (seq === playToggleSeq) inFlightPlayToggle = false
+    } catch (err) {
+      console.error(`[player] ${cmd} failed:`, err)
+      if (seq === playToggleSeq) {
+        inFlightPlayToggle = false
+        void syncAudioClockFromSnapshot(true)
+      }
+    }
+  })
+}
 
 // Sound effects local mirror
 const eqGains = new Array<number>(freqs.length).fill(0)
@@ -834,19 +851,10 @@ export const setPlay = () => {
       resumeClock()
       emitCallbacks('playing')
     }
-    // Once loaded, play/pause bypasses the serialized control queue so clicks
-    // never wait behind queued seeks or other non-critical audio controls.
-    void invoke('audio_play')
-      .then(() => {
-        if (seq === playToggleSeq) inFlightPlayToggle = false
-      })
-      .catch((err) => {
-        console.error('[player] audio_play failed:', err)
-        if (seq === playToggleSeq) {
-          inFlightPlayToggle = false
-          void syncAudioClockFromSnapshot(true)
-        }
-      })
+    // Once loaded, play/pause uses a dedicated coalescing queue instead of the
+    // general control queue so clicks never wait behind seeks/loads yet still
+    // execute in strict order without racing concurrent Rust async commands.
+    enqueuePlayToggle('audio_play', seq)
     return
   }
   const myGen = controlGen
@@ -873,17 +881,7 @@ export const setPause = () => {
   if (hasLoaded) {
     const seq = ++playToggleSeq
     inFlightPlayToggle = true
-    void invoke('audio_pause')
-      .then(() => {
-        if (seq === playToggleSeq) inFlightPlayToggle = false
-      })
-      .catch((err) => {
-        console.error('[player] audio_pause failed:', err)
-        if (seq === playToggleSeq) {
-          inFlightPlayToggle = false
-          void syncAudioClockFromSnapshot(true)
-        }
-      })
+    enqueuePlayToggle('audio_pause', seq)
     return
   }
   const myGen = controlGen
