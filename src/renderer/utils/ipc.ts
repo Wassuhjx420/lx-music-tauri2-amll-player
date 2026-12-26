@@ -465,21 +465,6 @@ export const allHotKeys = markRaw({
       action: hotKeys.HOTKEY_PLAYER.music_dislike.action,
       type: APP_EVENT_NAMES.winMainName,
     },
-    {
-      name: hotKeys.HOTKEY_DESKTOP_LYRIC.toggle_visible.name,
-      action: hotKeys.HOTKEY_DESKTOP_LYRIC.toggle_visible.action,
-      type: APP_EVENT_NAMES.winLyricName,
-    },
-    {
-      name: hotKeys.HOTKEY_DESKTOP_LYRIC.toggle_lock.name,
-      action: hotKeys.HOTKEY_DESKTOP_LYRIC.toggle_lock.action,
-      type: APP_EVENT_NAMES.winLyricName,
-    },
-    {
-      name: hotKeys.HOTKEY_DESKTOP_LYRIC.toggle_always_top.name,
-      action: hotKeys.HOTKEY_DESKTOP_LYRIC.toggle_always_top.action,
-      type: APP_EVENT_NAMES.winLyricName,
-    },
   ],
 })
 

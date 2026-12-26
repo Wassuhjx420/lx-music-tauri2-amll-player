@@ -23,8 +23,7 @@ div(style="display: contents")
       div(:class="$style.backgroundScrim")
 
       div(:class="$style.headerLayer" :data-tauri-drag-region="isFullscreen ? null : 'deep'")
-        ControlBtnsLeftHeader(v-if="appSetting['common.controlBtnPosition'] == 'left'" :class="$style.windowBtnsLayer")
-        ControlBtnsRightHeader(v-else :class="$style.windowBtnsLayer")
+        ControlBtnsRightHeader(:class="$style.windowBtnsLayer")
 
         div(:class="$style.modePillStage")
           nav(ref="modePillBarRef" data-tauri-drag-region="false" :class="$style.modePillBar" :aria-label="$t('play_detail__tab_lyrics')")
@@ -340,7 +339,6 @@ import {
   openCoverSourceModal,
   closeSourceModal,
 } from '@renderer/utils/sourceModal'
-import ControlBtnsLeftHeader from './ControlBtnsLeftHeader.vue'
 import ControlBtnsRightHeader from './ControlBtnsRightHeader.vue'
 import { registerAutoHideMounse, unregisterAutoHideMounse } from './autoHideMounse'
 import { requestIdleCacheTrim, cancelIdleCacheTrim } from '@renderer/core/windowLifecycle'
@@ -445,7 +443,6 @@ const saveLyricDebounce = debounce((currentMusicInfo, nextOffset) => {
 export default {
   name: 'CorePlayDetail',
   components: {
-    ControlBtnsLeftHeader,
     ControlBtnsRightHeader,
     Disc3,
     ImageIcon,
@@ -1592,7 +1589,7 @@ export default {
   height: 28px;
   padding: 0 10px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
+  border: none;
   background: rgba(14, 14, 18, 0.72);
   color: #ffffff;
   font-size: 11.5px;

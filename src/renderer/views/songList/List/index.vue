@@ -68,7 +68,7 @@ import { sources, listInfo } from '@renderer/store/songList/state'
 import { sourceNames } from '@renderer/store'
 import { useRoute, useRouter } from '@common/utils/vueRouter'
 
-const source = ref<LX.OnlineSource>('kw')
+const source = ref<LX.OnlineSource>('wy')
 const tagId = ref<string>('')
 const sortId = ref<string>('')
 const page = ref<number>(1)

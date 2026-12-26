@@ -224,8 +224,10 @@ import { playAlbumDetail, toggleAlbumCollect } from './action'
 import useList from './useList'
 import useKeyBack from '@renderer/views/songList/Detail/useKeyBack'
 
-const source = ref<LX.OnlineSource>('kw')
+const source = ref<LX.Source>('wy')
 const id = ref<string>('')
+const albumName = ref<string>('')
+const singer = ref<string>('')
 const page = ref<number>(1)
 const picUrl = ref<string>('')
 const refresh = ref<boolean>(false)
@@ -248,6 +250,8 @@ const splitArtists = (raw: string | null | undefined): string[] => {
 interface Query {
   source?: string
   id?: string
+  name?: string
+  singer?: string
   page?: string
   picUrl?: string
   refresh?: 'true'
@@ -257,14 +261,18 @@ interface Query {
 const verifyQueryParams = async function(this: any, to: { query: Query, path: string }, from: any, next: (route?: { path: string, query: Query }) => void) {
   let _source = to.query.source
   let _id = to.query.id
+  let _name: string | undefined = to.query.name
+  let _singer: string | undefined = to.query.singer
   let _page: string | undefined = to.query.page
   let _picUrl: string | undefined = to.query.picUrl
   let _refresh: 'true' | undefined = to.query.refresh
 
-  if (_source == null || _id == null) {
+  if ((_id == null && _name == null) || (_source == null && _name == null)) {
     if (albumDetailInfo.key) {
       _source = albumDetailInfo.source
       _id = albumDetailInfo.id
+      _name = albumDetailInfo.info.name
+      _singer = albumDetailInfo.info.author
       _page = albumDetailInfo.page.toString()
       _picUrl = albumDetailInfo.info.img
     } else {
@@ -275,14 +283,16 @@ const verifyQueryParams = async function(this: any, to: { query: Query, path: st
 
     next({
       path: to.path,
-      query: { ...to.query, source: _source, id: _id, page: _page, picUrl: _picUrl, refresh: _refresh },
+      query: { ...to.query, source: _source, id: _id, name: _name, singer: _singer, page: _page, picUrl: _picUrl, refresh: _refresh },
     })
     return
   }
   next()
   setVisibleAlbumDetail(true)
-  source.value = _source as LX.OnlineSource
-  id.value = _id
+  source.value = (_source?.trim() ? _source : 'wy') as LX.Source
+  id.value = _id ?? ''
+  albumName.value = _name ?? ''
+  singer.value = _singer ?? ''
   page.value = _page ? parseInt(_page) : 1
   picUrl.value = _picUrl ?? ''
   refresh.value = _refresh ? _refresh == 'true' : false
@@ -583,9 +593,12 @@ export default {
 
     useKeyBack(handleBack)
 
-    watch([source, id, page, refresh], async([_source, _id, _page, _refresh]) => {
-      if (!_source || !_id) return router.replace({ path: '/search' })
-      void getListData(_source, _id, _page, _refresh)
+    watch([source, id, albumName, singer, page, refresh], async([_source, _id, _albumName, _singer, _page, _refresh]) => {
+      if (!_id && !_albumName) return router.replace({ path: '/search' })
+      void getListData(_source || 'wy', _id, _page, _refresh, {
+        albumName: _albumName,
+        singer: _singer,
+      })
     }, {
       immediate: true,
     })

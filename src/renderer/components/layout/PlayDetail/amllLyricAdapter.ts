@@ -1,6 +1,7 @@
 import type { LyricLine, LyricWord } from '@applemusic-like-lyrics/core'
 import { parseTTML } from '@applemusic-like-lyrics/lyric'
 import { isPureMusicLine } from '@renderer/core/music/lyricMetadata'
+import { hasBorrowedTtmlTranslation, stripBorrowedTranslationFromTtml } from '@renderer/core/music/lyricProvider'
 
 export interface AmllLyricSource {
   lrc?: string
@@ -15,6 +16,7 @@ export interface AmllLyricOptions {
   showTranslation: boolean
   showRomanization: boolean
   swapExtendedLyrics: boolean
+  allowBorrowedTranslation?: boolean
 }
 
 export interface ParsedAmllLyric {
@@ -282,8 +284,14 @@ export const parseAmllLyric = (
   options: AmllLyricOptions,
 ): ParsedAmllLyric => {
   if (source.ttml?.trim()) {
-    const parsed = parseTTML(addMissingTtmlLineKeys(source.ttml))
-    const translations = options.showTranslation && source.tlrc ? textByTimestamp(source.tlrc) : null
+    const allowBorrowed = options.allowBorrowedTranslation !== false
+    const hasBorrowed = hasBorrowedTtmlTranslation(source.ttml)
+    const effectiveTtml = !allowBorrowed && hasBorrowed
+      ? stripBorrowedTranslationFromTtml(source.ttml)
+      : source.ttml
+    const parsed = parseTTML(addMissingTtmlLineKeys(effectiveTtml))
+    const allowFallbackTlrc = options.showTranslation && (allowBorrowed || !hasBorrowed)
+    const translations = allowFallbackTlrc && source.tlrc ? textByTimestamp(source.tlrc) : null
     const romanizations = options.showRomanization && source.rlrc ? textByTimestamp(source.rlrc) : null
     const usedTranslationTimes = new Set<number>()
     const usedRomanizationTimes = new Set<number>()

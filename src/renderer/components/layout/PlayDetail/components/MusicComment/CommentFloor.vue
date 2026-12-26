@@ -12,11 +12,23 @@ div(:class="$style.container")
             span(v-if="item.location" :class="$style.label") {{ $t('comment__location', { location: item.location }) }}
           p.select(:class="$style.comment_text") {{ item.text }}
           div(v-if="item.images?.length" :class="$style.comment_images")
-            img(v-for="(url, index) in item.images" :key="index" :src="url" loading="lazy" decoding="async")
+            img(
+              v-for="(url, index) in item.images"
+              :key="index"
+              :src="url"
+              loading="lazy"
+              decoding="async"
+              @click.stop="handlePreviewImage(url)"
+            )
           div(v-if="item.likedCount != null" :class="$style.likes")
             ThumbsUp(:size="12" :stroke-width="2" :class="$style.likesIcon" aria-hidden="true")
             span {{ item.likedCount }}
-          comment-floor(v-if="item.reply && item.reply.length" :class="$style.reply_floor" :comments="item.reply")
+          comment-floor(
+            v-if="item.reply && item.reply.length"
+            :class="$style.reply_floor"
+            :comments="item.reply"
+            @preview-image="handlePreviewImage"
+          )
 </template>
 
 <script>
@@ -36,6 +48,7 @@ export default {
       },
     },
   },
+  emits: ['preview-image'],
   data() {
     return {
       commentDefImg,
@@ -47,6 +60,9 @@ export default {
     },
     handleUserImg(event) {
       event.target.src = this.commentDefImg
+    },
+    handlePreviewImage(url) {
+      if (url) this.$emit('preview-image', url)
     },
   },
 }
@@ -137,6 +153,12 @@ export default {
   img {
     max-width: 220px;
     border-radius: 8px;
+    cursor: zoom-in;
+    transition: opacity 150ms ease;
+
+    &:hover {
+      opacity: 0.9;
+    }
   }
 }
 

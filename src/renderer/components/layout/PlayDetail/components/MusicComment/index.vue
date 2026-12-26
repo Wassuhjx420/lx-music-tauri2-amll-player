@@ -32,10 +32,20 @@ div.comment(ref="dom_container" :class="$style.comment")
           span(:class="[$style.totalText, { [$style.totalTextHidden]: activeTotal <= 0 }]")
             common-odometer-number(v-if="activeTotal > 0" :value="formattedTotal" :overshoot="true")
           button(
+            v-if="availableSources.length > 1 && activeSourceLabel"
+            type="button"
+            :class="$style.sourceBtn"
+            :disabled="isResolvingSource"
+            ignore-tip
+            @click="handleCycleSource"
+          )
+            span {{ activeSourceLabel }}
+          button(
             type="button"
             :class="$style.refreshBtn"
             :aria-label="$t('comment__refresh')"
-            @click="handleShowComment"
+            ignore-tip
+            @click="handleRefreshComment"
           )
             RefreshCw(:size="13" :stroke-width="2" aria-hidden="true")
             span {{ $t('comment__refresh') }}
@@ -48,9 +58,14 @@ div.comment(ref="dom_container" :class="$style.comment")
           :leave-to-class="$style.tabPaneLeaveTo"
         )
           div(v-show="tabActiveId == 'hot'" ref="dom_commentHot" class="scroll" :class="$style.tab_content_scroll")
-            p(v-if="hotComment.isLoadError" :class="$style.commentLabel" style="cursor: pointer;" @click="handleGetHotComment(currentMusicInfo, hotComment.nextPage, hotComment.limit)") {{ $t('comment__hot_load_error') }}
+            p(v-if="hotComment.isLoadError" :class="$style.commentLabel" style="cursor: pointer;" @click="handleGetHotComment(resolvedTrackInfo, hotComment.nextPage, hotComment.limit)") {{ $t('comment__hot_load_error') }}
             p(v-else-if="hotComment.isLoading && !hotComment.list.length" :class="$style.commentLabel") {{ $t('comment__hot_loading') }}
-            comment-floor(v-if="!hotComment.isLoadError && hotComment.list.length" :class="[$style.commentFloor, hotComment.isLoading ? $style.loading : null]" :comments="hotComment.list")
+            comment-floor(
+              v-if="!hotComment.isLoadError && hotComment.list.length"
+              :class="[$style.commentFloor, hotComment.isLoading ? $style.loading : null]"
+              :comments="hotComment.list"
+              @preview-image="handleOpenImagePreview"
+            )
             p(v-else-if="!hotComment.isLoadError && !hotComment.isLoading" :class="$style.commentLabel") {{ $t('comment__no_content') }}
             div(:class="$style.pagination")
               material-pagination(:count="hotComment.total" :btn-length="5" :limit="hotComment.limit" :page="hotComment.page" @btn-click="handleToggleHotCommentPage")
@@ -61,30 +76,81 @@ div.comment(ref="dom_container" :class="$style.comment")
           :leave-to-class="$style.tabPaneLeaveTo"
         )
           div(v-show="tabActiveId == 'new'" ref="dom_commentNew" class="scroll" :class="$style.tab_content_scroll")
-            p(v-if="newComment.isLoadError" :class="$style.commentLabel" style="cursor: pointer;" @click="handleGetNewComment(currentMusicInfo, newComment.nextPage, newComment.limit)") {{ $t('comment__new_load_error') }}
+            p(v-if="newComment.isLoadError" :class="$style.commentLabel" style="cursor: pointer;" @click="handleGetNewComment(resolvedTrackInfo, newComment.nextPage, newComment.limit)") {{ $t('comment__new_load_error') }}
             p(v-else-if="newComment.isLoading && !newComment.list.length" :class="$style.commentLabel") {{ $t('comment__new_loading') }}
-            comment-floor(v-if="!newComment.isLoadError && newComment.list.length" :class="[$style.commentFloor, newComment.isLoading ? $style.loading : null]" :comments="newComment.list")
+            comment-floor(
+              v-if="!newComment.isLoadError && newComment.list.length"
+              :class="[$style.commentFloor, newComment.isLoading ? $style.loading : null]"
+              :comments="newComment.list"
+              @preview-image="handleOpenImagePreview"
+            )
             p(v-else-if="!newComment.isLoadError && !newComment.isLoading" :class="$style.commentLabel") {{ $t('comment__no_content') }}
             div(:class="$style.pagination")
               material-pagination(:count="newComment.total" :btn-length="5" :limit="newComment.limit" :page="newComment.page" @btn-click="handleToggleCommentPage")
     div(v-else :class="$style.unavailable")
       p {{ $t('comment__unavailable') }}
+
+  Teleport(to="body")
+    transition(
+      :enter-active-class="$style.lightboxEnterActive"
+      :enter-from-class="$style.lightboxHidden"
+      :leave-active-class="$style.lightboxLeaveActive"
+      :leave-to-class="$style.lightboxHidden"
+    )
+      div(
+        v-if="previewImageUrl"
+        :class="$style.lightbox"
+        role="dialog"
+        aria-modal="true"
+        @click="handleCloseImagePreview"
+      )
+        img(:class="$style.lightboxAmbient" :src="previewImageUrl" alt="" aria-hidden="true")
+        div(:class="$style.lightboxScrim" aria-hidden="true")
+        button(
+          type="button"
+          :class="$style.lightboxClose"
+          :aria-label="$t('btn_close')"
+          ignore-tip
+          @click.stop="handleCloseImagePreview"
+        )
+          X(:size="18" :stroke-width="2.1" aria-hidden="true")
+        div(:class="$style.lightboxStage")
+          img(
+            :class="$style.lightboxImage"
+            :src="previewImageUrl"
+            alt=""
+            decoding="async"
+            @click.stop
+          )
 </template>
 
 <script>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from '@common/utils/vueTools'
-import { RefreshCw } from '@lucide/vue'
+import { RefreshCw, X } from '@lucide/vue'
 import { useI18n } from '@renderer/plugins/i18n'
 import { toOldMusicInfo } from '@renderer/utils'
+import { LruCache } from '@renderer/utils/lruCache'
 import music from '@renderer/utils/musicSdk'
+import { getCommentSourceOrder, resolveTrackCandidatesForSource } from '@renderer/core/metadataResolver'
 import { useSlidingIndicator } from '@renderer/utils/compositions/useSlidingIndicator'
 import CommentFloor from './CommentFloor.vue'
+
+const COMMENT_SOURCE_LABELS = {
+  wy: '网易云',
+  tx: 'QQ音乐',
+  kg: '酷狗',
+  kw: '酷我',
+  mg: '咪咕',
+}
+
+const commentCache = new LruCache(8)
 
 export default {
   name: 'MusicComment',
   components: {
     CommentFloor,
     RefreshCw,
+    X,
   },
   props: {
     show: Boolean,
@@ -116,6 +182,40 @@ export default {
     const available = ref(false)
     const loadedMusicId = ref('')
     const tabActiveId = ref('hot')
+    const availableSources = ref([])
+    const activeCommentSource = ref('')
+    const isResolvingSource = ref(false)
+    const resolvedTrackInfo = ref(null)
+    const previewImageUrl = ref('')
+    let loadSeq = 0
+
+    const handleCloseImagePreview = () => {
+      previewImageUrl.value = ''
+    }
+
+    const handlePreviewKeydown = (event) => {
+      if (event.key !== 'Escape' || !previewImageUrl.value) return
+      event.preventDefault()
+      event.stopPropagation()
+      handleCloseImagePreview()
+    }
+
+    const handleOpenImagePreview = (url) => {
+      if (!url) return
+      previewImageUrl.value = url
+    }
+
+    watch(previewImageUrl, (val, prev) => {
+      if (val && !prev) {
+        window.addEventListener('keydown', handlePreviewKeydown, true)
+      } else if (!val && prev) {
+        window.removeEventListener('keydown', handlePreviewKeydown, true)
+      }
+    })
+
+    const activeSourceLabel = computed(() => {
+      return COMMENT_SOURCE_LABELS[activeCommentSource.value] ?? activeCommentSource.value
+    })
     const {
       pillVisible: tabUnderlineVisible,
       pillAnimate: tabUnderlineAnimate,
@@ -190,10 +290,18 @@ export default {
       }
     }
 
-    const handleGetNewComment = (info, page, limit) => {
+    const handleGetNewComment = (info, page, limit, expectedSeq = loadSeq) => {
+      if (!info || !music[info.source]?.comment) {
+        newComment.isLoading = false
+        newComment.isLoadError = false
+        newComment.list = []
+        newComment.total = 0
+        return
+      }
       newComment.isLoadError = false
       newComment.isLoading = true
       getComment(toOldMusicInfo(info), page, limit).then(comment => {
+        if (expectedSeq !== loadSeq) return
         newComment.isLoading = false
         newComment.total = comment.total
         newComment.maxPage = comment.maxPage
@@ -204,16 +312,24 @@ export default {
         })
       }).catch(err => {
         console.log(err)
-        if (err.message == '取消请求') return
+        if (expectedSeq !== loadSeq || err.message == '取消请求') return
         newComment.isLoadError = true
         newComment.isLoading = false
       })
     }
 
-    const handleGetHotComment = (info, page, limit) => {
+    const handleGetHotComment = (info, page, limit, expectedSeq = loadSeq) => {
+      if (!info || !music[info.source]?.comment) {
+        hotComment.isLoading = false
+        hotComment.isLoadError = false
+        hotComment.list = []
+        hotComment.total = 0
+        return
+      }
       hotComment.isLoadError = false
       hotComment.isLoading = true
       getHotComment(toOldMusicInfo(info), page, limit).then(resp => {
+        if (expectedSeq !== loadSeq) return
         hotComment.isLoading = false
         hotComment.total = resp.total
         hotComment.maxPage = resp.maxPage
@@ -224,60 +340,209 @@ export default {
         })
       }).catch(err => {
         console.log(err)
-        if (err.message == '取消请求') return
+        if (expectedSeq !== loadSeq || err.message == '取消请求') return
         hotComment.isLoadError = true
         hotComment.isLoading = false
       })
     }
 
-    const handleShowComment = () => {
+    const applySnapshot = (snapshot) => {
+      activeCommentSource.value = snapshot.source
+      resolvedTrackInfo.value = snapshot.track
+
+      hotComment.isLoading = false
+      hotComment.isLoadError = snapshot.hotError
+      hotComment.page = 1
+      hotComment.nextPage = 1
+      hotComment.total = snapshot.hot?.total ?? 0
+      hotComment.maxPage = snapshot.hot?.maxPage ?? 1
+      hotComment.list = snapshot.hot?.comments ?? []
+
+      newComment.isLoading = false
+      newComment.isLoadError = snapshot.newError
+      newComment.page = 1
+      newComment.nextPage = 1
+      newComment.total = snapshot.latest?.total ?? 0
+      newComment.maxPage = snapshot.latest?.maxPage ?? 1
+      newComment.list = snapshot.latest?.comments ?? []
+    }
+
+    const fetchSourceSnapshot = async(baseInfo, targetSource, forceRefresh) => {
+      const cacheKey = `${baseInfo.id ?? baseInfo.name}::${targetSource}`
+      if (!forceRefresh && commentCache.has(cacheKey)) {
+        return commentCache.get(cacheKey)
+      }
+      const candidates = await resolveTrackCandidatesForSource(baseInfo, targetSource, {
+        skipCache: forceRefresh,
+        limit: 3,
+      })
+      if (!candidates.length || !music[targetSource]?.comment) return null
+
+      let fallbackSnapshot = null
+      for (const mappedTrack of candidates) {
+        const oldInfo = toOldMusicInfo(mappedTrack)
+        const [hotRes, newRes] = await Promise.allSettled([
+          getHotComment(oldInfo, 1, hotComment.limit),
+          getComment(oldInfo, 1, newComment.limit),
+        ])
+        const hot = hotRes.status === 'fulfilled' ? hotRes.value : null
+        const latest = newRes.status === 'fulfilled' ? newRes.value : null
+        const snapshot = {
+          source: targetSource,
+          track: mappedTrack,
+          hot,
+          latest,
+          hotError: hotRes.status === 'rejected',
+          newError: newRes.status === 'rejected',
+          hasComments: Boolean((hot?.comments?.length ?? 0) > 0 || (latest?.comments?.length ?? 0) > 0 || (hot?.total ?? 0) > 0 || (latest?.total ?? 0) > 0),
+        }
+        if (snapshot.hasComments) {
+          commentCache.set(cacheKey, snapshot)
+          return snapshot
+        }
+        if (!fallbackSnapshot && (!snapshot.hotError || !snapshot.newError)) {
+          fallbackSnapshot = snapshot
+        }
+      }
+
+      if (fallbackSnapshot) {
+        commentCache.set(cacheKey, fallbackSnapshot)
+      }
+      return fallbackSnapshot
+    }
+
+    const handleShowComment = async(preferredSource = null, forceRefresh = false) => {
       if (!props.musicInfo) {
         available.value = false
         return
       }
       const nextInfo = 'progress' in props.musicInfo ? props.musicInfo.metadata.musicInfo : props.musicInfo
       const nextId = nextInfo.id ?? ''
-      const isSameLoaded = Boolean(nextId) && loadedMusicId.value === nextId && available.value
+      const sources = getCommentSourceOrder(nextInfo.source)
+      availableSources.value = sources
+
+      const isSameLoaded = Boolean(nextId) &&
+        loadedMusicId.value === nextId &&
+        available.value &&
+        !forceRefresh &&
+        (!preferredSource || preferredSource === activeCommentSource.value)
       const hasCachedData = hotComment.list.length > 0 || newComment.list.length > 0
       const hasError = hotComment.isLoadError || newComment.isLoadError
 
       currentMusicInfo.value = nextInfo
       loadedMusicId.value = nextId
 
-      if (nextInfo.source == 'local' || !music[nextInfo.source]?.comment) {
+      if (!sources.length) {
         available.value = false
         return
       }
       available.value = true
-      if (isSameLoaded && (hasCachedData || hotComment.isLoading || newComment.isLoading) && !hasError) {
+      if (isSameLoaded && (hasCachedData || hotComment.isLoading || newComment.isLoading || isResolvingSource.value) && !hasError) {
         void nextTick(() => {
           syncTabUnderline(false)
         })
         return
       }
 
+      const seq = ++loadSeq
+      isResolvingSource.value = true
+      hotComment.isLoading = true
+      hotComment.isLoadError = false
       hotComment.page = 1
+      hotComment.nextPage = 1
       hotComment.total = 0
       hotComment.maxPage = 1
-      hotComment.nextPage = 1
+      hotComment.list = []
 
+      newComment.isLoading = true
+      newComment.isLoadError = false
       newComment.page = 1
+      newComment.nextPage = 1
       newComment.total = 0
       newComment.maxPage = 1
-      newComment.nextPage = 1
+      newComment.list = []
 
-      handleGetHotComment(nextInfo, hotComment.page, hotComment.limit)
-      handleGetNewComment(nextInfo, newComment.page, newComment.limit)
+      if (preferredSource) {
+        activeCommentSource.value = preferredSource
+      } else if (!activeCommentSource.value || !sources.includes(activeCommentSource.value)) {
+        activeCommentSource.value = sources[0]
+      }
+
+      void nextTick(() => {
+        syncTabUnderline(false)
+      })
+
+      try {
+        if (preferredSource) {
+          const snapshot = await fetchSourceSnapshot(nextInfo, preferredSource, forceRefresh)
+          if (seq !== loadSeq) return
+          if (snapshot) {
+            applySnapshot(snapshot)
+          } else {
+            activeCommentSource.value = preferredSource
+            resolvedTrackInfo.value = null
+            hotComment.isLoading = false
+            newComment.isLoading = false
+          }
+          return
+        }
+
+        // 全局统一主线：wy → tx → 原生源，优先采用首个有评论的来源，均无评论则回落首个可用源
+        let fallbackSnapshot = null
+        for (const src of sources) {
+          if (seq !== loadSeq) return
+          const snapshot = await fetchSourceSnapshot(nextInfo, src, forceRefresh)
+          if (seq !== loadSeq) return
+          if (!snapshot) continue
+          if (snapshot.hasComments) {
+            applySnapshot(snapshot)
+            return
+          }
+          if (!fallbackSnapshot && (!snapshot.hotError || !snapshot.newError)) {
+            fallbackSnapshot = snapshot
+          }
+        }
+
+        if (seq !== loadSeq) return
+        if (fallbackSnapshot) {
+          applySnapshot(fallbackSnapshot)
+        } else {
+          activeCommentSource.value = sources[0]
+          resolvedTrackInfo.value = null
+          hotComment.isLoading = false
+          newComment.isLoading = false
+        }
+      } finally {
+        if (seq === loadSeq) {
+          isResolvingSource.value = false
+          void nextTick(() => {
+            dom_commentHot.value?.scrollTo(0, 0)
+            dom_commentNew.value?.scrollTo(0, 0)
+            syncTabUnderline(false)
+          })
+        }
+      }
+    }
+
+    const handleCycleSource = () => {
+      if (isResolvingSource.value || availableSources.value.length < 2) return
+      const idx = availableSources.value.indexOf(activeCommentSource.value)
+      const nextSource = availableSources.value[(idx + 1) % availableSources.value.length]
+      void handleShowComment(nextSource, false)
+    }
+
+    const handleRefreshComment = () => {
+      void handleShowComment(activeCommentSource.value || null, true)
     }
 
     const handleToggleHotCommentPage = (page) => {
       hotComment.nextPage = page
-      handleGetHotComment(currentMusicInfo.value, page, hotComment.limit)
+      handleGetHotComment(resolvedTrackInfo.value, page, hotComment.limit, loadSeq)
     }
 
     const handleToggleCommentPage = (page) => {
       newComment.nextPage = page
-      handleGetNewComment(currentMusicInfo.value, page, newComment.limit)
+      handleGetNewComment(resolvedTrackInfo.value, page, newComment.limit, loadSeq)
     }
 
     const handleToggleTab = (id) => {
@@ -286,12 +551,13 @@ export default {
     }
 
     watch(() => props.show, (visible) => {
+      if (!visible) handleCloseImagePreview()
       if (clearCommentTimer) {
         clearTimeout(clearCommentTimer)
         clearCommentTimer = null
       }
       if (visible) {
-        handleShowComment()
+        void handleShowComment()
         void nextTick(() => {
           syncTabUnderline(false)
         })
@@ -304,20 +570,23 @@ export default {
           hotComment.total = 0
           newComment.total = 0
           loadedMusicId.value = ''
+          resolvedTrackInfo.value = null
+          activeCommentSource.value = ''
         }, 120000)
       }
     })
 
     watch(() => props.musicInfo?.id, (id) => {
       if (!props.show || !id || id === loadedMusicId.value) return
-      handleShowComment()
+      void handleShowComment()
     })
 
     onMounted(() => {
-      if (props.show) handleShowComment()
+      if (props.show) void handleShowComment()
     })
 
     onBeforeUnmount(() => {
+      window.removeEventListener('keydown', handlePreviewKeydown, true)
       if (clearCommentTimer) {
         clearTimeout(clearCommentTimer)
         clearCommentTimer = null
@@ -333,6 +602,11 @@ export default {
       tabUnderlineAnimate,
       tabUnderlineStyle,
       available,
+      availableSources,
+      activeSourceLabel,
+      isResolvingSource,
+      resolvedTrackInfo,
+      previewImageUrl,
       currentMusicInfo,
       tabActiveId,
       newComment,
@@ -343,6 +617,10 @@ export default {
       handleGetNewComment,
       handleGetHotComment,
       handleShowComment,
+      handleCycleSource,
+      handleRefreshComment,
+      handleOpenImagePreview,
+      handleCloseImagePreview,
       handleToggleHotCommentPage,
       handleToggleCommentPage,
       handleToggleTab,
@@ -494,12 +772,41 @@ export default {
   }
 }
 
+.sourceBtn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.86);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+
+  &:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.18);
+    color: #ffffff;
+  }
+
+  &:active:not(:disabled) {
+    background: rgba(255, 255, 255, 0.24);
+  }
+
+  &:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+}
+
 .refreshBtn {
   height: 30px;
   padding: 0 11px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.08);
+  border: none;
+  background: rgba(255, 255, 255, 0.1);
   color: rgba(255, 255, 255, 0.88);
   font-size: 12px;
   font-weight: 600;
@@ -507,16 +814,15 @@ export default {
   align-items: center;
   gap: 5px;
   cursor: pointer;
-  transition: background-color 150ms ease, color 150ms ease,
-    transform var(--motion-dur-micro) var(--motion-ease-press);
+  transition: background-color 150ms ease, color 150ms ease;
 
   &:hover {
-    background: rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.18);
     color: #ffffff;
   }
 
   &:active {
-    transform: scale(var(--motion-scale-press));
+    background: rgba(255, 255, 255, 0.24);
   }
 }
 
@@ -599,5 +905,117 @@ export default {
   text-align: left;
   font-size: 14px;
   color: rgba(255, 255, 255, 0.56);
+}
+
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 2200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px;
+  box-sizing: border-box;
+  overflow: hidden;
+  cursor: zoom-out;
+  user-select: none;
+}
+
+.lightboxAmbient {
+  position: absolute;
+  inset: -12%;
+  width: 124%;
+  height: 124%;
+  object-fit: cover;
+  filter: blur(52px) saturate(1.2);
+  opacity: 0.36;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.lightboxScrim {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at center, rgba(12, 12, 16, 0.68) 0%, rgba(8, 8, 12, 0.88) 100%);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.lightboxClose {
+  position: absolute;
+  top: 22px;
+  right: 24px;
+  z-index: 3;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.92);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+
+  &:hover {
+    background: rgba(255, 255, 255, 0.24);
+    color: #ffffff;
+  }
+}
+
+.lightboxStage {
+  position: relative;
+  z-index: 2;
+  max-width: min(90vw, 1120px);
+  max-height: 86vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lightboxImage {
+  display: block;
+  max-width: min(90vw, 1120px);
+  max-height: 86vh;
+  width: auto;
+  height: auto;
+  border-radius: 14px;
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.65), 0 6px 20px rgba(0, 0, 0, 0.35);
+  cursor: default;
+  .mixin-motion-crisp();
+}
+
+.lightboxEnterActive {
+  transition: opacity var(--motion-dur-fast) var(--motion-ease-out);
+
+  .lightboxImage {
+    transition: transform var(--motion-dur-fast) var(--motion-ease-out-cubic);
+  }
+}
+
+.lightboxLeaveActive {
+  transition: opacity var(--motion-dur-quick) var(--motion-ease-exit);
+
+  .lightboxImage {
+    transition: transform var(--motion-dur-quick) var(--motion-ease-exit);
+  }
+}
+
+.lightboxHidden {
+  opacity: 0;
+
+  .lightboxImage {
+    transform: scale(0.94);
+  }
+}
+
+:global(:root.disableAnimation) .lightboxEnterActive,
+:global(:root.disableAnimation) .lightboxLeaveActive {
+  transition: none;
+
+  .lightboxImage {
+    transition: none;
+  }
 }
 </style>

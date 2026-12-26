@@ -18,9 +18,13 @@ import {
   getAutomaticLyric,
   getLyricQualityTier,
   getLyricQueryFromMusicInfo,
+  getLyricRank,
+  getProviderMaxRank,
   hasAnyLyric,
+  hasLyricTranslation,
+  hasWordSyncedLyric,
   isAppleMusicConfigured,
-  lyricProviderPriority,
+  isLyricBetter,
   searchableProviderIds,
   type SearchableProviderId,
 } from './lyricProvider'
@@ -128,29 +132,36 @@ export const getPicUrl = async({ musicInfo, listId, isRefresh, allowToggleSource
     return url
   })
 }
-const getLyricProviderOrder = (provider?: string | null) => {
-  const index = lyricProviderPriority.indexOf((provider ?? 'legacy') as LX.Music.LyricProviderId)
-  return index >= 0 ? index : 999
-}
-
 const pickCachedLyric = (
   ramHit: LX.Player.LyricInfo | null,
   storedLyric: LX.Player.LyricInfo | null,
 ): LX.Player.LyricInfo | null => {
   if (!ramHit) return storedLyric
   if (!storedLyric) return ramHit
-  return getLyricProviderOrder(storedLyric.provider) < getLyricProviderOrder(ramHit.provider)
+  return getLyricRank(storedLyric) > getLyricRank(ramHit)
     ? storedLyric
     : ramHit
 }
 
-const getHigherPriorityOnlineProviders = (cachedProvider?: string | null): SearchableProviderId[] => {
-  const cachedPriority = lyricProviderPriority.indexOf((cachedProvider ?? 'legacy') as LX.Music.LyricProviderId)
+const TRANSLATION_ENRICH_PROVIDERS: SearchableProviderId[] = ['amll', 'apple', 'tx', 'wy']
+
+const getUpgradeCandidateProviders = (
+  cachedLyric?: Partial<LX.Music.LyricInfo | LX.Player.LyricInfo> | null,
+): SearchableProviderId[] => {
+  const cachedRank = getLyricRank(cachedLyric)
+  const cachedProvider = cachedLyric?.provider ?? null
+  const wantsTranslationEnrich = Boolean(
+    cachedLyric &&
+    appSetting['lyric.autoMatchTranslation'] &&
+    hasWordSyncedLyric(cachedLyric) &&
+    !hasLyricTranslation(cachedLyric),
+  )
   return searchableProviderIds.filter(providerId => {
     if (providerId == 'apple' && !isAppleMusicConfigured()) return false
-    const priority = lyricProviderPriority.indexOf(providerId)
-    if (priority < 0) return false
-    return cachedPriority < 0 || priority < cachedPriority
+    // Never re-fetch the provider that produced the cached lyric.
+    if (providerId === cachedProvider) return false
+    if (getProviderMaxRank(providerId) > cachedRank) return true
+    return wantsTranslationEnrich && TRANSLATION_ENRICH_PROVIDERS.includes(providerId)
   })
 }
 
@@ -162,11 +173,11 @@ const writeLatePriorityLyricToCache = (
   if (!hasAnyLyric(lyricInfo)) return
   const current = builtLyricRamCache.get(ramKey)
   if (current?.isOverride) return
-  if (current && getLyricProviderOrder(lyricInfo.provider) > getLyricProviderOrder(current.provider)) return
+  if (current && !isLyricBetter(lyricInfo, current)) return
   void buildLyricInfo(lyricInfo).then(built => {
     const latest = builtLyricRamCache.get(ramKey)
     if (latest?.isOverride) return
-    if (latest && getLyricProviderOrder(lyricInfo.provider) > getLyricProviderOrder(latest.provider)) return
+    if (latest && !isLyricBetter(lyricInfo, latest)) return
     builtLyricRamCache.set(ramKey, built)
     void saveLyric(musicInfo, lyricInfo)
   }).catch(() => {})
@@ -224,22 +235,29 @@ const loadLyricInfo = async({ musicInfo, isRefresh, allowToggleSource, onToggleS
     const cachedLyric = pickCachedLyric(ramHit, storedLyric)
     if (cachedLyric) {
       const checkedProviders = checkedUpgradeProviders.get(ramKey)
-      const pendingProviders = getHigherPriorityOnlineProviders(cachedLyric.provider)
+      const pendingProviders = getUpgradeCandidateProviders(cachedLyric)
         .filter(providerId => !checkedProviders?.has(providerId))
 
       if (pendingProviders.length) {
         const cachedTier = getLyricQualityTier(cachedLyric)
+        const cachedRank = getLyricRank(cachedLyric)
         const isWordSyncedCache = cachedTier >= 3
         const upgradeDeadlineMs = isWordSyncedCache
           ? UPGRADE_INTERACTIVE_DEADLINE_MS
           : UPGRADE_WORD_SYNC_GRACE_DEADLINE_MS
-        // Silently check only higher-priority providers with a short
-        // interactive budget. On timeout return the existing cache immediately
-        // and let late higher-priority results write cache only.
+        const settledUpgradeProviders = new Set<SearchableProviderId>()
+        // Silently check only providers that can strictly outrank cachedLyric
+        // with a short interactive budget. On timeout return the existing cache
+        // immediately and let late higher-ranked results write cache only.
         const upgradePromise = getAutomaticLyric(getLyricQueryFromMusicInfo(musicInfo), pendingProviders, {
           interactiveDeadlineMs: UPGRADE_INTERACTIVE_DEADLINE_MS,
           wordSyncGraceDeadlineMs: isWordSyncedCache ? undefined : UPGRADE_WORD_SYNC_GRACE_DEADLINE_MS,
           requestTimeoutMs: ONLINE_REQUEST_TIMEOUT_MS,
+          minRankToSkipStage2: cachedRank,
+          seedLyric: cachedLyric,
+          onProviderSettled: (providerId) => {
+            settledUpgradeProviders.add(providerId)
+          },
           onLateHigherPriorityLyric: (lateLyric) => {
             writeLatePriorityLyricToCache(musicInfo, ramKey, lateLyric)
           },
@@ -258,31 +276,20 @@ const loadLyricInfo = async({ musicInfo, isRefresh, allowToggleSource, onToggleS
 
         if (raceResult.timedOut) {
           void upgradePromise.then(lateLyric => {
-            if (lateLyric && hasAnyLyric(lateLyric)) {
+            if (lateLyric && hasAnyLyric(lateLyric) && isLyricBetter(lateLyric, cachedLyric)) {
               writeLatePriorityLyricToCache(musicInfo, ramKey, lateLyric)
-              const winningOrder = getLyricProviderOrder(lateLyric.provider)
-              markCheckedUpgradeProviders(
-                ramKey,
-                pendingProviders.filter(providerId => getLyricProviderOrder(providerId) < winningOrder),
-              )
-            } else {
-              markCheckedUpgradeProviders(ramKey, pendingProviders)
             }
+            markCheckedUpgradeProviders(ramKey, [...settledUpgradeProviders])
           })
           return cachedLyric === ramHit ? ramHit : buildAndCache(cachedLyric)
         }
 
         const upgradedLyric = raceResult.lyric
-        if (upgradedLyric && hasAnyLyric(upgradedLyric)) {
+        markCheckedUpgradeProviders(ramKey, [...settledUpgradeProviders])
+        if (upgradedLyric && hasAnyLyric(upgradedLyric) && isLyricBetter(upgradedLyric, cachedLyric)) {
           void saveLyric(musicInfo, upgradedLyric)
-          const winningOrder = getLyricProviderOrder(upgradedLyric.provider)
-          markCheckedUpgradeProviders(
-            ramKey,
-            pendingProviders.filter(providerId => getLyricProviderOrder(providerId) < winningOrder),
-          )
           return buildAndCache(upgradedLyric)
         }
-        markCheckedUpgradeProviders(ramKey, pendingProviders)
       }
 
       return cachedLyric === ramHit ? ramHit : buildAndCache(cachedLyric)
@@ -350,7 +357,7 @@ const prefetchOnlineLyricInner = async(musicInfo: LX.Music.MusicInfoOnline): Pro
     const cachedLyric = pickCachedLyric(ramHit, storedLyric)
     const checkedProviders = checkedUpgradeProviders.get(ramKey)
     const providersToTry = cachedLyric
-      ? getHigherPriorityOnlineProviders(cachedLyric.provider).filter(providerId => !checkedProviders?.has(providerId))
+      ? getUpgradeCandidateProviders(cachedLyric).filter(providerId => !checkedProviders?.has(providerId))
       : [...searchableProviderIds]
 
     if (!providersToTry.length) {
@@ -362,22 +369,29 @@ const prefetchOnlineLyricInner = async(musicInfo: LX.Music.MusicInfoOnline): Pro
     }
 
     // No interactiveDeadlineMs: background prefetch silently waits for the
-    // full priority result and never triggers UI callbacks.
+    // full quality-ranked result and never triggers UI callbacks.
+    const settledPrefetchProviders = new Set<SearchableProviderId>()
     const lyricInfo = await getAutomaticLyric(getLyricQueryFromMusicInfo(musicInfo), providersToTry, {
       requestTimeoutMs: ONLINE_REQUEST_TIMEOUT_MS,
+      minRankToSkipStage2: cachedLyric ? getLyricRank(cachedLyric) : undefined,
+      seedLyric: cachedLyric,
+      onProviderSettled: (providerId) => {
+        settledPrefetchProviders.add(providerId)
+      },
     })
+    if (cachedLyric) markCheckedUpgradeProviders(ramKey, [...settledPrefetchProviders])
     if (!lyricInfo || !hasAnyLyric(lyricInfo)) return
 
     const current = builtLyricRamCache.get(ramKey)
     if (current?.isOverride) return
-    if (current && getLyricProviderOrder(lyricInfo.provider) > getLyricProviderOrder(current.provider)) return
-    const bestCached = current ?? storedLyric
-    if (bestCached && getLyricProviderOrder(lyricInfo.provider) > getLyricProviderOrder(bestCached.provider)) return
+    if (current && !isLyricBetter(lyricInfo, current)) return
+    const bestCached = pickCachedLyric(current ?? null, storedLyric)
+    if (bestCached && !isLyricBetter(lyricInfo, bestCached)) return
 
     const built = await buildLyricInfo(lyricInfo)
     const latest = builtLyricRamCache.get(ramKey)
     if (latest?.isOverride) return
-    if (latest && getLyricProviderOrder(lyricInfo.provider) > getLyricProviderOrder(latest.provider)) return
+    if (latest && !isLyricBetter(lyricInfo, latest)) return
     builtLyricRamCache.set(ramKey, built)
     void saveLyric(musicInfo, lyricInfo)
   } catch {}

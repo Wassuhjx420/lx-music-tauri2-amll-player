@@ -1,6 +1,6 @@
 {
   "name": "lx-music-tauri2-amll-player",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "LX Music Tauri 2 + Rust 后端优化版",
   "private": true,
   "scripts": {

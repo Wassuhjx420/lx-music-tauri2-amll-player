@@ -1418,20 +1418,23 @@ const handlePlayNext = (track: LX.Music.MusicInfo) => {
 
 const canOpenRecord = (record: ShelfRecord | null | undefined): boolean => {
   if (!record) return false
-  if (props.albums !== undefined) return !!record.albumId && record.source !== 'local'
+  if (props.albums !== undefined) return Boolean(record.albumId ?? record.title?.trim())
   const leadTrack = record.leadTrack
   return !!leadTrack && canOpenAlbum(leadTrack)
 }
 
 const handleOpenAlbum = (record: ShelfRecord) => {
   if (props.albums !== undefined) {
-    if (!record.albumId || record.source === 'local') return
+    const albumName = (record.title ?? '').trim()
+    if (!record.albumId && !albumName) return
     const picUrl = /^https?:\/\//.test(record.picUrl) ? record.picUrl : ''
     void router.push({
       path: '/album/detail',
       query: {
         source: record.source,
-        id: record.albumId,
+        ...(record.albumId ? { id: record.albumId } : {}),
+        ...(albumName ? { name: albumName } : {}),
+        ...(record.artist ? { singer: record.artist } : {}),
         ...(picUrl ? { picUrl } : {}),
         fromName: route.name as string,
       },

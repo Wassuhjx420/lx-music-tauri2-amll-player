@@ -1,25 +1,5 @@
 <template>
   <div>
-    <SettingSection>
-      <SettingRow
-        :label="$t('setting__other_transparent_window')"
-        :tip="$t('setting__other_transparent_window_tip')"
-      >
-        <base-switch
-          id="setting_transparent_window"
-          :model-value="appSetting['common.transparentWindow']"
-          @update:model-value="updateSetting({ 'common.transparentWindow': $event })"
-        />
-      </SettingRow>
-      <SettingRow id="other_tray_theme" :label="$t('setting__other_tray_theme')">
-        <base-segmented
-          :model-value="appSetting['tray.themeId']"
-          :list="trayThemeList"
-          @update:model-value="updateSetting({ 'tray.themeId': $event })"
-        />
-      </SettingRow>
-    </SettingSection>
-
     <SettingSection
       id="other_resource_cache"
       :title="$t('setting__other_resource_cache')"
@@ -79,7 +59,7 @@
 </template>
 
 <script>
-import { ref, computed } from '@common/utils/vueTools'
+import { ref } from '@common/utils/vueTools'
 import {
   clearCache, getCacheSize,
   getOtherSourceCount, clearOtherSource,
@@ -90,13 +70,11 @@ import {
 import { sizeFormate } from '@common/utils/common'
 import { dialog } from '@renderer/plugins/Dialog'
 import { useI18n } from '@renderer/plugins/i18n'
-import { appSetting, updateSetting } from '@renderer/store/setting'
 import { overwriteListFull } from '@renderer/store/list/listManage'
 import { dislikeRuleCount } from '@renderer/store/dislikeList'
 import DislikeListModal from './DislikeListModal.vue'
 import SettingSection from './shared/SettingSection.vue'
 import SettingRow from './shared/SettingRow.vue'
-import { TRAY_AUTO_ID } from '@common/constants'
 
 export default {
   name: 'SettingOther',
@@ -107,15 +85,6 @@ export default {
   },
   setup() {
     const t = useI18n()
-
-    const trayThemeList = computed(() => {
-      return [
-        { id: 0, name: 'native', label: t('setting__other_tray_theme_native') },
-        { id: 2, name: 'black', label: t('setting__other_tray_theme_black') },
-        { id: 1, name: 'origin', label: t('setting__other_tray_theme_origin') },
-        { id: TRAY_AUTO_ID, name: 'auto', label: t('setting__other_tray_theme_auto') },
-      ]
-    })
 
     const cacheSize = ref('0 B')
     const isDisabledResourceCacheClear = ref(false)
@@ -228,9 +197,6 @@ export default {
     }
 
     return {
-      appSetting,
-      updateSetting,
-      trayThemeList,
       cacheSize,
       isDisabledResourceCacheClear,
       clearResourceCache,

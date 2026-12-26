@@ -1,30 +1,6 @@
 <template>
   <div>
     <SettingSection>
-      <SettingRow :label="$t('setting__play_detail_font_zoom')">
-        <base-switch
-          id="setting_play_detail_font_zoom_enable"
-          :model-value="appSetting['playDetail.isZoomActiveLrc']"
-          @update:model-value="updateSetting({ 'playDetail.isZoomActiveLrc': $event })"
-        />
-      </SettingRow>
-      <SettingRow :label="$t('setting__play_detail_lyric_delay_scroll')">
-        <base-switch
-          id="setting_play_detail_lyric_delayScroll"
-          :model-value="appSetting['playDetail.isDelayScroll']"
-          @update:model-value="updateSetting({ 'playDetail.isDelayScroll': $event })"
-        />
-      </SettingRow>
-      <SettingRow :label="$t('setting__play_detail_lyric_progress')">
-        <base-switch
-          id="setting_play_detail_lyric_progress_enable"
-          :model-value="appSetting['playDetail.isShowLyricProgressSetting']"
-          @update:model-value="updateSetting({ 'playDetail.isShowLyricProgressSetting': $event })"
-        />
-      </SettingRow>
-    </SettingSection>
-
-    <SettingSection :title="$t('setting__play_detail_align')">
       <SettingRow :label="$t('setting__play_detail_align')">
         <base-segmented
           :model-value="appSetting['playDetail.style.align']"

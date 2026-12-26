@@ -29,13 +29,6 @@
           @update:model-value="updateSetting({ 'list.isSaveScrollLocation': $event })"
         />
       </SettingRow>
-      <SettingRow :label="$t('setting__list_click_action')">
-        <base-switch
-          id="setting_list_clickAction_enable"
-          :model-value="appSetting['list.isClickPlayList']"
-          @update:model-value="updateSetting({ 'list.isClickPlayList': $event })"
-        />
-      </SettingRow>
     </SettingSection>
 
     <SettingSection :title="$t('setting__list_add_music_location_type')">

@@ -58,7 +58,7 @@ export default {
         ...parseExplicitName(item.albumname),
         author: item.singername,
         // imgurl 是带 {size} 占位符的模板，直接用会 404
-        img: item.imgurl ? item.imgurl.replace('{size}', 240) : '',
+        img: item.imgurl ? item.imgurl.replace('{size}', 480) : '',
         time: item.publishtime ? String(item.publishtime).split(' ')[0] : '',
         total: item.songcount,
         play_count: '',
@@ -83,7 +83,7 @@ export default {
         id: String(item.singerid),
         name: item.singername,
         author: '',
-        img: item.imgurl ? item.imgurl.replace('{size}', 240) : '',
+        img: item.imgurl ? item.imgurl.replace('{size}', 480) : '',
         time: '',
         total: item.songcount,
         songCount: item.songcount,

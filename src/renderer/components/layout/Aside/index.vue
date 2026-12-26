@@ -3,8 +3,7 @@
     :data-tauri-drag-region="isFullscreen ? null : 'deep'"
     :class="[$style.aside, { [$style.fullscreen]: isFullscreen }]"
   >
-    <ControlBtns v-if="appSetting['common.controlBtnPosition'] == 'left'" />
-    <div v-else :class="$style.topSpacer" :data-tauri-drag-region="isFullscreen ? null : 'deep'" />
+    <div :class="$style.topSpacer" :data-tauri-drag-region="isFullscreen ? null : 'deep'" />
 
     <div :data-tauri-drag-region="isFullscreen ? null : 'deep'" :class="$style.brandWrap">
       <router-link to="/songList/list" :class="$style.brandMark" aria-label="LX Music" ignore-tip>
@@ -19,9 +18,7 @@
 <script setup>
 import { Music2 } from '@lucide/vue'
 import { isFullscreen } from '@renderer/store'
-import { appSetting } from '@renderer/store/setting'
 
-import ControlBtns from './ControlBtns.vue'
 import NavBar from './NavBar.vue'
 </script>
 

@@ -90,7 +90,7 @@ export const listInfo = reactive<ListInfo>({
   limit: 30,
   key: null,
   noItemLabel: '',
-  source: 'kw',
+  source: 'wy',
   tagId: '',
   sortId: '',
 })
@@ -103,7 +103,7 @@ export const listDetailInfo = reactive<ListDetailInfo>({
   page: 1,
   limit: 30,
   key: null,
-  source: 'kw',
+  source: 'wy',
   info: {},
   noItemLabel: '',
 })
@@ -117,7 +117,7 @@ export const selectListInfo = markRaw<ListInfoItem>({
   img: '',
   // grade: basic.favorcnt / 10,
   desc: '',
-  source: 'kw',
+  source: 'wy',
 })
 
 export const isVisibleListDetail = ref(false)

@@ -19,6 +19,8 @@ import {
   hasAnyLyric,
   hasLyricTranslation,
   getLyricQualityTier,
+  getLyricRank,
+  getProviderMaxRank,
   isLyricBetter,
 } from './lyricProvider'
 import { removeLrcDisplayMetadata } from './lyricMetadata'
@@ -42,6 +44,8 @@ export {
   hasAnyLyric,
   hasLyricTranslation,
   getLyricQualityTier,
+  getLyricRank,
+  getProviderMaxRank,
   isLyricBetter,
 }
 
@@ -533,8 +537,8 @@ export const getPrioritizedLyricInfo = async({ musicInfo, interactiveDeadlineMs,
   const cachedLyric = await getCachedLyricInfo(musicInfo)
   if (cachedLyric?.isOverride) return { lyricInfo: cachedLyric, isFromCache: true }
 
-  // Always query in full lyricProviderPriority order; getAutomaticLyric returns
-  // the first valid provider strictly in priority order.
+  // Query all providers; getAutomaticLyric selects the highest-ranked lyric
+  // via getLyricRank (with upper-bound early exit).
   const lyricInfo = await getAutomaticLyric(getLyricQueryFromMusicInfo(musicInfo), [...automaticLyricProviderIds], {
     interactiveDeadlineMs,
     wordSyncGraceDeadlineMs,

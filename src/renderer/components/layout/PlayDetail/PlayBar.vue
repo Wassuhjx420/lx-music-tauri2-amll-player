@@ -855,7 +855,8 @@ const handleOpenAddMusic = () => {
   padding: 5px 10px;
   border-radius: 999px;
   background-color: rgba(24, 24, 28, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border: none;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
   color: #ffffff;
   font-size: 12px;
   font-weight: 700;
@@ -1048,7 +1049,7 @@ const handleOpenAddMusic = () => {
   box-sizing: border-box;
   border-radius: 20px;
   background-color: rgba(24, 24, 28, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: none;
   box-shadow: 0 18px 44px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.24);
   color: rgba(255, 255, 255, 0.92);
   display: flex;

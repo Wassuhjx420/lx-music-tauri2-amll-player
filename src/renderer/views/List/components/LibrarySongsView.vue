@@ -639,20 +639,28 @@ watch(
 )
 
 const canOpenAlbum = (track: LX.Music.MusicInfo): boolean => {
-  if (track.source === 'local') return false
   const meta = track.meta as Partial<LX.Music.MusicInfoMeta_online>
+  if ((meta?.albumName ?? '').trim()) return true
+  if (track.source === 'local') return false
   const albumId = meta?.albumId != null ? String(meta.albumId).trim() : ''
-  return Boolean(meta?.albumName && albumId && albumId !== '0')
+  return Boolean(albumId && albumId !== '0')
 }
 
 const handleOpenAlbum = (track: LX.Music.MusicInfo) => {
   if (!canOpenAlbum(track)) return
   const meta = track.meta as Partial<LX.Music.MusicInfoMeta_online>
+  const rawId = meta?.albumId != null ? String(meta.albumId).trim() : ''
+  const albumId = rawId && rawId !== '0' ? rawId : ''
+  const albumName = (meta?.albumName ?? '').trim()
+  const picUrl = meta?.picUrl && /^https?:\/\//.test(meta.picUrl) ? meta.picUrl : ''
   void router.push({
     path: '/album/detail',
     query: {
       source: track.source,
-      id: String(meta.albumId),
+      ...(albumId ? { id: albumId } : {}),
+      ...(albumName ? { name: albumName } : {}),
+      ...(track.singer ? { singer: track.singer } : {}),
+      ...(picUrl ? { picUrl } : {}),
     },
   })
 }

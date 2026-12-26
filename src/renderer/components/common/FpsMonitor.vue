@@ -1,6 +1,6 @@
 <template>
   <div
-    :class="[$style.fpsOverlay, { [$style.belowLeftControls]: hasLeftWindowControls }]"
+    :class="$style.fpsOverlay"
     aria-hidden="true"
   >
     <div :class="$style.row">
@@ -17,8 +17,6 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, useCssModule } from '@common/utils/vueTools'
-import { isFullscreen } from '@renderer/store'
-import { appSetting } from '@renderer/store/setting'
 import { isWindowVisible, onWindowSleep, onWindowWake } from '@renderer/core/windowLifecycle'
 
 const MAX_SAMPLES = 180
@@ -28,10 +26,6 @@ const MAX_VALID_FRAME_MS = 1000
 const cssModule = useCssModule()
 const fps = ref<number | null>(null)
 const lowFps = ref<number | null>(null)
-
-const hasLeftWindowControls = computed(() => {
-  return appSetting['common.controlBtnPosition'] == 'left' && !isFullscreen.value
-})
 
 const fpsText = computed(() => (fps.value == null ? '--' : String(fps.value)))
 const lowFpsText = computed(() => (lowFps.value == null ? '--' : String(lowFps.value)))

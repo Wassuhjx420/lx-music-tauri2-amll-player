@@ -34,14 +34,6 @@
           @update:model-value="updateSetting({ 'common.isShowAnimation': $event })"
         />
       </SettingRow>
-      <SettingRow :label="$t('setting__basic_animation')" :disabled="!appSetting['common.isShowAnimation']">
-        <base-switch
-          id="setting_animate"
-          :disabled="!appSetting['common.isShowAnimation']"
-          :model-value="appSetting['common.randomAnimate']"
-          @update:model-value="updateSetting({ 'common.randomAnimate': $event })"
-        />
-      </SettingRow>
       <SettingRow :label="$t('setting__basic_show_fps_monitor')">
         <base-switch
           id="setting_show_fps_monitor"
@@ -243,22 +235,6 @@
           @update:model-value="updateSetting({ 'common.sourceNameType': $event })"
         />
       </SettingRow>
-      <SettingRow id="basic_control_btn_position" :label="$t('setting__basic_control_btn_position')">
-        <base-segmented
-          :model-value="appSetting['common.controlBtnPosition']"
-          :list="controlBtnPositionList"
-          item-key="id"
-          item-label="name"
-          @update:model-value="updateSetting({ 'common.controlBtnPosition': $event })"
-        />
-      </SettingRow>
-      <SettingRow id="basic_playbar_progress_style" :label="$t('setting__basic_playbar_progress_style')">
-        <base-segmented
-          :model-value="appSetting['common.playBarProgressStyle']"
-          :list="playBarProgressStyleList"
-          @update:model-value="updateSetting({ 'common.playBarProgressStyle': $event })"
-        />
-      </SettingRow>
     </SettingSection>
 
     <play-timeout-modal v-model="isShowPlayTimeoutModal" />
@@ -344,22 +320,6 @@ export default {
       return [
         { id: 'real', label: t('setting__basic_sourcename_real') },
         { id: 'alias', label: t('setting__basic_sourcename_alias') },
-      ]
-    })
-
-
-    const controlBtnPositionList = computed(() => {
-      return [
-        { id: 'left', name: t('setting__basic_control_btn_position_left') },
-        { id: 'right', name: t('setting__basic_control_btn_position_right') },
-      ]
-    })
-
-    const playBarProgressStyleList = computed(() => {
-      return [
-        { id: 'mini', label: t('setting__basic_playbar_progress_style_mini') },
-        { id: 'middle', label: t('setting__basic_playbar_progress_style_middle') },
-        { id: 'full', label: t('setting__basic_playbar_progress_style_full') },
       ]
     })
 
@@ -516,8 +476,6 @@ export default {
       isShowUserApiModal,
       langList,
       sourceNameTypes,
-      controlBtnPositionList,
-      playBarProgressStyleList,
       isFullscreen,
       fontSizeList,
       ymColorScheme,

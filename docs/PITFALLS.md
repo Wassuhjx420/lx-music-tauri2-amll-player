@@ -52,7 +52,9 @@ Read the relevant section before modifying any of these areas to avoid reintrodu
 3. **`rquickjs` on Windows MSVC**: Do NOT enable the `bindgen` feature (uses pre-generated bindings, no LLVM required).
 4. **Cargo target bloat**: Keep `[lib] crate-type = ["rlib"]`, `[profile.dev] debug = "line-tables-only"`, and `[profile.dev.package."*"] debug = false` in `src-tauri/Cargo.toml`. If `src-tauri/target` grows large from old hashes, `cargo clean --manifest-path src-tauri/Cargo.toml --profile dev` (or `--profile release`) safely reclaims space.
 5. **Known skipped Rust test**: Always run `cargo test --manifest-path src-tauri/Cargo.toml -- --skip rsa_spki_and_dev_user_apis_load_in_quickjs`.
-6. **Release NSIS build (only when user explicitly asks)**:
+6. **Rust `serde_json` key-reordering breaks signed JSON bodies**: `serde_json = "1"` (without `preserve_order`) uses `BTreeMap` and re-sorts object keys alphabetically. Any SDK that signs `JSON.stringify(data)` (e.g., QQ Music `zzcSign` in `tx/utils/index.js`) MUST pass the exact pre-stringified `body` string with `Content-Type: application/json; charset=utf-8` to `http_bridge`, otherwise the remote API rejects with `code: 2000`.
+7. **Music SDK comment pagination traps**: QQ Music `music.globalComment.CommentRead.GetNewCommentList` (`PicEnable: 1`) requires `LastCommentSeqNo` cursor pagination (not `PageNum` alone); NetEase `/weapi/comment/resource/comments/get` rejects `offset >= 200` with `code: 400` — use `cursor: 0, orderType: 0` to jump directly to the last page (earliest comments).
+8. **Release NSIS build (only when user explicitly asks)**:
    ```powershell
    $env:TEMP = "F:\DevCache\tmp"; $env:TMP = "F:\DevCache\tmp"
    $env:HTTP_PROXY = "http://127.0.0.1:7890"; $env:HTTPS_PROXY = "http://127.0.0.1:7890"

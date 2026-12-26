@@ -70,32 +70,80 @@ const applyEmoji = text => {
   return text
 }
 
+const MAX_CURSOR_OFFSET = 180
+const MAX_CURSOR_CACHE_SIZE = 50
+
 let cursorTools = {
-  cache: {},
+  cache: new Map(),
   getCursor(id, page, limit) {
-    let cacheData = this.cache[id]
-    if (!cacheData) cacheData = this.cache[id] = {}
-    let orderType
-    let cursor
-    let offset
-    if (page == 1) {
-      cacheData.page = 1
-      cursor = cacheData.cursor = cacheData.prevCursor = Date.now()
+    const key = String(id)
+    const cacheData = this.cache.get(key)
+    let orderType = 1
+    let cursor = Date.now()
+    let offset = 0
+
+    if (page <= 1) {
+      cursor = Date.now()
       orderType = 1
       offset = 0
-    } else if (cacheData.page) {
-      cursor = cacheData.cursor
+    } else if (cacheData?.page) {
       if (page > cacheData.page) {
-        orderType = 1
-        offset = (page - cacheData.page - 1) * limit
+        const deltaOffset = (page - cacheData.page - 1) * limit
+        if (deltaOffset <= MAX_CURSOR_OFFSET) {
+          cursor = cacheData.cursor
+          orderType = 1
+          offset = deltaOffset
+        } else if (cacheData.maxPage && page >= cacheData.maxPage) {
+          // 网易云 comments/get 单次 offset >= 200 会返回 400；
+          // 传入 cursor=0 + orderType=0 可直接定位最后一页（最早评论），并保持向上翻页游标对称。
+          cursor = 0
+          orderType = 0
+          offset = 0
+        } else if (cacheData.maxPage && (cacheData.maxPage - page) * limit <= MAX_CURSOR_OFFSET) {
+          cursor = 0
+          orderType = 0
+          offset = (cacheData.maxPage - page) * limit
+        } else if ((page - 1) * limit <= MAX_CURSOR_OFFSET) {
+          cursor = Date.now()
+          orderType = 1
+          offset = (page - 1) * limit
+        } else {
+          cursor = 0
+          orderType = 0
+          offset = 0
+        }
       } else if (page < cacheData.page) {
-        orderType = 0
-        offset = (cacheData.page - page - 1) * limit
+        const deltaOffset = (cacheData.page - page - 1) * limit
+        if (deltaOffset <= MAX_CURSOR_OFFSET) {
+          cursor = cacheData.cursor
+          orderType = 0
+          offset = deltaOffset
+        } else if ((page - 1) * limit <= MAX_CURSOR_OFFSET) {
+          cursor = Date.now()
+          orderType = 1
+          offset = (page - 1) * limit
+        } else if (cacheData.maxPage && (cacheData.maxPage - page) * limit <= MAX_CURSOR_OFFSET) {
+          cursor = 0
+          orderType = 0
+          offset = (cacheData.maxPage - page) * limit
+        } else {
+          cursor = Date.now()
+          orderType = 1
+          offset = 0
+        }
       } else {
-        cursor = cacheData.cursor = cacheData.prevCursor
-        offset = cacheData.offset
-        orderType = cacheData.orderType
+        cursor = cacheData.requestCursor ?? Date.now()
+        offset = cacheData.offset ?? 0
+        orderType = cacheData.orderType ?? 1
       }
+    } else if ((page - 1) * limit <= MAX_CURSOR_OFFSET) {
+      cursor = Date.now()
+      orderType = 1
+      offset = (page - 1) * limit
+    } else {
+      cursor = 0
+      orderType = 0
+      offset = 0
     }
     return {
       orderType,
@@ -103,14 +151,23 @@ let cursorTools = {
       offset,
     }
   },
-  setCursor(id, cursor, orderType, offset, page) {
-    let cacheData = this.cache[id]
-    if (!cacheData) cacheData = this.cache[id] = {}
-    cacheData.prevCursor = cacheData.cursor
-    cacheData.cursor = cursor
-    cacheData.orderType = orderType
-    cacheData.offset = offset
-    cacheData.page = page
+  setCursor(id, cursor, requestCursor, orderType, offset, page, maxPage) {
+    const key = String(id)
+    const prev = this.cache.get(key)
+    if (prev) this.cache.delete(key)
+    this.cache.set(key, {
+      cursor,
+      requestCursor,
+      orderType,
+      offset,
+      page,
+      maxPage: maxPage || prev?.maxPage || 1,
+    })
+    while (this.cache.size > MAX_CURSOR_CACHE_SIZE) {
+      const oldestKey = this.cache.keys().next().value
+      if (oldestKey === undefined) break
+      this.cache.delete(oldestKey)
+    }
   },
 }
 
@@ -129,7 +186,7 @@ export default {
       headers: {
         'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.90 Safari/537.36',
         origin: 'https://music.163.com',
-        Refere: 'http://music.163.com/',
+        Referer: 'https://music.163.com/',
       },
       form: weapi({
         cursor: cursorInfo.cursor,
@@ -141,11 +198,14 @@ export default {
         threadId: id,
       }),
     })
+    this._requestObj = _requestObj
     const { body, statusCode } = await _requestObj.promise
     // console.log(body)
     if (statusCode != 200 || body.code !== 200) throw new Error('获取评论失败')
-    cursorTools.setCursor(songmid, body.data.cursor, cursorInfo.orderType, cursorInfo.offset, page)
-    return { source: 'wy', comments: this.filterComment(body.data.comments), total: body.data.totalCount, page, limit, maxPage: Math.ceil(body.data.totalCount / limit) || 1 }
+    const total = body.data?.totalCount ?? 0
+    const maxPage = Math.ceil(total / limit) || 1
+    cursorTools.setCursor(songmid, body.data.cursor, cursorInfo.cursor, cursorInfo.orderType, cursorInfo.offset, page, maxPage)
+    return { source: 'wy', comments: this.filterComment(body.data?.comments ?? []), total, page, limit, maxPage }
   },
   async getHotComment({ songmid }, page = 1, limit = 100) {
     if (this._requestObj2) this._requestObj2.cancelHttp()
@@ -158,7 +218,7 @@ export default {
       headers: {
         'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.90 Safari/537.36',
         origin: 'https://music.163.com',
-        Refere: 'http://music.163.com/',
+        Referer: 'https://music.163.com/',
       },
       form: weapi({
         rid: id,
@@ -167,12 +227,14 @@ export default {
         beforeTime: Date.now().toString(),
       }),
     })
+    this._requestObj2 = _requestObj2
     const { body, statusCode } = await _requestObj2.promise
     if (statusCode != 200 || body.code !== 200) throw new Error('获取热门评论失败')
     const total = body.total ?? 0
-    return { source: 'wy', comments: this.filterComment(body.hotComments), total, page, limit, maxPage: Math.ceil(total / limit) || 1 }
+    return { source: 'wy', comments: this.filterComment(body.hotComments ?? []), total, page, limit, maxPage: Math.ceil(total / limit) || 1 }
   },
   filterComment(rawList) {
+    if (!Array.isArray(rawList)) return []
     return rawList.map(item => {
       let data = {
         id: item.commentId,

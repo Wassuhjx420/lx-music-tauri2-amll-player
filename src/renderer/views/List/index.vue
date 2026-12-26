@@ -378,7 +378,7 @@ const coverFlowItems = computed<CoverFlowEntityItem[]>(() => {
         metaLabel: displayTrackCount != null ? `${displayTrackCount} 首` : (album.yearLabel ?? ''),
         coverUrl: album.picUrl ?? album.leadTrack?.meta?.picUrl ?? null,
         leadTrack: album.leadTrack ?? null,
-        canOpen: Boolean(album.albumId && album.source !== 'local'),
+        canOpen: Boolean(album.albumId || album.name?.trim()),
         canPlay: Boolean((album.albumId && album.source !== 'local') || album.tracks.length > 0),
         isPlaying: () => {
           if (playMusicInfo.listId === LIST_IDS.TEMP && album.albumId) {
@@ -388,10 +388,18 @@ const coverFlowItems = computed<CoverFlowEntityItem[]>(() => {
           return Boolean(curId && album.tracks.some(t => t.id === curId))
         },
         onOpen: () => {
-          if (!album.albumId || album.source === 'local') return
+          const albumName = (album.name ?? '').trim()
+          if (!album.albumId && !albumName) return
+          const picUrl = album.picUrl && /^https?:\/\//.test(album.picUrl) ? album.picUrl : ''
           void router.push({
             path: '/album/detail',
-            query: { source: album.source, id: album.albumId },
+            query: {
+              source: album.source,
+              ...(album.albumId ? { id: album.albumId } : {}),
+              ...(albumName ? { name: albumName } : {}),
+              ...(album.artist ? { singer: album.artist } : {}),
+              ...(picUrl ? { picUrl } : {}),
+            },
           })
         },
         onPlay: () => {

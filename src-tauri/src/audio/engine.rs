@@ -955,6 +955,21 @@ struct StereoRenderState {
     pop_scratch: Vec<f32>,
 }
 
+/// Maps UI linear volume `[0.0, 1.0]` to a psychoacoustic perceptual gain `[0.0, 1.0]`.
+/// Quadratic power law (`v^2`) puts 50% at `-12 dB` (~perceived half-loudness),
+/// 20% at `-28 dB`, 10% at `-40 dB`, and preserves bit-exact `1.0` at 100%.
+#[inline]
+fn perceptual_volume_gain(vol: f32) -> f32 {
+    let v = vol.clamp(0.0, 1.0);
+    if v <= 0.0001 {
+        0.0
+    } else if v >= 0.9999 {
+        1.0
+    } else {
+        v * v
+    }
+}
+
 impl StereoRenderState {
     fn new(sample_rate: u32) -> Self {
         let sample_rate = sample_rate.max(1);
@@ -989,8 +1004,8 @@ impl StereoRenderState {
             && !shared.ended_emitted.load(Ordering::Acquire);
         let vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
         let muted = shared.muted.load(Ordering::Relaxed);
-        let target_gain = if is_playing && !muted && vol > 0.0001 {
-            vol
+        let target_gain = if is_playing && !muted {
+            perceptual_volume_gain(vol)
         } else {
             0.0
         };
@@ -1044,7 +1059,7 @@ impl StereoRenderState {
                 let r = self.pop_scratch[frame_idx * 2 + 1];
                 // Smooth ~5ms gain ramp to eliminate click/pop on mute/volume/resume
                 self.gain_cur += (target_gain - self.gain_cur) * 0.015;
-                if (target_gain - self.gain_cur).abs() < 1e-4 {
+                if (target_gain - self.gain_cur).abs() < 1e-5 {
                     self.gain_cur = target_gain;
                 }
                 let out_l = (l * self.gain_cur).clamp(-1.0, 1.0);
@@ -2331,5 +2346,21 @@ fn event_tick_loop(engine_weak: std::sync::Weak<AudioEngine>) {
                 engine.pause_hw_stream_if_idle();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::perceptual_volume_gain;
+
+    #[test]
+    fn perceptual_volume_curve_endpoints_and_midpoint() {
+        assert_eq!(perceptual_volume_gain(0.0), 0.0);
+        assert_eq!(perceptual_volume_gain(-0.5), 0.0);
+        assert_eq!(perceptual_volume_gain(1.0), 1.0);
+        assert_eq!(perceptual_volume_gain(1.5), 1.0);
+        assert!((perceptual_volume_gain(0.5) - 0.25).abs() < 1e-6);
+        assert!((perceptual_volume_gain(0.2) - 0.04).abs() < 1e-6);
+        assert!(perceptual_volume_gain(0.01) > 0.0);
     }
 }

@@ -13,6 +13,7 @@ import { LayoutReason, LyricPlayer } from '@applemusic-like-lyrics/core'
 import type { LyricLineMouseEvent, OptimizeLyricOptions } from '@applemusic-like-lyrics/core'
 import { onBeforeUnmount, onMounted, ref, watch } from '@common/utils/vueTools'
 import { getCurrentTime } from '@renderer/plugins/player'
+import { appSetting } from '@renderer/store/setting'
 import { getHeavyRenderResumeAt, isWindowVisible, onHeavyRenderPause, onWindowFocus, onWindowSleep, onWindowWake } from '@renderer/core/windowLifecycle'
 import {
   parseAmllLyric,
@@ -607,6 +608,7 @@ const loadLyric = async() => {
       showTranslation: props.showTranslation,
       showRomanization: props.showRomanization,
       swapExtendedLyrics: props.swapExtendedLyrics,
+      allowBorrowedTranslation: appSetting['lyric.autoMatchTranslation'],
     }
     const parsed = parseAmllLyric(props.source, options)
 
@@ -764,6 +766,7 @@ watch(
     props.showRomanization,
     props.swapExtendedLyrics,
     props.useWordLyrics,
+    appSetting['lyric.autoMatchTranslation'],
   ],
   loadLyric,
 )

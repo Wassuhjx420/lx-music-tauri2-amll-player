@@ -1,5 +1,7 @@
 import { deduplicationList, toNewMusicInfo } from '@renderer/utils'
 import musicSdk from '@renderer/utils/musicSdk'
+import { resolveArtistAcrossSources, searchBestArtistInSource } from '@renderer/core/metadataResolver'
+import { cacheArtistAvatarFromDetail } from '@renderer/store/library/avatarCache'
 import { markRaw, markRawList } from '@common/utils/vueTools'
 import { LruCache } from '@renderer/utils/lruCache'
 import { onForegroundMemoryTrim, onWindowDeepSleep } from '@renderer/core/windowLifecycle'
@@ -15,9 +17,6 @@ const HOT_SONG_LIMIT = 50
 const infoCache = new LruCache<string, SingerInfo>(12)
 const songCache = new LruCache<string, LX.Music.MusicInfoOnline[]>(10)
 const albumCache = new LruCache<string, { list: ListInfoItem[], total: number, limit: number }>(10)
-// 歌手名 → id。music info 里没有歌手 id，每次进页面都要解析一次，
-// 缓存住免得同一个歌手反复打搜索接口。
-const idCache = new LruCache<string, string>(30)
 
 const trimSingerDetailListIfOffRoute = () => {
   if (router.currentRoute.value.path === '/singer/detail') return
@@ -33,7 +32,6 @@ const trimSingerForeground = () => {
   infoCache.trim(3)
   songCache.trim(2)
   albumCache.trim(2)
-  idCache.trim(10)
   trimSingerDetailListIfOffRoute()
 }
 const trimSingerDeepSleep = () => {
@@ -41,31 +39,10 @@ const trimSingerDeepSleep = () => {
   infoCache.trim(keep)
   songCache.trim(keep)
   albumCache.trim(keep)
-  idCache.trim(5)
   trimSingerDetailListIfOffRoute()
 }
 onWindowDeepSleep(trimSingerDeepSleep)
 onForegroundMemoryTrim(trimSingerForeground)
-
-/**
- * 把歌手名解析成该源的歌手 id。
- *
- * 同名/近名歌手不少（kg 搜「周杰伦」会返回「情敌周杰伦」「十分想见周杰伦」），
- * 所以优先取名字完全相等的那一条，没有完全相等的才退回第一条。
- */
-const resolveSingerId = async(source: LX.OnlineSource, name: string): Promise<string> => {
-  const cacheKey = `${source}__${name}`
-  const cached = idCache.get(cacheKey)
-  if (cached != null) return cached
-
-  const result = await musicSdk[source]?.singer?.search(name, 1, 20)
-  const list = result?.list ?? []
-  const item = list.find((i: ListInfoItem) => i.name == name) ?? list[0]
-  if (!item?.id) throw new Error('singer not found')
-
-  idCache.set(cacheKey, String(item.id))
-  return String(item.id)
-}
 
 export const clearSingerDetail = () => {
   singerDetailInfo.id = ''
@@ -127,18 +104,19 @@ const getSingerAlbumList = async(source: LX.OnlineSource, id: string, name: stri
 }
 
 /**
- * 拉取并填充歌手页。
+ * 拉取并填充歌手页（全局统一主线：wy → tx → 原生源）。
  *
  * 三段数据（信息 / 热门歌曲 / 专辑）各自独立落地，任何一段失败都只影响自己那一块。
- * 每段回来先比 key，请求期间用户切走的话直接丢弃这个过期响应。
+ * 若主线源热门歌曲为空且存在歌手名，自动尝试次级主力源 tx 兜底，避免缺版权空白页。
  */
-export const getAndSetSingerDetail = async(source: LX.OnlineSource, name: string, id?: string, isRefresh = false) => {
-  const key = `sgdetail__${source}__${id ?? name}`
+export const getAndSetSingerDetail = async(source: LX.Source, name: string, id?: string, isRefresh = false) => {
+  const normalizedName = name.trim()
+  const key = `sgdetail__${source}__${normalizedName || (id ?? '')}`
   if (!isRefresh && singerDetailInfo.key == key && singerDetailInfo.songList.length) return
 
   singerDetailInfo.key = key
-  singerDetailInfo.source = source
-  singerDetailInfo.name = name
+  singerDetailInfo.source = source === 'local' ? 'wy' : source
+  singerDetailInfo.name = normalizedName
   singerDetailInfo.id = id ?? ''
   // 上一个歌手的信息必须立刻清掉：从歌手页跳歌手页时新数据要等请求回来，
   // 留着旧的会让头部先闪一下上一个歌手的名字和头像
@@ -151,49 +129,90 @@ export const getAndSetSingerDetail = async(source: LX.OnlineSource, name: string
   singerDetailInfo.albumInfo.noItemLabel = window.i18n.t('list__loading')
   singerDetailInfo.albumInfo.page = 1
 
-  let singerId = id
-  try {
-    if (!singerId) singerId = await resolveSingerId(source, name)
-    // 只有 id 没有名字时（比如手输 URL），反查一次名字，
-    // kw/mg 的近似实现拿它做过滤，没有就没法工作
-    if (!name) {
-      const info = await getSingerInfo(source, singerId, '', isRefresh)
-      if (info.name) singerDetailInfo.name = name = info.name
-    }
-  } catch (error) {
-    if (key != singerDetailInfo.key) return
+  const resolved = await resolveArtistAcrossSources(normalizedName, {
+    hintSource: source,
+    hintId: id,
+    skipCache: isRefresh,
+  })
+  if (key != singerDetailInfo.key) return
+
+  if (!resolved) {
     singerDetailInfo.songNoItemLabel = window.i18n.t('singer__not_found')
     singerDetailInfo.albumInfo.noItemLabel = window.i18n.t('singer__not_found')
-    console.log(error)
     return
   }
+
+  let activeSource: LX.OnlineSource = resolved.source
+  let singerId = resolved.id
+  let activeName = normalizedName || resolved.name
+
+  if (!activeName) {
+    try {
+      const info = await getSingerInfo(activeSource, singerId, '', isRefresh)
+      if (key != singerDetailInfo.key) return
+      if (info.name) {
+        activeName = info.name
+        singerDetailInfo.name = activeName
+      }
+    } catch {}
+  }
+
   if (key != singerDetailInfo.key) return
+  singerDetailInfo.source = activeSource
   singerDetailInfo.id = singerId
 
-  const tasks = [
-    getSingerInfo(source, singerId, name, isRefresh).then(info => {
-      if (key != singerDetailInfo.key) return
-      singerDetailInfo.info = markRaw({ ...info })
-    }).catch((error: any) => {
-      // 信息取不到不算致命，两个板块照样能显示
-      console.log(error)
-    }),
+  const loadForTarget = async(targetSource: LX.OnlineSource, targetId: string, targetName: string): Promise<boolean> => {
+    let songCount = 0
+    const tasks = [
+      getSingerInfo(targetSource, targetId, targetName, isRefresh).then(info => {
+        if (key != singerDetailInfo.key) return
+        singerDetailInfo.info = markRaw({ ...info })
+        if (info.avatar) {
+          cacheArtistAvatarFromDetail(targetName || info.name, targetId, info.avatar)
+        }
+      }).catch((error: any) => {
+        console.log(error)
+      }),
 
-    getSingerSongList(source, singerId, name, isRefresh).then(list => {
-      if (key != singerDetailInfo.key) return
-      singerDetailInfo.songList = markRaw([...list])
-      singerDetailInfo.songNoItemLabel = list.length ? '' : window.i18n.t('no_item')
-    }).catch((error: any) => {
-      if (key != singerDetailInfo.key) return
-      singerDetailInfo.songList = []
-      singerDetailInfo.songNoItemLabel = window.i18n.t('list__load_failed')
-      console.log(error)
-    }),
+      getSingerSongList(targetSource, targetId, targetName, isRefresh).then(list => {
+        if (key != singerDetailInfo.key) return
+        songCount = list.length
+        singerDetailInfo.songList = markRaw([...list])
+        singerDetailInfo.songNoItemLabel = list.length ? '' : window.i18n.t('no_item')
+      }).catch((error: any) => {
+        if (key != singerDetailInfo.key) return
+        singerDetailInfo.songList = []
+        singerDetailInfo.songNoItemLabel = window.i18n.t('list__load_failed')
+        console.log(error)
+      }),
 
-    setSingerAlbumList(source, singerId, name, 1, isRefresh, key),
-  ]
+      setSingerAlbumList(targetSource, targetId, targetName, 1, isRefresh, key),
+    ]
 
-  await Promise.all(tasks)
+    await Promise.all(tasks)
+    return songCount > 0 || singerDetailInfo.albumInfo.list.length > 0
+  }
+
+  const ok = await loadForTarget(activeSource, singerId, activeName)
+  if (key != singerDetailInfo.key) return
+
+  // 主线 wy 命中 ID 但无曲目/专辑（如版权下架空壳）时，自动回退到 tx
+  if (!ok && activeSource === 'wy' && activeName) {
+    const txFallback = source === 'tx' && id
+      ? { source: 'tx' as LX.OnlineSource, id, name: activeName }
+      : await searchBestArtistInSource('tx', activeName)
+    if (key != singerDetailInfo.key) return
+    if (txFallback) {
+      activeSource = 'tx'
+      singerId = txFallback.id
+      singerDetailInfo.source = activeSource
+      singerDetailInfo.id = singerId
+      singerDetailInfo.info = {}
+      singerDetailInfo.songNoItemLabel = window.i18n.t('list__loading')
+      singerDetailInfo.albumInfo.noItemLabel = window.i18n.t('list__loading')
+      await loadForTarget(activeSource, singerId, activeName)
+    }
+  }
 }
 
 /**

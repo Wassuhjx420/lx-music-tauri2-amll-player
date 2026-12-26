@@ -52,7 +52,7 @@
       type="button"
       :class="$style.btn"
       :aria-label="isMute ? $t('player__volume_muted') : `${$t('player__volume')}${volumePercent}%`"
-      @wheel="handleWheel"
+      @wheel.prevent="handleWheel"
     >
       <svg-icon :name="icon" :class="{ [$style.volIconOpticalShift]: isSingleWaveIcon }" />
     </button>
@@ -139,9 +139,40 @@ const handlePointerLeave = () => {
   isHovered.value = false
 }
 
+const WHEEL_STEP = 0.03
+const TOUCHPAD_STEP = 0.01
+const TOUCHPAD_PX_PER_STEP = 24
+const WHEEL_NOTCH_THRESHOLD = 50
+let wheelAccum = 0
+let wheelResetTimer = null
+
+const clearWheelAccum = () => {
+  wheelAccum = 0
+  if (wheelResetTimer) {
+    clearTimeout(wheelResetTimer)
+    wheelResetTimer = null
+  }
+}
+
 const handleWheel = (event) => {
-  const delta = -event.deltaY / 600
-  setClampedVolume(effectiveVolume.value + delta)
+  if (!event.deltaY) return
+  if (event.deltaMode !== 0 || Math.abs(event.deltaY) >= WHEEL_NOTCH_THRESHOLD) {
+    clearWheelAccum()
+    const step = event.deltaY < 0 ? WHEEL_STEP : -WHEEL_STEP
+    setClampedVolume(effectiveVolume.value + step)
+    return
+  }
+  wheelAccum += event.deltaY
+  if (wheelResetTimer) clearTimeout(wheelResetTimer)
+  wheelResetTimer = setTimeout(() => {
+    wheelAccum = 0
+    wheelResetTimer = null
+  }, 150)
+  const steps = Math.trunc(wheelAccum / TOUCHPAD_PX_PER_STEP)
+  if (steps !== 0) {
+    wheelAccum -= steps * TOUCHPAD_PX_PER_STEP
+    setClampedVolume(effectiveVolume.value - steps * TOUCHPAD_STEP)
+  }
 }
 
 const handleKeydown = (event) => {
@@ -215,6 +246,7 @@ watch(() => [props.pill, capsuleRef.value], () => {
 })
 
 onBeforeUnmount(() => {
+  clearWheelAccum()
   disposeDrag?.()
   disposeDrag = null
 })

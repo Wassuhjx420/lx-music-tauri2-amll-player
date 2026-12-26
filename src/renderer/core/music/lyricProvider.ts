@@ -4,7 +4,7 @@ import { toNewMusicInfo, toOldMusicInfo } from '@renderer/utils'
 import musicSdk from '@renderer/utils/musicSdk'
 import { httpFetch } from '@renderer/utils/request'
 import { getLyricArtistMapping } from '@renderer/utils/lyricSettings'
-import { isBoilerplatePureMusic } from './lyricMetadata'
+import { isBoilerplatePureMusic, isPureMusicLine, removeLrcDisplayMetadata } from './lyricMetadata'
 
 const APPLE_API_BASE = 'https://amp-api.music.apple.com/v1/catalog'
 const AMLL_API_BASE = 'https://api.amll.dev'
@@ -777,6 +777,251 @@ const formatLrcTime = (timeMs: number): string => {
 }
 
 const TTML_SECONDARY_ROLES = new Set(['x-translation', 'x-roman'])
+const ITUNES_NAMESPACE = 'http://music.apple.com/lyric-ttml-internal'
+const ttmlTranslationRoleRx = /\b(?:ttm:)?role\s*=\s*["']x-translation["']/i
+const ttmlTranslationTagRx = /<translation[\s>]/i
+const ttmlBorrowedAttrRx = /\bdata-lx-borrowed\s*=\s*["']true["']/i
+const lrcMultiTimestampRx = /\[(\d{1,3}(?::\d{1,3}){1,2}(?:[.,]\d{1,3})?)\]/g
+const lrcLeadingTimestampsRx = /^(?:\[\d{1,3}(?::\d{1,3}){1,2}(?:[.,]\d{1,3})?\])+/
+
+export const hasEmbeddedTtmlTranslation = (ttml?: string | null): boolean => {
+  if (!ttml) return false
+  return ttmlTranslationTagRx.test(ttml) || ttmlTranslationRoleRx.test(ttml)
+}
+
+export const hasBorrowedTtmlTranslation = (ttml?: string | null): boolean => {
+  if (!ttml) return false
+  return ttmlBorrowedAttrRx.test(ttml)
+}
+
+export const stripBorrowedTranslationFromTtml = (ttml: string): string => {
+  if (!hasBorrowedTtmlTranslation(ttml)) return ttml
+  try {
+    const doc = new DOMParser().parseFromString(ttml, 'application/xml')
+    if (doc.querySelector('parsererror')) return ttml
+    const translationNodes = Array.from(doc.getElementsByTagName('translation'))
+    let removed = false
+    for (const node of translationNodes) {
+      if (node.getAttribute('data-lx-borrowed') === 'true') {
+        const parent = node.parentNode
+        node.remove()
+        removed = true
+        if (parent && parent.nodeName === 'translations' && parent.childNodes.length === 0) {
+          parent.parentNode?.removeChild(parent)
+        }
+      }
+    }
+    return removed ? new XMLSerializer().serializeToString(doc) : ttml
+  } catch {
+    return ttml
+  }
+}
+
+const cleanTranslationText = (text?: string | null): string => {
+  const trimmed = (text ?? '').replace(wordTimingRx, '').replace(/\s+/g, ' ').trim()
+  if (!trimmed || trimmed === '//' || isPureMusicLine(trimmed)) return ''
+  return trimmed
+}
+
+const extractInlineTtmlTranslation = (p: Element): string => {
+  const parts: string[] = []
+  const spans = Array.from(p.getElementsByTagName('*'))
+  for (const el of spans) {
+    const role = el.getAttribute('ttm:role') ?? el.getAttribute('role')
+    if (role === 'x-translation') {
+      const text = cleanTranslationText(el.textContent)
+      if (text) parts.push(text)
+    }
+  }
+  return parts.join('\n')
+}
+
+interface TimedTextEntry {
+  time: number
+  text: string
+}
+
+const parseTimedLrcEntries = (source?: string | null, stripCredits = true): TimedTextEntry[] => {
+  if (!source?.trim()) return []
+  const cleanedSource = stripCredits ? (removeLrcDisplayMetadata(source) ?? source) : source
+  const rawEntries: TimedTextEntry[] = []
+
+  for (const rawLine of cleanedSource.split(/\r\n|\n|\r/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const matches = [...line.matchAll(lrcMultiTimestampRx)]
+    if (!matches.length) continue
+    const text = cleanTranslationText(line.replace(lrcLeadingTimestampsRx, ''))
+    if (!text) continue
+    for (const match of matches) {
+      const time = parseTtmlTime(match[1])
+      rawEntries.push({ time, text })
+    }
+  }
+
+  rawEntries.sort((a, b) => a.time - b.time)
+  const merged: TimedTextEntry[] = []
+  for (const entry of rawEntries) {
+    const last = merged[merged.length - 1]
+    if (last && last.time === entry.time) {
+      if (!last.text.split('\n').includes(entry.text)) {
+        last.text = `${last.text}\n${entry.text}`
+      }
+    } else {
+      merged.push({ time: entry.time, text: entry.text })
+    }
+  }
+  return merged
+}
+
+const MAX_TRANSLATION_OFFSET_MS = 5000
+const OFFSET_BIN_SIZE_MS = 200
+const OFFSET_CLUSTER_HALF_WINDOW_MS = 350
+const ALIGN_TOLERANCE_MS = 1000
+
+const estimateTimeOffset = (targetTimes: number[], donorTimes: number[]): number => {
+  if (!targetTimes.length || !donorTimes.length) return 0
+  const diffs: number[] = []
+  const bins = new Map<number, number>()
+  let zeroCount = 0
+  let left = 0
+
+  for (const tTarget of targetTimes) {
+    while (left < donorTimes.length && tTarget - donorTimes[left] > MAX_TRANSLATION_OFFSET_MS) left++
+    for (let j = left; j < donorTimes.length; j++) {
+      const diff = tTarget - donorTimes[j]
+      if (diff < -MAX_TRANSLATION_OFFSET_MS) break
+      diffs.push(diff)
+      if (Math.abs(diff) <= OFFSET_CLUSTER_HALF_WINDOW_MS) zeroCount++
+      const bin = Math.floor(diff / OFFSET_BIN_SIZE_MS)
+      bins.set(bin, (bins.get(bin) ?? 0) + 1)
+    }
+  }
+
+  if (!diffs.length) return 0
+
+  let bestBin = 0
+  let bestBinCount = -1
+  for (const bin of bins.keys()) {
+    const count = (bins.get(bin) ?? 0) + (bins.get(bin + 1) ?? 0)
+    if (count > bestBinCount) {
+      bestBinCount = count
+      bestBin = bin
+    }
+  }
+
+  const center = (bestBin + 1) * OFFSET_BIN_SIZE_MS
+  const cluster = diffs.filter(d => Math.abs(d - center) <= OFFSET_CLUSTER_HALF_WINDOW_MS).sort((a, b) => a - b)
+  const minClusterSize = Math.min(3, targetTimes.length, donorTimes.length)
+  if (cluster.length < minClusterSize) return 0
+
+  const mid = cluster.length >> 1
+  const median = cluster.length % 2 === 1
+    ? cluster[mid]
+    : Math.round((cluster[mid - 1] + cluster[mid]) / 2)
+
+  if (
+    Math.abs(median) > OFFSET_CLUSTER_HALF_WINDOW_MS &&
+    cluster.length < zeroCount + Math.max(2, Math.floor(zeroCount * 0.15))
+  ) {
+    return 0
+  }
+
+  return Math.round(median)
+}
+
+interface MonotonicAlignment {
+  matches: Map<number, number>
+  matchedCount: number
+  avgErrorMs: number
+}
+
+const alignMonotonicTimes = (
+  targetTimes: number[],
+  donorTimes: number[],
+  offsetMs: number,
+  toleranceMs = ALIGN_TOLERANCE_MS,
+): MonotonicAlignment => {
+  const m = donorTimes.length
+  if (!targetTimes.length || !m) {
+    return { matches: new Map(), matchedCount: 0, avgErrorMs: Number.POSITIVE_INFINITY }
+  }
+
+  const bitScore = new Array<number>(m + 1).fill(0)
+  const bitNode = new Array<number>(m + 1).fill(-1)
+
+  const queryBit = (idx: number): { score: number, node: number } => {
+    let bestScore = 0
+    let bestNode = -1
+    for (let i = idx; i > 0; i -= i & -i) {
+      if (bitScore[i] > bestScore) {
+        bestScore = bitScore[i]
+        bestNode = bitNode[i]
+      }
+    }
+    return { score: bestScore, node: bestNode }
+  }
+
+  const updateBit = (idx: number, score: number, node: number) => {
+    for (let i = idx; i <= m; i += i & -i) {
+      if (score > bitScore[i]) {
+        bitScore[i] = score
+        bitNode[i] = node
+      }
+    }
+  }
+
+  const nodes: Array<{ targetIdx: number, donorIdx: number, err: number, prev: number }> = []
+  let globalBestScore = 0
+  let globalBestNode = -1
+  let left = 0
+
+  for (let i = 0; i < targetTimes.length; i++) {
+    const tTarget = targetTimes[i]
+    while (left < m && donorTimes[left] + offsetMs < tTarget - toleranceMs) left++
+    const rowUpdates: Array<{ donorIdx: number, score: number, nodeIdx: number }> = []
+    for (let j = left; j < m; j++) {
+      const shifted = donorTimes[j] + offsetMs
+      if (shifted > tTarget + toleranceMs) break
+      const err = Math.abs(tTarget - shifted)
+      const prev = queryBit(j) // strictly donor indices < j
+      const score = prev.score + 100_000 - err
+      const nodeIdx = nodes.length
+      nodes.push({ targetIdx: i, donorIdx: j, err, prev: prev.node })
+      rowUpdates.push({ donorIdx: j, score, nodeIdx })
+      if (score > globalBestScore) {
+        globalBestScore = score
+        globalBestNode = nodeIdx
+      }
+    }
+    for (const upd of rowUpdates) {
+      updateBit(upd.donorIdx + 1, upd.score, upd.nodeIdx)
+    }
+  }
+
+  const matches = new Map<number, number>()
+  let totalErr = 0
+  let cursor = globalBestNode
+  while (cursor >= 0) {
+    const node = nodes[cursor]
+    matches.set(node.targetIdx, node.donorIdx)
+    totalErr += node.err
+    cursor = node.prev
+  }
+
+  const matchedCount = matches.size
+  return {
+    matches,
+    matchedCount,
+    avgErrorMs: matchedCount > 0 ? totalErr / matchedCount : Number.POSITIVE_INFINITY,
+  }
+}
+
+const isAlignmentAcceptable = (matchedCount: number, targetCount: number): boolean => {
+  if (targetCount <= 0 || matchedCount <= 0) return false
+  if (targetCount <= 4) return matchedCount >= Math.min(2, targetCount)
+  return matchedCount >= 3 && (matchedCount / targetCount) >= 0.35
+}
 
 const extractPrimaryTtmlText = (node: Node): string => {
   const parts: string[] = []
@@ -836,31 +1081,43 @@ export const extractTlyricFromEmbeddedTtml = (ttml: string): string => {
       }) ?? translationElements[0]
     }
 
-    const textElements = Array.from(targetTranslation ? targetTranslation.getElementsByTagName('text') : doc.getElementsByTagName('text'))
-    if (!textElements.length) return ''
+    const pElements = Array.from(doc.getElementsByTagName('p'))
+    const tlyricLines: string[] = []
 
+    const textElements = Array.from(targetTranslation ? targetTranslation.getElementsByTagName('text') : doc.getElementsByTagName('text'))
     const transMap = new Map<string, string>()
     for (const el of textElements) {
       const forId = el.getAttribute('for')
-      const text = el.textContent?.trim()
+      const text = cleanTranslationText(el.textContent)
       if (forId && text) transMap.set(forId, text)
     }
-    if (!transMap.size) return ''
 
-    const pElements = Array.from(doc.getElementsByTagName('p'))
-    const tlyricLines: string[] = []
-    const ITUNES_NS = 'http://music.apple.com/lyric-ttml-internal'
-
-    for (let i = 0; i < pElements.length; i++) {
-      const p = pElements[i]
-      const key = p.getAttribute('itunes:key') ?? p.getAttributeNS(ITUNES_NS, 'key') ?? p.getAttribute('key') ?? `line_${i + 1}`
-      const begin = p.getAttribute('begin')
-      const transText = transMap.get(key) ?? transMap.get(`L${i + 1}`) ?? transMap.get(`line_${i + 1}`)
-      if (begin && transText) {
-        const timeMs = parseTtmlTime(begin)
-        tlyricLines.push(`${formatLrcTime(timeMs)}${transText}`)
+    if (transMap.size) {
+      for (let i = 0; i < pElements.length; i++) {
+        const p = pElements[i]
+        const key = p.getAttribute('itunes:key') ?? p.getAttributeNS(ITUNES_NAMESPACE, 'key') ?? p.getAttribute('key') ?? `line_${i + 1}`
+        const begin = p.getAttribute('begin')
+        const transText = transMap.get(key) ?? transMap.get(`L${i + 1}`) ?? transMap.get(`line_${i + 1}`)
+        if (begin && transText) {
+          const timeMs = parseTtmlTime(begin)
+          tlyricLines.push(`${formatLrcTime(timeMs)}${transText}`)
+        }
       }
     }
+
+    // Fallback for AMLL TTML DB inline translations: <span ttm:role="x-translation">
+    if (!tlyricLines.length) {
+      for (const p of pElements) {
+        const begin = p.getAttribute('begin')
+        if (!begin) continue
+        const inlineTrans = extractInlineTtmlTranslation(p)
+        if (inlineTrans) {
+          const timeMs = parseTtmlTime(begin)
+          tlyricLines.push(`${formatLrcTime(timeMs)}${inlineTrans}`)
+        }
+      }
+    }
+
     return tlyricLines.join('\n')
   } catch {
     return ''
@@ -869,252 +1126,404 @@ export const extractTlyricFromEmbeddedTtml = (ttml: string): string => {
 
 export const extractTranslationsFromLocalTtml = (localTtml: string): {
   map: Map<string, string>
-  timeMap: Map<number, string>
+  timeEntries: TimedTextEntry[]
   list: string[]
 } => {
   const map = new Map<string, string>()
-  const timeMap = new Map<number, string>()
+  const rawTimeEntries: TimedTextEntry[] = []
   const list: string[] = []
 
   try {
     const doc = new DOMParser().parseFromString(localTtml, 'application/xml')
-    if (doc.querySelector('parsererror')) return { map, timeMap, list }
+    if (doc.querySelector('parsererror')) return { map, timeEntries: [], list }
 
-    const textElements = Array.from(doc.getElementsByTagName('text'))
+    // 1. Prefer <iTunesMetadata><translations><translation> (zh-Hans > zh > first)
+    const translationElements = Array.from(doc.getElementsByTagName('translation'))
+    let targetTranslation: Element | null = null
+    if (translationElements.length) {
+      targetTranslation = translationElements.find(el => {
+        const lang = el.getAttribute('xml:lang') ?? el.getAttribute('lang') ?? ''
+        return /zh-Hans/i.test(lang)
+      }) ?? translationElements.find(el => {
+        const lang = el.getAttribute('xml:lang') ?? el.getAttribute('lang') ?? ''
+        return /zh/i.test(lang)
+      }) ?? translationElements[0]
+    }
+
+    const textElements = Array.from(targetTranslation ? targetTranslation.getElementsByTagName('text') : doc.getElementsByTagName('text'))
     for (const el of textElements) {
       const forId = el.getAttribute('for')
-      const text = el.textContent?.trim()
+      const text = cleanTranslationText(el.textContent)
       if (forId && text) map.set(forId, text)
       if (text) list.push(text)
     }
 
     const pElements = Array.from(doc.getElementsByTagName('p'))
-    for (const p of pElements) {
-      const key = p.getAttribute('itunes:key') ?? p.getAttributeNS('http://music.apple.com/lyric-ttml-internal', 'key')
-      const text = p.textContent?.trim()
+
+    // 2. Map <text for="key"> onto timestamps via <p> if present, or extract inline x-translation
+    const hasInlineTrans = pElements.some(p => Boolean(extractInlineTtmlTranslation(p)))
+    for (let i = 0; i < pElements.length; i++) {
+      const p = pElements[i]
+      const key = p.getAttribute('itunes:key') ?? p.getAttributeNS(ITUNES_NAMESPACE, 'key') ?? p.getAttribute('key')
       const begin = p.getAttribute('begin')
-      if (begin && text) {
-        timeMap.set(parseTtmlTime(begin), text)
+      let text = ''
+      if (map.size) {
+        text = (key ? map.get(key) : undefined) ?? map.get(`L${i + 1}`) ?? map.get(`line_${i + 1}`) ?? ''
+      } else if (hasInlineTrans) {
+        text = extractInlineTtmlTranslation(p)
+        if (key && text && !map.has(key)) map.set(key, text)
+        if (text) list.push(text)
+      } else {
+        // Localization-only TTML (e.g. Apple ttmlLocalizations where <p> IS the translation)
+        text = cleanTranslationText(extractPrimaryTtmlText(p))
+        if (key && text && !map.has(key)) map.set(key, text)
+        if (text) list.push(text)
       }
-      if (key && text && !map.has(key)) map.set(key, text)
-      if (text && map.size === 0) list.push(text)
+      if (begin && text) {
+        rawTimeEntries.push({ time: parseTtmlTime(begin), text })
+      }
     }
   } catch (err) {
     console.warn('[lyric] Failed to parse local TTML:', err)
   }
 
-  return { map, timeMap, list }
+  rawTimeEntries.sort((a, b) => a.time - b.time)
+  const timeEntries: TimedTextEntry[] = []
+  for (const entry of rawTimeEntries) {
+    const last = timeEntries[timeEntries.length - 1]
+    if (last && last.time === entry.time) {
+      if (!last.text.split('\n').includes(entry.text)) {
+        last.text = `${last.text}\n${entry.text}`
+      }
+    } else {
+      timeEntries.push({ time: entry.time, text: entry.text })
+    }
+  }
+
+  return { map, timeEntries, list }
+}
+
+interface TtmlInjectionDetails {
+  mergedTtml: string
+  tlyric: string
+  matchedCount: number
+  coverage: number
+  avgErrorMs: number
+  offsetMs: number
+}
+
+const appendTranslationsToTtmlDoc = (
+  doc: Document,
+  pElements: Element[],
+  resolvedByIndex: Map<number, string>,
+  isBorrowed = false,
+): { mergedTtml: string, tlyric: string } => {
+  if (!doc.documentElement.getAttribute('xmlns:itunes')) {
+    doc.documentElement.setAttribute('xmlns:itunes', ITUNES_NAMESPACE)
+  }
+
+  let head: Element | undefined = doc.getElementsByTagName('head')[0]
+  if (!head) {
+    head = doc.createElement('head')
+    doc.documentElement.insertBefore(head, doc.documentElement.firstChild)
+  }
+  let metadata: Element | undefined = doc.getElementsByTagName('metadata')[0]
+  if (!metadata) {
+    metadata = doc.createElement('metadata')
+    head.appendChild(metadata)
+  }
+  let iTunesMeta: Element | undefined = doc.getElementsByTagName('iTunesMetadata')[0]
+  if (!iTunesMeta) {
+    iTunesMeta = doc.createElement('iTunesMetadata')
+    metadata.appendChild(iTunesMeta)
+  }
+  let translationsContainer: Element | undefined = doc.getElementsByTagName('translations')[0]
+  if (!translationsContainer) {
+    translationsContainer = doc.createElement('translations')
+    iTunesMeta.appendChild(translationsContainer)
+  }
+
+  const translationEl = doc.createElement('translation')
+  translationEl.setAttribute('xml:lang', 'zh-Hans')
+  if (isBorrowed) translationEl.setAttribute('data-lx-borrowed', 'true')
+
+  const tlyricLines: Array<{ time: number, text: string }> = []
+  for (let i = 0; i < pElements.length; i++) {
+    const transText = resolvedByIndex.get(i)
+    if (!transText) continue
+    const p = pElements[i]
+    let key = p.getAttributeNS(ITUNES_NAMESPACE, 'key') ?? p.getAttribute('itunes:key') ?? p.getAttribute('key') ?? ''
+    if (!key.trim()) {
+      key = `L${i + 1}`
+      p.setAttribute('itunes:key', key)
+    }
+    const textEl = doc.createElement('text')
+    textEl.setAttribute('for', key)
+    textEl.textContent = transText
+    translationEl.appendChild(textEl)
+
+    const begin = p.getAttribute('begin')
+    if (begin) {
+      tlyricLines.push({ time: parseTtmlTime(begin), text: transText })
+    }
+  }
+
+  if (translationEl.childNodes.length > 0) {
+    translationsContainer.appendChild(translationEl)
+  }
+  tlyricLines.sort((a, b) => a.time - b.time)
+  return {
+    mergedTtml: new XMLSerializer().serializeToString(doc),
+    tlyric: tlyricLines.map(line => `${formatLrcTime(line.time)}${line.text}`).join('\n'),
+  }
+}
+
+const buildMergedTtmlAndTlyricDetailed = (
+  mainTtml: string,
+  localTtml: string,
+  requireCoverageGate: boolean,
+  isBorrowed = false,
+): TtmlInjectionDetails | null => {
+  try {
+    const mainDoc = new DOMParser().parseFromString(mainTtml, 'application/xml')
+    if (mainDoc.querySelector('parsererror')) return null
+
+    const { map: transMap, timeEntries, list: transList } = extractTranslationsFromLocalTtml(localTtml)
+    const pElements = Array.from(mainDoc.getElementsByTagName('p'))
+    if (!pElements.length) return null
+
+    const resolvedByIndex = new Map<number, string>()
+    let keyMatchedCount = 0
+
+    // 1. Exact itunes:key matches first (Apple syllable-lyrics <-> localization share exact keys)
+    for (let i = 0; i < pElements.length; i++) {
+      const p = pElements[i]
+      const key = p.getAttribute('itunes:key') ?? p.getAttributeNS(ITUNES_NAMESPACE, 'key') ?? p.getAttribute('key')
+      if (key && transMap.has(key)) {
+        resolvedByIndex.set(i, transMap.get(key)!)
+        keyMatchedCount++
+      }
+    }
+
+    // 2. Offset-corrected monotonic alignment for remaining timed <p> lines
+    const timedTargets: Array<{ pIndex: number, time: number }> = []
+    for (let i = 0; i < pElements.length; i++) {
+      const p = pElements[i]
+      const begin = p.getAttribute('begin')
+      if (!begin) continue
+      const primaryText = cleanTranslationText(extractPrimaryTtmlText(p))
+      if (!primaryText) continue
+      timedTargets.push({ pIndex: i, time: parseTtmlTime(begin) })
+    }
+    timedTargets.sort((a, b) => a.time - b.time)
+
+    let offsetMs = 0
+    let avgErrorMs = 0
+    const unmatchedTargets = timedTargets.filter(item => !resolvedByIndex.has(item.pIndex))
+    if (unmatchedTargets.length && timeEntries.length) {
+      const targetTimes = unmatchedTargets.map(item => item.time)
+      const donorTimes = timeEntries.map(entry => entry.time)
+      offsetMs = estimateTimeOffset(targetTimes, donorTimes)
+      const aligned = alignMonotonicTimes(targetTimes, donorTimes, offsetMs, ALIGN_TOLERANCE_MS)
+      avgErrorMs = aligned.matchedCount > 0 ? aligned.avgErrorMs : 0
+      for (const [tIdx, dIdx] of aligned.matches.entries()) {
+        resolvedByIndex.set(unmatchedTargets[tIdx].pIndex, timeEntries[dIdx].text)
+      }
+    }
+
+    // 3. Only allow index fallback when line counts match 1:1 (prevents whole-song shift)
+    if (resolvedByIndex.size < pElements.length && transList.length === pElements.length) {
+      for (let i = 0; i < pElements.length; i++) {
+        if (!resolvedByIndex.has(i) && transList[i]) {
+          resolvedByIndex.set(i, transList[i])
+        }
+      }
+    }
+
+    const matchedCount = resolvedByIndex.size
+    const targetCount = timedTargets.length || pElements.length
+    if (!matchedCount) return null
+    if (requireCoverageGate && keyMatchedCount === 0 && !isAlignmentAcceptable(matchedCount, targetCount)) {
+      return null
+    }
+
+    const { mergedTtml, tlyric } = appendTranslationsToTtmlDoc(mainDoc, pElements, resolvedByIndex, isBorrowed)
+    return {
+      mergedTtml,
+      tlyric,
+      matchedCount,
+      coverage: matchedCount / Math.max(1, targetCount),
+      avgErrorMs: keyMatchedCount >= matchedCount ? 0 : avgErrorMs,
+      offsetMs,
+    }
+  } catch (err) {
+    console.warn('[lyric] Failed to merge TTML localizations:', err)
+    return null
+  }
 }
 
 export const buildMergedTtmlAndTlyric = (mainTtml: string, localTtml: string): {
   mergedTtml: string
   tlyric: string
 } => {
+  const result = buildMergedTtmlAndTlyricDetailed(mainTtml, localTtml, false)
+  if (result) {
+    return { mergedTtml: result.mergedTtml, tlyric: result.tlyric }
+  }
+  return { mergedTtml: mainTtml, tlyric: '' }
+}
+
+const injectTlyricIntoTtmlDetailed = (mainTtml: string, tlyric: string): TtmlInjectionDetails | null => {
   try {
-    const mainDoc = new DOMParser().parseFromString(mainTtml, 'application/xml')
-    if (mainDoc.querySelector('parsererror')) {
-      return { mergedTtml: mainTtml, tlyric: convertTtmlToLrc(localTtml) }
-    }
+    if (hasEmbeddedTtmlTranslation(mainTtml)) return null
+    const doc = new DOMParser().parseFromString(mainTtml, 'application/xml')
+    if (doc.querySelector('parsererror')) return null
 
-    const { map: transMap, timeMap, list: transList } = extractTranslationsFromLocalTtml(localTtml)
-    const pElements = Array.from(mainDoc.getElementsByTagName('p'))
-    const tlyricLines: string[] = []
+    const pElements = Array.from(doc.getElementsByTagName('p'))
+    if (!pElements.length) return null
 
-    const findTranslation = (key: string, begin: string | null, index: number): string | null => {
-      if (transMap.has(key)) return transMap.get(key)!
-      if (begin) {
-        const timeMs = parseTtmlTime(begin)
-        if (timeMap.has(timeMs)) return timeMap.get(timeMs)!
-        let bestDist = 600
-        let bestText: string | null = null
-        for (const [t, text] of timeMap.entries()) {
-          const dist = Math.abs(t - timeMs)
-          if (dist < bestDist) {
-            bestDist = dist
-            bestText = text
-          }
-        }
-        if (bestText) return bestText
-      }
-      return transList[index] ?? null
-    }
+    const donorEntries = parseTimedLrcEntries(tlyric, true)
+    if (!donorEntries.length) return null
 
+    const timedTargets: Array<{ pIndex: number, time: number }> = []
     for (let i = 0; i < pElements.length; i++) {
       const p = pElements[i]
-      const key = p.getAttribute('itunes:key') ?? p.getAttributeNS('http://music.apple.com/lyric-ttml-internal', 'key') ?? `line_${i + 1}`
       const begin = p.getAttribute('begin')
-      const transText = findTranslation(key, begin, i)
-      if (begin && transText) {
-        const timeMs = parseTtmlTime(begin)
-        tlyricLines.push(`${formatLrcTime(timeMs)}${transText}`)
-      }
+      if (!begin) continue
+      const primaryText = cleanTranslationText(extractPrimaryTtmlText(p))
+      if (!primaryText) continue
+      timedTargets.push({ pIndex: i, time: parseTtmlTime(begin) })
+    }
+    if (!timedTargets.length) return null
+    timedTargets.sort((a, b) => a.time - b.time)
+
+    const targetTimes = timedTargets.map(item => item.time)
+    const donorTimes = donorEntries.map(entry => entry.time)
+    const offsetMs = estimateTimeOffset(targetTimes, donorTimes)
+    const aligned = alignMonotonicTimes(targetTimes, donorTimes, offsetMs, ALIGN_TOLERANCE_MS)
+    if (!isAlignmentAcceptable(aligned.matchedCount, timedTargets.length)) return null
+
+    const resolvedByIndex = new Map<number, string>()
+    for (const [tIdx, dIdx] of aligned.matches.entries()) {
+      resolvedByIndex.set(timedTargets[tIdx].pIndex, donorEntries[dIdx].text)
     }
 
-    // Merge <translations> into mainDoc <iTunesMetadata>
-    // AMLL TTMLParser uses head.getElementsByTagName('iTunesMetadata') and
-    // getElementsByTagName('translations') / getElementsByTagName('translation') / getElementsByTagName('text')
-    // without XML namespace prefixes on element names.
-    let iTunesMeta: Element | undefined = mainDoc.getElementsByTagName('iTunesMetadata')[0]
-    if (!iTunesMeta) {
-      let metadata: Element | undefined = mainDoc.getElementsByTagName('metadata')[0]
-      if (!metadata) {
-        let head: Element | undefined = mainDoc.getElementsByTagName('head')[0]
-        if (!head) {
-          head = mainDoc.createElement('head')
-          mainDoc.documentElement.insertBefore(head, mainDoc.documentElement.firstChild)
-        }
-        metadata = mainDoc.createElement('metadata')
-        head.appendChild(metadata)
-      }
-      iTunesMeta = mainDoc.createElement('iTunesMetadata')
-      metadata.appendChild(iTunesMeta)
+    const { mergedTtml, tlyric: alignedTlyric } = appendTranslationsToTtmlDoc(doc, pElements, resolvedByIndex, true)
+    return {
+      mergedTtml,
+      tlyric: alignedTlyric,
+      matchedCount: aligned.matchedCount,
+      coverage: aligned.matchedCount / timedTargets.length,
+      avgErrorMs: aligned.avgErrorMs,
+      offsetMs,
     }
-
-    let translationsContainer: Element | undefined = iTunesMeta.getElementsByTagName('translations')[0]
-    if (!translationsContainer) {
-      translationsContainer = mainDoc.createElement('translations')
-      iTunesMeta.appendChild(translationsContainer)
-    }
-
-    const translationEl = mainDoc.createElement('translation')
-    translationEl.setAttribute('xml:lang', 'zh-Hans')
-
-    const ITUNES_NS = 'http://music.apple.com/lyric-ttml-internal'
-    for (let i = 0; i < pElements.length; i++) {
-      const p = pElements[i]
-      let key = p.getAttribute('itunes:key') ?? p.getAttributeNS(ITUNES_NS, 'key')
-      if (!key) {
-        key = `line_${i + 1}`
-        p.setAttribute('itunes:key', key)
-      }
-      const begin = p.getAttribute('begin')
-      const transText = findTranslation(key, begin, i)
-      if (transText) {
-        const textEl = mainDoc.createElement('text')
-        textEl.setAttribute('for', key)
-        textEl.textContent = transText
-        translationEl.appendChild(textEl)
-      }
-    }
-    translationsContainer.appendChild(translationEl)
-
-    const mergedTtml = new XMLSerializer().serializeToString(mainDoc)
-    const tlyric = tlyricLines.join('\n')
-    return { mergedTtml, tlyric }
-  } catch (err) {
-    console.warn('[lyric] Failed to merge TTML localizations:', err)
-    return { mergedTtml: mainTtml, tlyric: convertTtmlToLrc(localTtml) }
+  } catch {
+    return null
   }
 }
 
 export const injectTlyricIntoTtml = (mainTtml: string, tlyric: string): string => {
-  try {
-    const doc = new DOMParser().parseFromString(mainTtml, 'application/xml')
-    if (doc.querySelector('parsererror')) return mainTtml
+  return injectTlyricIntoTtmlDetailed(mainTtml, tlyric)?.mergedTtml ?? mainTtml
+}
 
-    // If it already has translations, don't overwrite
-    if (doc.getElementsByTagName('translation').length > 0) return mainTtml
+const alignTlyricToLrcDetailed = (
+  mainLrc: string,
+  donorTlyric: string,
+): { tlyric: string, matchedCount: number, coverage: number, avgErrorMs: number } | null => {
+  const targetEntries = parseTimedLrcEntries(mainLrc, true)
+  const donorEntries = parseTimedLrcEntries(donorTlyric, true)
+  if (!targetEntries.length || !donorEntries.length) return null
 
-    const pElements = Array.from(doc.getElementsByTagName('p'))
-    if (!pElements.length) return mainTtml
+  const targetTimes = targetEntries.map(entry => entry.time)
+  const donorTimes = donorEntries.map(entry => entry.time)
+  const offsetMs = estimateTimeOffset(targetTimes, donorTimes)
+  const aligned = alignMonotonicTimes(targetTimes, donorTimes, offsetMs, ALIGN_TOLERANCE_MS)
+  if (!isAlignmentAcceptable(aligned.matchedCount, targetEntries.length)) return null
 
-    const tlyricLines: Array<{ time: number, text: string }> = []
-    for (const rawLine of tlyric.split(/\r\n|\n|\r/)) {
-      const line = rawLine.trim()
-      if (!line) continue
-      const match = line.match(/^\[(\d{1,3}:\d{1,2}(?:[.,]\d{1,3})?)\](.*)$/)
-      if (match) {
-        const time = parseTtmlTime(match[1])
-        const text = match[2].trim()
-        if (text) tlyricLines.push({ time, text })
-      }
-    }
-    if (!tlyricLines.length) return mainTtml
-
-    const ITUNES_NAMESPACE = 'http://music.apple.com/lyric-ttml-internal'
-    if (!doc.documentElement.getAttribute('xmlns:itunes')) {
-      doc.documentElement.setAttribute('xmlns:itunes', ITUNES_NAMESPACE)
-    }
-
-    let head = doc.getElementsByTagName('head')[0]
-    if (!head) {
-      head = doc.createElement('head')
-      doc.documentElement.insertBefore(head, doc.documentElement.firstChild)
-    }
-    let metadata: any = doc.getElementsByTagName('metadata')[0]
-    if (!metadata) {
-      metadata = doc.createElement('metadata')
-      head.appendChild(metadata)
-    }
-    let iTunesMeta: any = doc.getElementsByTagName('iTunesMetadata')[0]
-    if (!iTunesMeta) {
-      iTunesMeta = doc.createElement('iTunesMetadata')
-      metadata.appendChild(iTunesMeta)
-    }
-    let translationsContainer: any = doc.getElementsByTagName('translations')[0]
-    if (!translationsContainer) {
-      translationsContainer = doc.createElement('translations')
-      iTunesMeta.appendChild(translationsContainer)
-    }
-
-    const translationEl = doc.createElement('translation')
-    translationEl.setAttribute('xml:lang', 'zh-Hans')
-
-    const usedIndices = new Set<number>()
-
-    for (let i = 0; i < pElements.length; i++) {
-      const p = pElements[i]
-      let key = p.getAttributeNS(ITUNES_NAMESPACE, 'key') ?? p.getAttribute('itunes:key') ?? p.getAttribute('key') ?? ''
-      if (!key.trim()) {
-        key = `L${i + 1}`
-        p.setAttribute('itunes:key', key)
-      }
-      const begin = p.getAttribute('begin')
-      const pTime = begin ? parseTtmlTime(begin) : null
-
-      let bestText: string | null = null
-      if (pTime != null) {
-        let bestDist = 2000
-        let bestIdx = -1
-        for (let j = 0; j < tlyricLines.length; j++) {
-          if (usedIndices.has(j)) continue
-          const dist = Math.abs(tlyricLines[j].time - pTime)
-          if (dist < bestDist) {
-            bestDist = dist
-            bestIdx = j
-          }
-        }
-        if (bestIdx >= 0) {
-          bestText = tlyricLines[bestIdx].text
-          usedIndices.add(bestIdx)
-        }
-      }
-
-      if (bestText) {
-        const textEl = doc.createElement('text')
-        textEl.setAttribute('for', key)
-        textEl.textContent = bestText
-        translationEl.appendChild(textEl)
-      }
-    }
-
-    if (translationEl.childNodes.length > 0) {
-      translationsContainer.appendChild(translationEl)
-      return new XMLSerializer().serializeToString(doc)
-    }
-    return mainTtml
-  } catch {
-    return mainTtml
+  const lines: string[] = []
+  for (let i = 0; i < targetEntries.length; i++) {
+    const donorIdx = aligned.matches.get(i)
+    if (donorIdx == null) continue
+    lines.push(`${formatLrcTime(targetEntries[i].time)}${donorEntries[donorIdx].text}`)
+  }
+  if (!lines.length) return null
+  return {
+    tlyric: lines.join('\n'),
+    matchedCount: aligned.matchedCount,
+    coverage: aligned.matchedCount / targetEntries.length,
+    avgErrorMs: aligned.avgErrorMs,
   }
 }
 
 export const getTranslationFromLyric = (lyricInfo?: Partial<LX.Music.LyricInfo | LX.Player.LyricInfo> | null): string | null => {
   if (!lyricInfo) return null
   if (lyricInfo.tlyric?.trim()) return lyricInfo.tlyric.trim()
-  if (lyricInfo.ttml && /<translation[\s>]/i.test(lyricInfo.ttml)) {
+  if (lyricInfo.ttml && hasEmbeddedTtmlTranslation(lyricInfo.ttml)) {
     return extractTlyricFromEmbeddedTtml(lyricInfo.ttml) || null
   }
   return null
+}
+
+export interface TranslationBorrowResult {
+  lyric: LX.Music.LyricInfo
+  matchedCount: number
+  coverage: number
+  avgErrorMs: number
+}
+
+export const borrowTranslationFromLyric = (
+  target: LX.Music.LyricInfo,
+  donor?: Partial<LX.Music.LyricInfo | LX.Player.LyricInfo> | null,
+): TranslationBorrowResult | null => {
+  if (!donor || hasLyricTranslation(target)) return null
+
+  if (target.ttml?.trim()) {
+    if (donor.ttml && hasEmbeddedTtmlTranslation(donor.ttml)) {
+      const merged = buildMergedTtmlAndTlyricDetailed(target.ttml, donor.ttml, true, true)
+      if (merged) {
+        return {
+          lyric: {
+            ...target,
+            ttml: merged.mergedTtml,
+            tlyric: merged.tlyric,
+          },
+          matchedCount: merged.matchedCount,
+          coverage: merged.coverage,
+          avgErrorMs: merged.avgErrorMs,
+        }
+      }
+    }
+    const trans = getTranslationFromLyric(donor)
+    if (!trans) return null
+    const injected = injectTlyricIntoTtmlDetailed(target.ttml, trans)
+    if (!injected) return null
+    return {
+      lyric: {
+        ...target,
+        ttml: injected.mergedTtml,
+        tlyric: injected.tlyric,
+      },
+      matchedCount: injected.matchedCount,
+      coverage: injected.coverage,
+      avgErrorMs: injected.avgErrorMs,
+    }
+  }
+
+  const trans = getTranslationFromLyric(donor)
+  if (!trans) return null
+  const mainLrc = target.lxlyric?.trim() ? target.lxlyric : target.lyric
+  if (!mainLrc.trim()) return null
+  const aligned = alignTlyricToLrcDetailed(mainLrc, trans)
+  if (!aligned) return null
+  return {
+    lyric: {
+      ...target,
+      tlyric: aligned.tlyric,
+    },
+    matchedCount: aligned.matchedCount,
+    coverage: aligned.coverage,
+    avgErrorMs: aligned.avgErrorMs,
+  }
 }
 
 const MAX_APPLE_SONG_CATALOG_CACHE = 600
@@ -1321,7 +1730,7 @@ const appleProvider: LyricProvider = {
         const merged = buildMergedTtmlAndTlyric(mainTtml, localTtml)
         finalTtml = merged.mergedTtml
         tlyric = merged.tlyric || null
-      } else if (/<translation[\s>]/i.test(finalTtml)) {
+      } else if (hasEmbeddedTtmlTranslation(finalTtml)) {
         tlyric = extractTlyricFromEmbeddedTtml(finalTtml) || null
       }
       return {
@@ -1338,7 +1747,7 @@ const appleProvider: LyricProvider = {
     ): string | null => {
       if (localTtml) return localTtml
       if (lyricsResult?.localTtml) return lyricsResult.localTtml
-      if (lyricsResult?.ttml && /<translations[\s>]|<translation[\s>]/i.test(lyricsResult.ttml)) {
+      if (lyricsResult?.ttml && (/<translations[\s>]/i.test(lyricsResult.ttml) || hasEmbeddedTtmlTranslation(lyricsResult.ttml))) {
         return lyricsResult.ttml
       }
       return null
@@ -1349,7 +1758,7 @@ const appleProvider: LyricProvider = {
 
     const syllableResult = await syllablePromise
     if (syllableResult?.ttml) {
-      const hasEmbeddedTranslation = Boolean(syllableResult.localTtml) || /<translations[\s>]|<translation[\s>]/i.test(syllableResult.ttml)
+      const hasEmbeddedTranslation = Boolean(syllableResult.localTtml) || /<translations[\s>]/i.test(syllableResult.ttml) || hasEmbeddedTtmlTranslation(syllableResult.ttml)
       let localTtml = syllableResult.localTtml ?? null
       if (!hasEmbeddedTranslation && appSetting['lyric.autoMatchTranslation']) {
         // Give /lyrics a short 180ms head start to lend a translation, but
@@ -1855,15 +2264,8 @@ const fetchCandidateLyric = async(
     }
 
     if (appSetting['lyric.autoMatchTranslation'] && bestCandidateLyric && !hasLyricTranslation(bestCandidateLyric) && fallbackTransLyric) {
-      let ttml = bestCandidateLyric.ttml
-      if (ttml) {
-        ttml = injectTlyricIntoTtml(ttml, fallbackTransLyric)
-      }
-      bestCandidateLyric = {
-        ...bestCandidateLyric,
-        ttml,
-        tlyric: fallbackTransLyric,
-      }
+      const borrowed = borrowTranslationFromLyric(bestCandidateLyric, { lyric: '', tlyric: fallbackTransLyric })
+      if (borrowed) bestCandidateLyric = borrowed.lyric
     }
     return bestCandidateLyric
   } catch (error) {
@@ -1874,7 +2276,7 @@ const fetchCandidateLyric = async(
 
 export const hasLyricTranslation = (lyricInfo?: Partial<LX.Music.LyricInfo | LX.Player.LyricInfo> | null) => {
   if (lyricInfo?.tlyric?.trim()) return true
-  if (lyricInfo?.ttml && /<translation[\s>]/i.test(lyricInfo.ttml)) return true
+  if (hasEmbeddedTtmlTranslation(lyricInfo?.ttml)) return true
   return false
 }
 
@@ -1884,6 +2286,29 @@ export const getLyricQualityTier = (lyricInfo?: Partial<LX.Music.LyricInfo | LX.
   if (hasLineSyncedLyric(lyricInfo)) return 2
   if (hasAnyLyric(lyricInfo)) return 1
   return 0
+}
+
+export const getProviderMaxRank = (provider?: LX.Music.LyricProviderId | string | null): number => {
+  switch (provider) {
+    case 'local':
+      return 1000
+    case 'amll':
+      return 960
+    case 'apple':
+      return 860
+    case 'tx':
+      return 764
+    case 'wy':
+      return 760
+    case 'kg':
+      return 663
+    case 'kw':
+      return 662
+    case 'mg':
+      return 661
+    default:
+      return 660
+  }
 }
 
 export const getLyricRank = (lyric?: Partial<LX.Music.LyricInfo | LX.Player.LyricInfo> | null): number => {
@@ -1896,49 +2321,27 @@ export const getLyricRank = (lyric?: Partial<LX.Music.LyricInfo | LX.Player.Lyri
   // Level 0: User imported local file
   if (provider === 'local') return 1000
 
-  // Level 1: AMLL TTML DB
-  if (provider === 'amll') {
-    if (isWord) return isTrans ? 960 : 950
-    return isTrans ? 910 : 900
-  }
-
-  // Level 2: Apple Music word synced (regardless of translation, higher than any domestic source)
-  if (provider === 'apple' && isWord) {
-    return isTrans ? 810 : 800
-  }
-
-  // Domestic mainstream (tx = QQ Music, wy = NetEase Cloud Music)
-  if (provider === 'tx' || provider === 'wy') {
-    const subPriority = provider === 'tx' ? 4 : 0
-    // Level 3: QQ / NetEase word synced with translation
-    if (isWord && isTrans) return 700 + subPriority
-    // Level 5: QQ / NetEase word synced without translation
-    if (isWord && !isTrans) return 500 + subPriority
-    // Level 6: QQ / NetEase line synced with translation (beats AM untranslated line)
-    if (isLine && isTrans) return 400 + subPriority
-    // Level 8: QQ / NetEase line synced without translation
-    if (isLine && !isTrans) return 200 + subPriority
-  }
-
-  // Apple Music line synced
-  if (provider === 'apple' && isLine) {
-    // Level 4: Apple Music line synced with translation (beats QQ untranslated word)
-    if (isTrans) return 600
-    // Level 7: Apple Music line synced without translation (beats domestic untranslated line)
-    return 300
-  }
-
-  // Level 9: Secondary domestic providers (kg, kw, mg)
-  const secIndex = ['kg', 'kw', 'mg'].indexOf(provider)
-  const secSub = secIndex >= 0 ? 3 - secIndex : 0
+  // Tier 3: word-synced (always beats every line-synced lyric)
   if (isWord) {
-    return (isTrans ? 180 : 150) + secSub
-  }
-  if (isLine) {
-    return (isTrans ? 140 : 120) + secSub
+    if (provider === 'amll') return isTrans ? 960 : 920
+    if (provider === 'apple') return isTrans ? 860 : 820
+    if (provider === 'tx' || provider === 'wy') return (isTrans ? 760 : 720) + (provider === 'tx' ? 4 : 0)
+    const secIndex = ['kg', 'kw', 'mg'].indexOf(provider)
+    const secSub = secIndex >= 0 ? 3 - secIndex : 0
+    return (isTrans ? 660 : 620) + secSub
   }
 
-  // Level 10: Untimed lyrics
+  // Tier 2: line-synced (translated always beats untranslated)
+  if (isLine) {
+    if (provider === 'amll') return isTrans ? 560 : 360
+    if (provider === 'apple') return isTrans ? 540 : 340
+    if (provider === 'tx' || provider === 'wy') return (isTrans ? 520 : 320) + (provider === 'tx' ? 4 : 0)
+    const secIndex = ['kg', 'kw', 'mg'].indexOf(provider)
+    const secSub = secIndex >= 0 ? 3 - secIndex : 0
+    return (isTrans ? 460 : 260) + secSub
+  }
+
+  // Tier 1: untimed text-only lyrics
   return 50
 }
 
@@ -1950,7 +2353,7 @@ export const isLyricBetter = (incoming: LX.Music.LyricInfo, cached: LX.Music.Lyr
 // the concurrent stage candidates so we can borrow a translation before the
 // single final commit instead of emitting twice.
 const BACKGROUND_TRANSLATION_WAIT_MS = 800
-const INTERACTIVE_TRANSLATION_WAIT_CAP_MS = 150
+const INTERACTIVE_TRANSLATION_WAIT_CAP_MS = 450
 
 export interface AutomaticLyricOptions {
   /** Interactive budget from call start; omit for background prefetch. */
@@ -1960,6 +2363,12 @@ export interface AutomaticLyricOptions {
   requestTimeoutMs?: number
   /** Late higher-priority results are cache-only; never update current UI. */
   onLateHigherPriorityLyric?: (lyric: LX.Music.LyricInfo) => void
+  /** Called whenever a provider actually started and settled in this run. */
+  onProviderSettled?: (providerId: SearchableProviderId) => void
+  /** Stage 1 must strictly exceed this rank to skip Stage 2 fallback (defaults to 50, i.e. timed lyrics). */
+  minRankToSkipStage2?: number
+  /** Existing cached lyric that can compete and be enriched with translations from fetched donors. */
+  seedLyric?: LX.Music.LyricInfo | LX.Player.LyricInfo | null
   /** Manual refresh bypasses the AMLL circuit breaker. */
   bypassAmllBreaker?: boolean
 }
@@ -1999,98 +2408,145 @@ export const getAutomaticLyric = async(
       if (lyric && hasAnyLyric(lyric)) candidateMap.set(providerId, lyric)
     }).catch(() => {}).finally(() => {
       settledProviders.add(providerId)
+      options.onProviderSettled?.(providerId)
     })
     pendingMap.set(providerId, pending)
+  }
+
+  const seedLyric: LX.Music.LyricInfo | null = options.seedLyric && hasAnyLyric(options.seedLyric)
+    ? {
+        lyric: options.seedLyric.lyric ?? '',
+        tlyric: options.seedLyric.tlyric ?? null,
+        rlyric: options.seedLyric.rlyric ?? null,
+        lxlyric: options.seedLyric.lxlyric ?? null,
+        ttml: options.seedLyric.ttml ?? null,
+        provider: options.seedLyric.provider,
+      }
+    : null
+
+  const isBetterBorrow = (incoming: TranslationBorrowResult, current: TranslationBorrowResult): boolean => {
+    if (incoming.coverage > current.coverage + 0.05) return true
+    if (current.coverage > incoming.coverage + 0.05) return false
+    return incoming.avgErrorMs < current.avgErrorMs
   }
 
   const tryBorrowTranslation = (target: LX.Music.LyricInfo): LX.Music.LyricInfo => {
     if (!appSetting['lyric.autoMatchTranslation']) return target
     if (hasLyricTranslation(target)) return target
+    let bestBorrow: TranslationBorrowResult | null = null
     for (const pId of orderedProviders) {
+      if (pId === target.provider) continue
       const other = candidateMap.get(pId)
       if (!other) continue
-      const trans = getTranslationFromLyric(other)
-      if (trans) {
-        let ttml = target.ttml
-        if (ttml) {
-          if (other.ttml && /<translation[\s>]/i.test(other.ttml)) {
-            ttml = buildMergedTtmlAndTlyric(ttml, other.ttml).mergedTtml
-          } else {
-            ttml = injectTlyricIntoTtml(ttml, trans)
-          }
-        }
-        return {
-          ...target,
-          ttml,
-          tlyric: trans,
-        }
+      const borrowed = borrowTranslationFromLyric(target, other)
+      if (!borrowed) continue
+      if (!bestBorrow || isBetterBorrow(borrowed, bestBorrow)) {
+        bestBorrow = borrowed
       }
     }
-    return target
+    return bestBorrow ? bestBorrow.lyric : target
   }
 
-  const waitForPending = async(pending: Array<Promise<void>>, waitMs: number) => {
-    if (!pending.length || waitMs <= 0) return
-    let timer: ReturnType<typeof setTimeout> | null = null
-    try {
-      await Promise.race([
-        Promise.all(pending),
-        new Promise<void>(resolve => {
-          timer = setTimeout(resolve, waitMs)
-        }),
-      ])
-    } finally {
-      if (timer) clearTimeout(timer)
+  // Only word-synced lyrics may borrow a translation before ranking, so a
+  // line-only untranslated source (e.g. Apple) can never preempt a natively
+  // translated line-synced/word-synced source (e.g. TX/WY).
+  const evaluateCandidate = (raw: LX.Music.LyricInfo): LX.Music.LyricInfo => {
+    if (hasWordSyncedLyric(raw) && appSetting['lyric.autoMatchTranslation'] && !hasLyricTranslation(raw)) {
+      return tryBorrowTranslation(raw)
     }
+    return raw
   }
 
-  const finalize = async(target: LX.Music.LyricInfo, stageProviders: SearchableProviderId[]) => {
-    if (!appSetting['lyric.autoMatchTranslation'] || hasLyricTranslation(target)) return target
-    let hasCandidateTranslation = false
+  const pickBestCandidate = (pool: SearchableProviderId[]): { provider: SearchableProviderId | null, lyric: LX.Music.LyricInfo, rank: number } | null => {
+    let best: { provider: SearchableProviderId | null, lyric: LX.Music.LyricInfo, rank: number } | null = null
+    if (seedLyric) {
+      const evaluatedSeed = evaluateCandidate(seedLyric)
+      best = { provider: null, lyric: evaluatedSeed, rank: getLyricRank(evaluatedSeed) }
+    }
+    for (const providerId of pool) {
+      const raw = candidateMap.get(providerId)
+      if (!raw || !hasAnyLyric(raw)) continue
+      const evaluated = evaluateCandidate(raw)
+      const rank = getLyricRank(evaluated)
+      if (!best || rank > best.rank) best = { provider: providerId, lyric: evaluated, rank }
+    }
+    return best
+  }
+
+  const waitForTranslationDonor = async(
+    target: LX.Music.LyricInfo,
+    stageProviders: SearchableProviderId[],
+    waitMs: number,
+  ) => {
+    if (waitMs <= 0) return
+    const monitored: SearchableProviderId[] = []
+    for (const providerId of stageProviders) {
+      if (providerId === target.provider) continue
+      const existing = candidateMap.get(providerId)
+      if (existing && borrowTranslationFromLyric(target, existing)) return
+      if (settledProviders.has(providerId)) continue
+      if (!pendingMap.has(providerId)) continue
+      monitored.push(providerId)
+    }
+    if (!monitored.length) return
+    await new Promise<void>(resolve => {
+      let done = false
+      let remaining = monitored.length
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const finish = () => {
+        if (done) return
+        done = true
+        if (timer) clearTimeout(timer)
+        resolve()
+      }
+      for (const providerId of monitored) {
+        const pending = pendingMap.get(providerId)
+        if (!pending) {
+          remaining--
+          continue
+        }
+        void pending.then(() => {
+          if (done) return
+          const lyric = candidateMap.get(providerId)
+          if (lyric && borrowTranslationFromLyric(target, lyric)) {
+            finish()
+            return
+          }
+          remaining--
+          if (remaining <= 0) finish()
+        })
+      }
+      if (remaining <= 0) {
+        finish()
+        return
+      }
+      timer = setTimeout(finish, waitMs)
+    })
+  }
+
+  const finalize = async(target: LX.Music.LyricInfo, stageProviders: SearchableProviderId[]): Promise<LX.Music.LyricInfo> => {
+    // Only word-synced lyrics borrow cross-source translations so a line-only
+    // source never gets patched with an untimed/misaligned translation and
+    // outranks a natively aligned line+translation source.
+    if (!appSetting['lyric.autoMatchTranslation'] || !hasWordSyncedLyric(target) || hasLyricTranslation(target)) {
+      return target
+    }
+    let hasValidDonor = false
     for (const providerId of orderedProviders) {
+      if (providerId === target.provider) continue
       const other = candidateMap.get(providerId)
-      if (other && getTranslationFromLyric(other)) {
-        hasCandidateTranslation = true
+      if (other && borrowTranslationFromLyric(target, other)) {
+        hasValidDonor = true
         break
       }
     }
-    if (!hasCandidateTranslation) {
-      const pending: Array<Promise<void>> = []
-      for (const providerId of stageProviders) {
-        const promise = pendingMap.get(providerId)
-        if (promise) pending.push(promise)
-      }
+    if (!hasValidDonor) {
       const waitMs = deadlineAt == null
         ? BACKGROUND_TRANSLATION_WAIT_MS
         : Math.min(INTERACTIVE_TRANSLATION_WAIT_CAP_MS, Math.max(0, deadlineAt - Date.now()))
-      if (pending.length && waitMs > 0) await waitForPending(pending, waitMs)
+      await waitForTranslationDonor(target, stageProviders, waitMs)
     }
     return tryBorrowTranslation(target)
-  }
-
-  const awaitPendingUntilDeadline = async(
-    pending: Promise<void>,
-    deadline: number | null,
-  ): Promise<'resolved' | 'deadline'> => {
-    if (deadline == null) {
-      await pending
-      return 'resolved'
-    }
-    const remaining = deadline - Date.now()
-    if (remaining <= 0) return 'deadline'
-    let timer: ReturnType<typeof setTimeout> | null = null
-    try {
-      return await Promise.race([
-        pending.then(() => 'resolved' as const),
-        new Promise<'deadline'>(resolve => {
-          timer = setTimeout(() => {
-            resolve('deadline')
-          }, remaining)
-        }),
-      ])
-    } finally {
-      if (timer) clearTimeout(timer)
-    }
   }
 
   const waitForFirstValid = async(
@@ -2123,79 +2579,150 @@ export const getAutomaticLyric = async(
     })
   }
 
-  const waitForGraceProviders = async(
-    graceProviders: SearchableProviderId[],
-    graceDeadline: number,
-  ): Promise<{ provider: SearchableProviderId, lyric: LX.Music.LyricInfo } | null> => {
-    if (!graceProviders.length) return null
-    const remainingMs = graceDeadline - Date.now()
-    if (remainingMs <= 0) return null
-    return new Promise(resolve => {
-      let settled = false
-      let remaining = 0
+  const getMaxPendingRank = (pool: SearchableProviderId[]): number => {
+    let max = 0
+    for (const providerId of pool) {
+      if (!pendingMap.has(providerId) || settledProviders.has(providerId)) continue
+      max = Math.max(max, getProviderMaxRank(providerId))
+    }
+    return max
+  }
+
+  const isStageDecided = (pool: SearchableProviderId[]): boolean => {
+    const maxPendingRank = getMaxPendingRank(pool)
+    if (maxPendingRank <= 0) return true
+    const best = pickBestCandidate(pool)
+    return Boolean(best && best.rank >= maxPendingRank)
+  }
+
+  const waitForStageDecision = async(
+    pool: SearchableProviderId[],
+    deadline: number | null,
+  ): Promise<boolean> => {
+    if (!pool.length) return false
+    if (isStageDecided(pool)) return false
+    return new Promise<boolean>(resolve => {
+      let done = false
       let timer: ReturnType<typeof setTimeout> | null = null
-      const finish = (value: { provider: SearchableProviderId, lyric: LX.Music.LyricInfo } | null) => {
-        if (settled) return
-        settled = true
+      const finish = (timedOut: boolean) => {
+        if (done) return
+        done = true
         if (timer) clearTimeout(timer)
-        resolve(value)
+        resolve(timedOut)
       }
-      for (const providerId of graceProviders) {
+      const check = () => {
+        if (done) return
+        if (isStageDecided(pool)) {
+          finish(false)
+          return
+        }
+        if (deadline != null && Date.now() >= deadline) finish(true)
+      }
+      for (const providerId of pool) {
         const pending = pendingMap.get(providerId)
         if (!pending) continue
-        remaining++
-        void pending.then(() => {
-          if (settled) return
-          const lyric = candidateMap.get(providerId)
-          if (lyric && hasAnyLyric(lyric)) {
-            finish({ provider: providerId, lyric })
-            return
-          }
-          remaining--
-          if (remaining <= 0) finish(null)
-        })
+        void pending.then(check)
       }
-      if (settled) return
-      if (remaining === 0) {
-        finish(null)
-        return
-      }
-      timer = setTimeout(() => {
-        finish(null)
-      }, Math.max(0, graceDeadline - Date.now()))
+      if (deadline != null) timer = setTimeout(() => { finish(true) }, Math.max(0, deadline - Date.now()))
+      check()
     })
   }
 
-  const watchLateHigherPriorityLyrics = (
-    selectedProvider: SearchableProviderId,
+  const waitForBetterGrace = async(
+    graceProviders: SearchableProviderId[],
+    stageProviders: SearchableProviderId[],
+    currentRank: number,
+    graceDeadline: number,
+  ): Promise<void> => {
+    if (!graceProviders.length) return
+    const remainingMs = graceDeadline - Date.now()
+    if (remainingMs <= 0) return
+    await new Promise<void>(resolve => {
+      let done = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const finish = () => {
+        if (done) return
+        done = true
+        if (timer) clearTimeout(timer)
+        resolve()
+      }
+      const check = () => {
+        if (done) return
+        const cand = pickBestCandidate(stageProviders)
+        if (
+          cand &&
+          cand.rank > currentRank &&
+          hasWordSyncedLyric(cand.lyric) &&
+          cand.rank >= getMaxPendingRank(stageProviders)
+        ) {
+          finish()
+          return
+        }
+        if (graceProviders.every(providerId => settledProviders.has(providerId))) finish()
+      }
+      for (const providerId of graceProviders) {
+        const pending = pendingMap.get(providerId)
+        if (pending) void pending.then(check)
+      }
+      timer = setTimeout(finish, remainingMs)
+      check()
+    })
+  }
+
+  const watchLateBetterLyrics = (
+    committed: LX.Music.LyricInfo,
     stageProviders: SearchableProviderId[],
   ) => {
     const callback = options.onLateHigherPriorityLyric
     if (!callback) return
-    const selectedOrder = lyricProviderPriority.indexOf(selectedProvider)
-    if (selectedOrder < 0) return
+    let bestCommitted = committed
+    let bestCommittedRank = getLyricRank(committed)
     for (const providerId of stageProviders) {
-      const order = lyricProviderPriority.indexOf(providerId)
-      if (order < 0 || order >= selectedOrder) continue
-      if (candidateMap.has(providerId)) continue
+      if (!pendingMap.has(providerId) || settledProviders.has(providerId)) continue
       const pending = pendingMap.get(providerId)
       if (!pending) continue
       void pending.then(() => {
-        const lyric = candidateMap.get(providerId)
-        if (!lyric || !hasAnyLyric(lyric)) return
-        try {
-          callback(lyric)
-        } catch (error) {
-          console.warn('[lyric] late higher priority lyric callback failed', error)
+        const late = candidateMap.get(providerId)
+        if (!late || !hasAnyLyric(late)) return
+        const evaluated = evaluateCandidate(late)
+        const evaluatedRank = getLyricRank(evaluated)
+        if (evaluatedRank > bestCommittedRank) {
+          bestCommitted = evaluated
+          bestCommittedRank = evaluatedRank
+          try {
+            callback(evaluated)
+          } catch (error) {
+            console.warn('[lyric] late better lyric callback failed', error)
+          }
+          return
+        }
+        if (
+          appSetting['lyric.autoMatchTranslation'] &&
+          hasWordSyncedLyric(bestCommitted) &&
+          !hasLyricTranslation(bestCommitted) &&
+          getTranslationFromLyric(late)
+        ) {
+          const enriched = tryBorrowTranslation(bestCommitted)
+          const enrichedRank = getLyricRank(enriched)
+          if (enrichedRank > bestCommittedRank) {
+            bestCommitted = enriched
+            bestCommittedRank = enrichedRank
+            try {
+              callback(enriched)
+            } catch (error) {
+              console.warn('[lyric] late translation enrichment callback failed', error)
+            }
+          }
         }
       })
     }
   }
 
-  // Concurrent fetching inside each stage, but selection always follows
-  // lyricProviderPriority order. The single returned result is committed once;
-  // higher-priority sources that finish after the deadline only notify the
-  // silent cache callback and never overwrite the current UI.
+  // Concurrent fetching inside each stage, ranked selection follows the unified
+  // getLyricRank ladder with an upper-bound early exit so top-tier providers
+  // never pay extra latency. The single returned result is committed once;
+  // late better results only notify the silent cache callback and never
+  // overwrite the current UI.
   const nativeSource = query.musicInfo?.source as SearchableProviderId | undefined
   const primarySet = new Set<SearchableProviderId>(['amll', 'apple', 'tx', 'wy'])
   if (nativeSource && searchableProviderIds.includes(nativeSource)) {
@@ -2208,93 +2735,52 @@ export const getAutomaticLyric = async(
   if (stage1Providers.length) {
     for (const providerId of stage1Providers) startProvider(providerId)
 
-    let selectedLyric: LX.Music.LyricInfo | null = null
-    let selectedProvider: SearchableProviderId | null = null
-    let timedOut = false
-
-    for (const providerId of stage1Providers) {
-      if (deadlineAt != null && Date.now() >= deadlineAt) {
-        timedOut = true
-        break
-      }
-      const pending = pendingMap.get(providerId)
-      if (!pending) continue
-      const status = await awaitPendingUntilDeadline(pending, deadlineAt)
-      if (status === 'deadline') {
-        timedOut = true
-        break
-      }
-      const lyric = candidateMap.get(providerId)
-      if (lyric && hasAnyLyric(lyric)) {
-        selectedLyric = lyric
-        selectedProvider = providerId
-        break
-      }
-    }
-
-    if (selectedLyric && selectedProvider) {
-      return finalize(selectedLyric, stage1Providers)
-    }
+    const timedOut = await waitForStageDecision(stage1Providers, deadlineAt)
+    let best = pickBestCandidate(stage1Providers)
 
     if (timedOut) {
-      // Deadline reached: immediately use the best ready stage-1 candidate.
-      for (const providerId of stage1Providers) {
-        const lyric = candidateMap.get(providerId)
-        if (lyric && hasAnyLyric(lyric)) {
-          selectedLyric = lyric
-          selectedProvider = providerId
-          break
+      // Line-synced (or untimed) winner at the deadline: allow a short grace
+      // window for any pending provider that can still beat it (word-synced).
+      if (best && getLyricQualityTier(best.lyric) <= 2 && graceDeadlineAt != null && graceDeadlineAt > Date.now()) {
+        const bestRank = best.rank
+        const graceProviders = stage1Providers.filter(providerId =>
+          pendingMap.has(providerId) &&
+          !settledProviders.has(providerId) &&
+          getProviderMaxRank(providerId) > bestRank,
+        )
+        if (graceProviders.length) {
+          await waitForBetterGrace(graceProviders, stage1Providers, bestRank, graceDeadlineAt)
+          best = pickBestCandidate(stage1Providers) ?? best
         }
       }
-      if (selectedLyric && selectedProvider) {
-        const bestReadyLyric = selectedLyric
-        const bestReadyProvider = selectedProvider
-        let graceProviders: SearchableProviderId[] = []
-        if (
-          getLyricQualityTier(bestReadyLyric) <= 2 &&
-          graceDeadlineAt != null &&
-          deadlineAt != null &&
-          graceDeadlineAt > deadlineAt
-        ) {
-          const bestOrder = lyricProviderPriority.indexOf(bestReadyProvider)
-          graceProviders = stage1Providers.filter(providerId => {
-            if (providerId != 'amll' && providerId != 'apple') return false
-            const order = lyricProviderPriority.indexOf(providerId)
-            if (order < 0 || (bestOrder >= 0 && order >= bestOrder)) return false
-            return pendingMap.has(providerId) && !settledProviders.has(providerId)
-          })
+      if (!best) {
+        // Nothing returned before the deadline: wait for the first valid
+        // stage-1 source (single return, no empty error).
+        const firstValid = await waitForFirstValid(stage1Providers)
+        if (firstValid) {
+          const evaluated = evaluateCandidate(firstValid.lyric)
+          best = { provider: firstValid.provider, lyric: evaluated, rank: getLyricRank(evaluated) }
         }
-        if (graceProviders.length && graceDeadlineAt != null) {
-          const graceResult = await waitForGraceProviders(graceProviders, graceDeadlineAt)
-          if (graceResult) {
-            watchLateHigherPriorityLyrics(graceResult.provider, stage1Providers)
-            return finalize(graceResult.lyric, stage1Providers)
-          }
-        }
-        watchLateHigherPriorityLyrics(bestReadyProvider, stage1Providers)
-        return finalize(bestReadyLyric, stage1Providers)
       }
+    }
 
-      // Nothing returned before the deadline: wait for the first valid stage-1
-      // source (single return, no empty error) and never overwrite it later.
-      const firstValid = await waitForFirstValid(stage1Providers)
-      if (firstValid) {
-        watchLateHigherPriorityLyrics(firstValid.provider, stage1Providers)
-        return finalize(firstValid.lyric, stage1Providers)
-      }
+    // Untimed-only (or non-upgrading) stage-1 results fall through to stage 2 when available.
+    const minRankToSkipStage2 = options.minRankToSkipStage2 ?? 50
+    if (best && (best.rank > minRankToSkipStage2 || !stage2Providers.length)) {
+      const finalized = await finalize(best.lyric, stage1Providers)
+      watchLateBetterLyrics(finalized, stage1Providers)
+      return finalized
     }
   }
 
-  // Only start stage 2 after all stage-1 sources finished without a lyric.
+  // Only start stage 2 after stage-1 sources produced no timed lyric.
   if (!stage2Providers.length) return null
   for (const providerId of stage2Providers) startProvider(providerId)
-  for (const providerId of stage2Providers) {
-    const pending = pendingMap.get(providerId)
-    if (pending) await pending
-    const lyric = candidateMap.get(providerId)
-    if (lyric && hasAnyLyric(lyric)) return finalize(lyric, stage2Providers)
-  }
-  return null
+  await waitForStageDecision(stage2Providers, null)
+  const allStageProviders = [...stage1Providers, ...stage2Providers]
+  const overallBest = pickBestCandidate(allStageProviders)
+  if (!overallBest) return null
+  return finalize(overallBest.lyric, allStageProviders)
 }
 
 export const parseImportedLyric = (text: string): LX.Music.LyricInfo => {

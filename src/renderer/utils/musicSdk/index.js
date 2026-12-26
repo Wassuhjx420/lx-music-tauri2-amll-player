@@ -11,20 +11,20 @@ import { supportQuality } from './api-source'
 const sources = {
   sources: [
     {
-      name: '酷我音乐',
-      id: 'kw',
-    },
-    {
-      name: '酷狗音乐',
-      id: 'kg',
+      name: '网易音乐',
+      id: 'wy',
     },
     {
       name: 'QQ音乐',
       id: 'tx',
     },
     {
-      name: '网易音乐',
-      id: 'wy',
+      name: '酷狗音乐',
+      id: 'kg',
+    },
+    {
+      name: '酷我音乐',
+      id: 'kw',
     },
     {
       name: '咪咕音乐',

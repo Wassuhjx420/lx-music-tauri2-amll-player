@@ -17,7 +17,7 @@
 
     <div :data-tauri-drag-region="isFullscreen ? null : 'deep'" :class="$style.dragFiller" />
 
-    <ControlBtns v-if="appSetting['common.controlBtnPosition'] !== 'left'" />
+    <ControlBtns />
   </header>
 </template>
 
@@ -26,7 +26,6 @@ import { computed } from '@common/utils/vueTools'
 import { ChevronLeft } from '@lucide/vue'
 import { useRoute, useRouter } from '@common/utils/vueRouter'
 import { isFullscreen } from '@renderer/store'
-import { appSetting } from '@renderer/store/setting'
 import ControlBtns from './ControlBtns.vue'
 
 const DETAIL_FALLBACK_MAP = {

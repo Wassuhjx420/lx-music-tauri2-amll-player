@@ -29,3 +29,5 @@ export const makeLibraryAlbumId = (source: LX.Source, albumId: string) => `${sou
 export const makeLibraryArtistId = (source: LX.Source, singerIdOrName: string) => `${source}__singer__${singerIdOrName}`
 
 export const makeArtistAvatarCacheKey = (source: LX.Source, name: string) => `${source}::${name.trim().toLowerCase()}`
+
+export const makeUnifiedArtistAvatarCacheKey = (name: string) => `unified::${name.trim().toLowerCase()}`

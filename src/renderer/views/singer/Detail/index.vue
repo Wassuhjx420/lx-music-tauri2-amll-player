@@ -372,7 +372,7 @@ import { playAlbumDetail } from '@renderer/views/album/Detail/action'
 import useList from './useList'
 import useKeyBack from '@renderer/views/songList/Detail/useKeyBack'
 
-const source = ref<LX.OnlineSource>('kw')
+const source = ref<LX.Source>('wy')
 const name = ref<string>('')
 const id = ref<string>('')
 const picUrl = ref<string>('')
@@ -401,7 +401,7 @@ const verifyQueryParams = async function(this: any, to: { query: Query, path: st
   let _picUrl: string | undefined = to.query.picUrl
   let _refresh: 'true' | undefined = to.query.refresh
 
-  if (_source == null || (_name == null && _id == null)) {
+  if ((_name == null && _id == null) || (_source == null && _name == null)) {
     if (singerDetailInfo.key) {
       _source = singerDetailInfo.source
       _name = singerDetailInfo.name
@@ -421,7 +421,7 @@ const verifyQueryParams = async function(this: any, to: { query: Query, path: st
   }
   next()
   setVisibleSingerDetail(true)
-  source.value = _source as LX.OnlineSource
+  source.value = (_source?.trim() ? _source : 'wy') as LX.Source
   name.value = _name ?? ''
   id.value = _id ?? ''
   picUrl.value = _picUrl ?? ''
@@ -638,6 +638,7 @@ export default {
           source: album.source,
           id: album.id,
           name: album.name,
+          ...(album.author || displayArtistName.value ? { singer: album.author || displayArtistName.value } : {}),
           picUrl: album.img,
           fromName: route.name as string,
         },
@@ -646,12 +647,15 @@ export default {
 
     const openTrackAlbum = (track: LX.Music.MusicInfoOnline) => {
       if (!canOpenAlbum(track)) return
+      const rawId = track.meta.albumId != null ? String(track.meta.albumId).trim() : ''
+      const albumId = rawId && rawId !== '0' ? rawId : ''
       void router.push({
         path: '/album/detail',
         query: {
           source: track.source,
-          id: String(track.meta.albumId),
-          name: track.meta.albumName,
+          ...(albumId ? { id: albumId } : {}),
+          ...(track.meta.albumName ? { name: track.meta.albumName } : {}),
+          ...(track.singer ? { singer: track.singer } : {}),
           picUrl: track.meta.picUrl,
           fromName: route.name as string,
         },

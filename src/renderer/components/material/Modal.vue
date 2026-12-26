@@ -32,9 +32,7 @@
 </template>
 
 <script>
-import { getRandom } from '@common/utils/common'
 import { nextTick } from '@common/utils/vueTools'
-import { appSetting } from '@renderer/store/setting'
 import { isShowPlayerDetail } from '@renderer/store/player/state'
 import { X } from '@lucide/vue'
 
@@ -97,10 +95,6 @@ export default {
   emits: ['after-enter', 'after-leave', 'close'],
   data() {
     return {
-      animates: [
-        [['modalFadeIn', 'fadeIn', 'zoomIn'], ['modalFadeOut', 'fadeOut', 'zoomOut']],
-        [['slideInDown', 'slideInUp'], ['slideOutDown', 'slideOutUp']],
-      ],
       inClass: 'modalFadeIn',
       outClass: 'modalFadeOut',
       showModal: false,
@@ -123,7 +117,7 @@ export default {
       return this.teleport === '#view' ? '#root' : this.teleport
     },
     useDefaultMotion() {
-      return !this.animateIn && !this.animateOut && !appSetting['common.randomAnimate']
+      return !this.animateIn && !this.animateOut
     },
     useDarkSurface() {
       return this.dark || (this.targetTeleport === '#root' && isShowPlayerDetail.value)
@@ -196,14 +190,8 @@ export default {
         this.outClass = this.animateOut
         return
       }
-      if (appSetting['common.randomAnimate']) {
-        const [animIn, animOut] = this.animates[getRandom(0, this.animates.length)]
-        this.inClass = 'animated-fast ' + animIn[getRandom(0, animIn.length)]
-        this.outClass = 'animated-fast ' + animOut[getRandom(0, animOut.length)]
-      } else {
-        this.inClass = 'modalFadeIn'
-        this.outClass = 'modalFadeOut'
-      }
+      this.inClass = 'modalFadeIn'
+      this.outClass = 'modalFadeOut'
     },
     close() {
       this.$emit('close')

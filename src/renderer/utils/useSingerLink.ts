@@ -1,5 +1,4 @@
 import { useRoute, useRouter } from '@common/utils/vueRouter'
-import musicSdk from '@renderer/utils/musicSdk'
 
 // 多歌手分隔符：顿号、斜杠、逗号+空格。故意不拆 '&'，避免把「Above & Beyond」这类乐队名拆散
 const SINGER_SEPARATOR = /[、/]|,\s+/
@@ -16,13 +15,11 @@ export const splitSingers = (singer: string): string[] => {
 /**
  * 这个歌手能不能跳转到歌手页。
  *
- * music info 里没有歌手 id，只有名字，所以这里只能判断「源支持不支持」，
- * 具体名字能不能解析出歌手要等页面里搜过才知道（解析不到会显示 singer__not_found）。
+ * 歌手页已接入全局统一源解析（wy → tx → 原生源），因此任何来源（含本地歌曲）
+ * 只要有歌手名即可跳转。
  */
-export const canOpenSinger = (source: LX.Music.MusicInfo['source'], name: string): boolean => {
-  if (!source || source == 'local') return false
-  if (!name) return false
-  return !!musicSdk[source]?.singer?.getSongList
+export const canOpenSinger = (_source: LX.Music.MusicInfo['source'] | null | undefined, name: string): boolean => {
+  return Boolean(name?.trim())
 }
 
 export default () => {
@@ -34,8 +31,8 @@ export default () => {
     void router.push({
       path: '/singer/detail',
       query: {
-        source,
-        name,
+        source: source || 'wy',
+        name: name.trim(),
         fromName: route.name as string,
       },
     })

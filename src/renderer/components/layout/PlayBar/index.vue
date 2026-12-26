@@ -61,7 +61,7 @@
         </div>
 
         <!-- Seg 2: Block Scrubber Pill -->
-        <div v-if="progressStyle !== 'mini'" :class="$style.scrubberWrap">
+        <div :class="$style.scrubberWrap">
           <div
             :class="[$style.hoverBubble, { [$style.hoverBubbleVisible]: showHoverPreview }]"
             :style="{ transform: `translate3d(${hoverBubbleX}px, 0, 0) translateX(-50%)` }"
@@ -331,7 +331,6 @@ export default {
       handleTransitionEnd,
     } = usePlayProgress()
 
-    const progressStyle = computed(() => appSetting['common.playBarProgressStyle'])
     const displayProgress = computed(() => {
       const val = dragging.value ? dragProgress.value : (progress.value || 0)
       return Math.min(1, Math.max(0, val))
@@ -635,7 +634,6 @@ export default {
     }
 
     return {
-      progressStyle,
       musicInfo,
       playMusicInfo,
       nowPlayTimeStr,
@@ -945,7 +943,6 @@ export default {
 
 :global(html.theme-dark) .hoverBubble {
   background-color: #2b2b30;
-  border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .scrubberSeg {

@@ -399,8 +399,8 @@ onBeforeUnmount(() => {
   height: 32px;
   padding: 0 12px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.08);
+  border: none;
+  background: rgba(255, 255, 255, 0.1);
   color: rgba(255, 255, 255, 0.86);
   font-size: 12.5px;
   font-weight: 600;
@@ -411,8 +411,12 @@ onBeforeUnmount(() => {
   transition: background-color 150ms ease, color 150ms ease, opacity 150ms ease;
 
   &:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.18);
     color: #ffffff;
+  }
+
+  &:active:not(:disabled) {
+    background: rgba(255, 255, 255, 0.24);
   }
 
   &:disabled {

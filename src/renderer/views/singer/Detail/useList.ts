@@ -7,7 +7,7 @@ export default () => {
   const listRef = ref<any>(null)
   const albumListRef = ref<any>(null)
 
-  const getListData = async(source: LX.OnlineSource, name: string, id: string, refresh: boolean) => {
+  const getListData = async(source: LX.Source, name: string, id: string, refresh: boolean) => {
     await getAndSetSingerDetail(source, name, id || undefined, refresh).then(() => {
       setTimeout(() => {
         if (listRef.value) listRef.value.scrollToTop()

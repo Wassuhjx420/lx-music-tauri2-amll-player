@@ -6,8 +6,14 @@ import { playAlbumDetail } from './action'
 export default () => {
   const listRef = ref<any>(null)
 
-  const getListData = async(source: LX.OnlineSource, id: string, page: number, refresh: boolean) => {
-    await getAndSetAlbumDetail(id, source, page, refresh).then(() => {
+  const getListData = async(
+    source: LX.Source,
+    id: string,
+    page: number,
+    refresh: boolean,
+    meta?: { albumName?: string, singer?: string },
+  ) => {
+    await getAndSetAlbumDetail(id, source, page, refresh, meta).then(() => {
       setTimeout(() => {
         const el = listRef.value
         if (!el) return

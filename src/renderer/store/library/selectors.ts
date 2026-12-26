@@ -1,6 +1,7 @@
 import {
   makeArtistAvatarCacheKey,
   makeLibraryArtistId,
+  makeUnifiedArtistAvatarCacheKey,
 } from './state'
 
 const normalizeName = (name: string) => name.trim().toLowerCase()
@@ -184,8 +185,7 @@ export const buildResolvedLibraryArtists = (
     const key = artistKey(source, trimmed)
     let artist = map.get(key)
     if (artist) return artist
-    const cacheKey = makeArtistAvatarCacheKey(source, trimmed)
-    const cached = avatarCache[cacheKey]
+    const cached = avatarCache[makeUnifiedArtistAvatarCacheKey(trimmed)] ?? avatarCache[makeArtistAvatarCacheKey(source, trimmed)]
     const singerId = cached?.singerId ?? null
     artist = {
       id: makeLibraryArtistId(source, singerId ?? normalizeName(trimmed)),
@@ -218,8 +218,7 @@ export const buildResolvedLibraryArtists = (
       existing.singerId = saved.singerId ?? existing.singerId ?? null
       continue
     }
-    const cacheKey = makeArtistAvatarCacheKey(saved.source, name)
-    const cached = avatarCache[cacheKey]
+    const cached = avatarCache[makeUnifiedArtistAvatarCacheKey(name)] ?? avatarCache[makeArtistAvatarCacheKey(saved.source, name)]
     const singerId = saved.singerId ?? cached?.singerId ?? null
     const artist: LX.Library.ResolvedLibraryArtist = {
       id: saved.id || makeLibraryArtistId(saved.source, singerId ?? normalizeName(name)),
@@ -279,8 +278,7 @@ export const buildResolvedLibraryArtists = (
   }
 
   const resolved = list.map(artist => {
-    const cacheKey = makeArtistAvatarCacheKey(artist.source, artist.name)
-    const cached = avatarCache[cacheKey]
+    const cached = avatarCache[makeUnifiedArtistAvatarCacheKey(artist.name)] ?? avatarCache[makeArtistAvatarCacheKey(artist.source, artist.name)]
     const key = artistKey(artist.source, artist.name)
     const leadPic = (artist.leadTrack?.meta?.picUrl ?? '').trim()
     const albumCover = albumCoverByKey.get(key)

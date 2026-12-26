@@ -1,5 +1,6 @@
 import { deduplicationList, toNewMusicInfo } from '@renderer/utils'
 import musicSdk from '@renderer/utils/musicSdk'
+import { resolveAlbumAcrossSources } from '@renderer/core/metadataResolver'
 import { markRaw, markRawList } from '@common/utils/vueTools'
 import { LruCache } from '@renderer/utils/lruCache'
 import { onForegroundMemoryTrim, onWindowDeepSleep } from '@renderer/core/windowLifecycle'
@@ -150,26 +151,81 @@ export const getAlbumDetailAll = async(id: string, source: LX.OnlineSource, isRe
 }
 
 /**
- * 获取并设置专辑内单页歌曲
+ * 获取并设置专辑内单页歌曲（全局统一主线：wy → tx → 原生源）。
  */
-export const getAndSetAlbumDetail = async(id: string, source: LX.OnlineSource, page: number, isRefresh = false) => {
-  let key = `adetail__${source}__${id}__${page}`
+export const getAndSetAlbumDetail = async(
+  id: string,
+  source: LX.Source,
+  page: number,
+  isRefresh = false,
+  meta?: { albumName?: string, singer?: string },
+) => {
+  const albumName = (meta?.albumName ?? '').trim()
+  const singer = (meta?.singer ?? '').trim()
+  const key = `adetail__${source}__${id || albumName}__${singer}__${page}`
 
   if (!isRefresh && albumDetailInfo.key == key && albumDetailInfo.list.length) return
 
   albumDetailInfo.key = key
   albumDetailInfo.noItemLabel = window.i18n.t('list__loading')
 
-  return getAlbumDetail(id, source, page, isRefresh).then((result: AlbumDetailInfo) => {
-    // 请求期间用户已经切走了，丢弃这个过期响应
+  const excluded: LX.OnlineSource[] = []
+
+  const tryLoad = async(): Promise<void> => {
+    const resolved = await resolveAlbumAcrossSources({
+      albumName,
+      singer,
+      hintSource: source,
+      hintId: id,
+      skipCache: isRefresh,
+      excludeSources: excluded,
+    })
     if (key != albumDetailInfo.key) return
-    setAlbumDetail(result, id, page)
-  }).catch((error: any) => {
-    clearAlbumDetail()
-    albumDetailInfo.noItemLabel = window.i18n.t('list__load_failed')
-    console.log(error)
-    throw error
-  })
+    if (!resolved) {
+      clearAlbumDetail()
+      albumDetailInfo.noItemLabel = window.i18n.t('list__load_failed')
+      return
+    }
+
+    try {
+      const result = await getAlbumDetail(resolved.id, resolved.source, page, isRefresh)
+      if (key != albumDetailInfo.key) return
+      if (!result.list.length && page === 1 && albumName) {
+        excluded.push(resolved.source)
+        const nextResolved = await resolveAlbumAcrossSources({
+          albumName,
+          singer,
+          hintSource: source,
+          hintId: id,
+          skipCache: isRefresh,
+          excludeSources: excluded,
+        })
+        if (key != albumDetailInfo.key) return
+        if (nextResolved) {
+          const fallbackResult = await getAlbumDetail(nextResolved.id, nextResolved.source, page, isRefresh)
+          if (key != albumDetailInfo.key) return
+          if (fallbackResult.list.length) {
+            setAlbumDetail(fallbackResult, nextResolved.id, page)
+            return
+          }
+        }
+      }
+      setAlbumDetail(result, resolved.id, page)
+    } catch (error) {
+      if (key != albumDetailInfo.key) return
+      if (albumName && !excluded.includes(resolved.source)) {
+        excluded.push(resolved.source)
+        await tryLoad()
+        return
+      }
+      clearAlbumDetail()
+      albumDetailInfo.noItemLabel = window.i18n.t('list__load_failed')
+      console.log(error)
+      throw error
+    }
+  }
+
+  return tryLoad()
 }
 
 export const setVisibleAlbumDetail = (visible: boolean) => {

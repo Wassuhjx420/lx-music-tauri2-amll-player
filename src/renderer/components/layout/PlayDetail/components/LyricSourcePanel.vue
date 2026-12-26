@@ -97,9 +97,11 @@ import {
   lyricProviderPriority,
   hasAnyLyric,
   hasLyricTranslation,
-  getTranslationFromLyric,
-  injectTlyricIntoTtml,
-  buildMergedTtmlAndTlyric,
+  hasBorrowedTtmlTranslation,
+  stripBorrowedTranslationFromTtml,
+  extractTlyricFromEmbeddedTtml,
+  findBestAutomaticLyricResult,
+  borrowTranslationFromLyric,
 } from '@renderer/core/music/lyricProvider'
 import { setMusicInfo } from '@renderer/store/player/action'
 import { musicInfo, playMusicInfo } from '@renderer/store/player/state'
@@ -134,19 +136,119 @@ export default {
     const message = ref('')
     const messageType = ref('info')
 
+    const borrowTranslationFromGroups = async(baseLyric, excludeProvider) => {
+      if (!appSetting['lyric.autoMatchTranslation'] || !baseLyric || hasLyricTranslation(baseLyric)) return baseLyric
+      const currentQuery = createSearchQuery()
+      for (const pId of ['amll', 'apple', 'tx', 'wy', 'kg', 'kw', 'mg']) {
+        if (pId === excludeProvider) continue
+        let otherGroup = null
+        for (const g of groups.value) {
+          if (g.provider === pId) {
+            otherGroup = g
+            break
+          }
+        }
+        const candidate = currentQuery && otherGroup?.results?.length
+          ? findBestAutomaticLyricResult(currentQuery, otherGroup.results)
+          : null
+        if (!candidate) continue
+        try {
+          const otherLyric = await getLyricFromSearchResult(candidate)
+          const borrowed = borrowTranslationFromLyric(baseLyric, otherLyric)
+          if (borrowed) return borrowed.lyric
+        } catch {}
+      }
+      return baseLyric
+    }
+
+    const findCurrentManualResult = () => {
+      if (selectedKey.value) {
+        for (const group of groups.value) {
+          for (const item of group.results || []) {
+            if (`${item.provider}:${item.id}` === selectedKey.value) return item
+          }
+        }
+      }
+      const provider = musicInfo.lyricProvider
+      if (!provider) return null
+      let providerGroup = null
+      for (const g of groups.value) {
+        if (g.provider === provider) {
+          providerGroup = g
+          break
+        }
+      }
+      const currentQuery = createSearchQuery()
+      if (!currentQuery || !providerGroup?.results?.length) return null
+      return findBestAutomaticLyricResult(currentQuery, providerGroup.results)
+    }
+
     const isAutoMatchTranslation = computed(() => appSetting['lyric.autoMatchTranslation'])
     const toggleAutoMatchTranslation = async() => {
       const next = !appSetting['lyric.autoMatchTranslation']
       updateSetting({ 'lyric.autoMatchTranslation': next })
       const item = playMusicInfo.musicInfo
       const target = targetMusicInfo.value
-      if (item && target && !musicInfo.isLyricOverride) {
+      if (!item || !target) return
+
+      if (!musicInfo.isLyricOverride) {
         try {
           const lyricInfo = await getLyricInfo({ musicInfo: item, isRefresh: true })
           if (target.id === targetMusicInfo.value?.id) {
             applyLyricInfo(lyricInfo, false)
           }
         } catch {}
+        return
+      }
+
+      // Manual override: handle toggling off/on immediately without losing the chosen source.
+      const provider = musicInfo.lyricProvider
+      if (!next) {
+        if (musicInfo.ttml && hasBorrowedTtmlTranslation(musicInfo.ttml)) {
+          const cleanedTtml = stripBorrowedTranslationFromTtml(musicInfo.ttml)
+          const remainingTlyric = extractTlyricFromEmbeddedTtml(cleanedTtml) || null
+          await saveOverride({
+            lyric: musicInfo.lrc ?? '',
+            tlyric: remainingTlyric,
+            rlyric: musicInfo.rlrc ?? null,
+            lxlyric: musicInfo.lxlrc ?? null,
+            ttml: cleanedTtml,
+          }, provider)
+          return
+        }
+        // Legacy manual override saved before borrowed tagging: re-fetch the manual provider cleanly.
+        const matchedResult = findCurrentManualResult()
+        if (matchedResult) {
+          isSaving.value = true
+          try {
+            const freshLyric = await getLyricFromSearchResult(matchedResult)
+            if (target.id === targetMusicInfo.value?.id && freshLyric && hasAnyLyric(freshLyric)) {
+              await saveOverride(freshLyric, matchedResult.provider)
+            }
+          } catch {} finally {
+            isSaving.value = false
+          }
+        }
+      } else {
+        const currentLyric = {
+          lyric: musicInfo.lrc ?? '',
+          tlyric: musicInfo.tlrc ?? null,
+          rlyric: musicInfo.rlrc ?? null,
+          lxlyric: musicInfo.lxlrc ?? null,
+          ttml: musicInfo.ttml ?? null,
+          provider,
+        }
+        if (!hasLyricTranslation(currentLyric)) {
+          isSaving.value = true
+          try {
+            const enriched = await borrowTranslationFromGroups(currentLyric, provider)
+            if (target.id === targetMusicInfo.value?.id && hasLyricTranslation(enriched)) {
+              await saveOverride(enriched, provider)
+            }
+          } catch {} finally {
+            isSaving.value = false
+          }
+        }
       }
     }
 
@@ -405,40 +507,7 @@ export default {
             throw fetchError
           }
         }
-        if (appSetting['lyric.autoMatchTranslation'] && lyricInfo && !hasLyricTranslation(lyricInfo)) {
-          for (const pId of ['apple', 'tx', 'wy', 'kg', 'kw', 'mg']) {
-            let otherGroup = null
-            for (const g of groups.value) {
-              if (g.provider === pId) {
-                otherGroup = g
-                break
-              }
-            }
-            const topCandidate = otherGroup?.results?.[0]
-            if (topCandidate) {
-              try {
-                const otherLyric = await getLyricFromSearchResult(topCandidate)
-                const trans = getTranslationFromLyric(otherLyric)
-                if (trans) {
-                  let ttml = lyricInfo.ttml
-                  if (ttml) {
-                    if (otherLyric.ttml && /<translation[\s>]/i.test(otherLyric.ttml)) {
-                      ttml = buildMergedTtmlAndTlyric(ttml, otherLyric.ttml).mergedTtml
-                    } else {
-                      ttml = injectTlyricIntoTtml(ttml, trans)
-                    }
-                  }
-                  lyricInfo = {
-                    ...lyricInfo,
-                    ttml,
-                    tlyric: trans,
-                  }
-                  break
-                }
-              } catch {}
-            }
-          }
-        }
+        lyricInfo = await borrowTranslationFromGroups(lyricInfo, result.provider)
         await saveOverride(lyricInfo, result.provider)
       } catch (error) {
         messageType.value = 'error'

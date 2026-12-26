@@ -27,7 +27,7 @@ export default {
 
     return {
       name: albumInfo.album_name,
-      image: albumInfo.sizable_cover ? albumInfo.sizable_cover.replace('{size}', 240) : '',
+      image: albumInfo.sizable_cover ? albumInfo.sizable_cover.replace('{size}', 480) : '',
       desc: albumInfo.intro,
       authorName: albumInfo.author_name,
       publishDate: albumInfo.publish_date,
@@ -90,7 +90,7 @@ export default {
         ...parseExplicitName(item.albumname),
         author: item.singername,
         // imgurl 带 {size} 占位符，不替换拿不到图
-        img: item.imgurl ? item.imgurl.replace('{size}', 240) : '',
+        img: item.imgurl ? item.imgurl.replace('{size}', 480) : '',
         time: item.publishtime ? item.publishtime.split(' ')[0] : '',
         total: item.songcount,
         play_count: '',

@@ -2,11 +2,13 @@ import { log } from '@common/utils'
 import { rendererInvoke } from '@common/rendererIpc'
 import { LIBRARY_EVENT_NAME } from '@common/ipcNames'
 import musicSdk from '@renderer/utils/musicSdk'
+import { resolveArtistAcrossSources } from '@renderer/core/metadataResolver'
 import { onWindowDeepSleep } from '@renderer/core/windowLifecycle'
 import { bumpLibraryRevision } from './action'
 import {
   artistAvatarCache,
   makeArtistAvatarCacheKey,
+  makeUnifiedArtistAvatarCacheKey,
 } from './state'
 
 // 低并发后台解析艺人头像：避免一次性打爆各音乐源接口
@@ -24,16 +26,10 @@ interface ArtistAvatarFetchInput {
 }
 
 interface ArtistAvatarTask {
-  source: LX.OnlineSource
+  source: LX.Source
   name: string
   singerId: string | null
   cacheKey: string
-}
-
-interface SingerSearchItem {
-  id?: string | number
-  name?: string
-  img?: string
 }
 
 const queue: ArtistAvatarTask[] = []
@@ -96,33 +92,26 @@ const scheduleFlush = () => {
 
 const fetchArtistAvatar = async(task: ArtistAvatarTask): Promise<{ singerId: string | null, avatarUrl: string }> => {
   const { name } = task
-  const singerSdk = musicSdk[task.source]?.singer
-  if (!singerSdk) return { singerId: task.singerId, avatarUrl: '' }
+  const resolved = await resolveArtistAcrossSources(name, {
+    hintSource: task.source,
+    hintId: task.singerId,
+  })
+  if (!resolved) return { singerId: task.singerId, avatarUrl: '' }
 
-  let singerId = task.singerId
-  let avatarUrl = ''
+  const singerSdk = musicSdk[resolved.source]?.singer
+  let avatarUrl = (resolved.avatar ?? '').trim()
 
-  // 没有歌手 id 时先按名字搜索解析 id（与 singer/action.ts 的 resolveSingerId 保持同样的匹配策略）
-  if (!singerId) {
-    const result = await singerSdk.search(name, 1, 20)
-    const list = (result?.list ?? []) as SingerSearchItem[]
-    const item = list.find(i => i.name == name) ?? list[0]
-    if (item?.id != null) singerId = String(item.id)
-    if (typeof item?.img === 'string') avatarUrl = item.img.trim()
-  }
-
-  if (singerId) {
+  if (singerSdk?.getInfo) {
     try {
-      const result = await singerSdk.getInfo(singerId, name)
+      const result = await singerSdk.getInfo(resolved.id, resolved.name || name)
       const avatar = result?.info?.avatar
       if (typeof avatar === 'string' && avatar.trim()) avatarUrl = avatar.trim()
     } catch (error) {
-      // 详情接口失败时，如果搜索结果里已有头像就继续用，否则放弃
       if (!avatarUrl) throw error
     }
   }
 
-  return { singerId, avatarUrl }
+  return { singerId: resolved.id, avatarUrl }
 }
 
 const runTask = async(task: ArtistAvatarTask) => {
@@ -160,14 +149,13 @@ const runNext = () => {
 }
 
 /**
- * 把艺人头像解析任务加入低并发后台队列。
- * 已命中缓存、已尝试过或已在队列/请求中的任务会被跳过。
+ * 把艺人头像解析任务加入低并发后台队列（全局按 wy → tx 统一解析并共享缓存，支持本地曲目艺人）。
  */
 export const queueArtistAvatarFetch = (artist: ArtistAvatarFetchInput) => {
-  if (!artist || artist.source === 'local') return
+  if (!artist) return
   const name = (artist.name ?? '').trim()
   if (!name) return
-  const cacheKey = makeArtistAvatarCacheKey(artist.source, name)
+  const cacheKey = makeUnifiedArtistAvatarCacheKey(name)
   if (artistAvatarCache[cacheKey]?.avatarUrl) return
   if (attemptedKeys.has(cacheKey) || queuedKeys.has(cacheKey) || inFlightKeys.has(cacheKey)) return
   queuedKeys.add(cacheKey)
@@ -180,8 +168,33 @@ export const queueArtistAvatarFetch = (artist: ArtistAvatarFetchInput) => {
   runNext()
 }
 
+/**
+ * 歌手页加载出高清头像后直接回写统一头像缓存，避免音乐库与歌手页头像不一致。
+ */
+export const cacheArtistAvatarFromDetail = (name?: string | null, singerId?: string | null, avatarUrl?: string | null) => {
+  const trimmedName = (name ?? '').trim()
+  const trimmedAvatar = (avatarUrl ?? '').trim()
+  if (!trimmedName || !trimmedAvatar) return
+  const cacheKey = makeUnifiedArtistAvatarCacheKey(trimmedName)
+  const existing = artistAvatarCache[cacheKey]
+  if (existing && existing.avatarUrl === trimmedAvatar) return
+  const entry: LX.Library.ArtistAvatarCacheEntry = {
+    cacheKey,
+    singerId: singerId ?? existing?.singerId ?? null,
+    avatarUrl: trimmedAvatar,
+    updatedAt: Date.now(),
+  }
+  artistAvatarCache[cacheKey] = entry
+  bumpLibraryRevision()
+  pendingFlush.set(cacheKey, entry)
+  scheduleFlush()
+}
+
 export const getCachedArtistAvatar = (source: LX.Source, name: string): string | null => {
-  if (!source || !name?.trim()) return null
+  if (!name?.trim()) return null
+  const unified = artistAvatarCache[makeUnifiedArtistAvatarCacheKey(name)]
+  if (unified?.avatarUrl?.trim()) return unified.avatarUrl.trim()
+  if (!source) return null
   const entry = artistAvatarCache[makeArtistAvatarCacheKey(source, name)]
   const avatarUrl = entry?.avatarUrl?.trim()
   return avatarUrl || null
