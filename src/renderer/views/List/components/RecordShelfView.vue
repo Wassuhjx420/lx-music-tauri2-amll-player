@@ -195,8 +195,18 @@
                         :aria-label="isRecordPlaying(slot.record) && isPlay ? $t('player__pause') : $t('player__play')"
                         @click.stop="handlePlayRecord(slot.record)"
                       >
-                        <Pause v-if="isRecordPlaying(slot.record) && isPlay" :size="actionIconSize" :stroke-width="2.3" fill="currentColor" aria-hidden="true" />
-                        <Play v-else :size="actionIconSize" :stroke-width="2.3" fill="currentColor" aria-hidden="true" />
+                        <span
+                          :class="$style.primaryPlayStage"
+                          :style="{ width: `${actionIconSize}px`, height: `${actionIconSize}px` }"
+                          aria-hidden="true"
+                        >
+                          <span :class="[$style.primaryPlaySlot, { [$style.primaryPlayVisible]: isRecordPlaying(slot.record) && isPlay }]">
+                            <Pause :size="actionIconSize" :stroke-width="2.3" fill="currentColor" />
+                          </span>
+                          <span :class="[$style.primaryPlaySlot, $style.primaryPlayOptical, { [$style.primaryPlayVisible]: !(isRecordPlaying(slot.record) && isPlay) }]">
+                            <Play :size="actionIconSize" :stroke-width="2.3" fill="currentColor" />
+                          </span>
+                        </span>
                       </button>
 
                       <button
@@ -1925,7 +1935,7 @@ onBeforeUnmount(() => {
 .moreEnterFrom,
 .moreLeaveTo {
   opacity: 0;
-  transform: translate3d(0, -4px, 0) scale(0.97);
+  transform: translate3d(0, -4px, 0);
 }
 
 .moreItem {
@@ -2087,13 +2097,17 @@ onBeforeUnmount(() => {
   animation: shelfFanIn 360ms cubic-bezier(0.33, 1, 0.68, 1) var(--entrance-delay, 0ms) both;
 }
 
-:global(:root.disableAnimation) .shelfItemEntering {
+:global(:root.disableAnimation) .shelfItemEntering,
+:global(:root.disableAnimation) .primaryPlaySlot {
   animation: none;
+  transition: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .shelfItemEntering {
+  .shelfItemEntering,
+  .primaryPlaySlot {
     animation: none;
+    transition: none;
   }
 }
 
@@ -2314,6 +2328,8 @@ onBeforeUnmount(() => {
   justify-content: center;
   cursor: pointer;
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.24);
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
   .mixin-motion-crisp();
   transition: transform var(--motion-dur-press) var(--motion-spring-30), opacity var(--motion-dur-fast-xs) ease;
 
@@ -2323,10 +2339,45 @@ onBeforeUnmount(() => {
   }
 
   &:hover {
-    transform: scale(1.06);
+    transform: translate3d(0, 0, 0) scale3d(1.06, 1.06, 1);
   }
 
-  .mixin-press-active(0.92);
+  &:active:not([disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+    transition-timing-function: var(--motion-ease-press-down), ease;
+  }
+}
+
+.primaryPlayStage {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.primaryPlaySlot {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transform: translate3d(0, 0, 0) scale3d(0.01, 0.01, 1);
+  will-change: transform, opacity;
+  .mixin-motion-crisp();
+  transition:
+    opacity 180ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 180ms cubic-bezier(0.4, 0, 0.2, 1);
+
+  &.primaryPlayVisible {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  }
+}
+
+.primaryPlayOptical svg {
+  transform: translateX(1px);
 }
 
 .moreActionBtn {
@@ -2340,13 +2391,19 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
   .mixin-motion-crisp();
   transition: background-color var(--motion-dur-fast-xs) ease, transform var(--motion-dur-press) var(--motion-spring-30);
-  .mixin-press-active(0.92);
 
   &:hover,
   &.moreActionOpen {
     background-color: rgba(128, 128, 128, 0.36);
+  }
+
+  &:active:not([disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+    transition-timing-function: ease, var(--motion-ease-press-down);
   }
 }
 

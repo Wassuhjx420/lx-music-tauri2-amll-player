@@ -114,8 +114,14 @@
                     :aria-label="isItemPlaying(slot.item) && isPlay ? $t('player__pause') : $t('player__play')"
                     @click.stop="handlePlayItem(slot.item)"
                   >
-                    <Pause v-if="isItemPlaying(slot.item) && isPlay" :size="22" :stroke-width="2.3" fill="currentColor" aria-hidden="true" />
-                    <Play v-else :size="22" :stroke-width="2.3" fill="currentColor" aria-hidden="true" />
+                    <span :class="$style.centerPlayStage" aria-hidden="true">
+                      <span :class="[$style.centerPlaySlot, { [$style.centerPlayVisible]: isItemPlaying(slot.item) && isPlay }]">
+                        <Pause :size="22" :stroke-width="2.3" fill="currentColor" />
+                      </span>
+                      <span :class="[$style.centerPlaySlot, $style.centerPlayOptical, { [$style.centerPlayVisible]: !(isItemPlaying(slot.item) && isPlay) }]">
+                        <Play :size="22" :stroke-width="2.3" fill="currentColor" />
+                      </span>
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1155,7 +1161,7 @@ onBeforeUnmount(() => {
 .moreEnterFrom,
 .moreLeaveTo {
   opacity: 0;
-  transform: translate3d(0, -4px, 0) scale(0.97);
+  transform: translate3d(0, -4px, 0);
 }
 
 .moreItem {
@@ -1283,7 +1289,7 @@ onBeforeUnmount(() => {
         opacity: 1;
 
         .centerPlayBtn {
-          transform: scale(1);
+          transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
         }
       }
     }
@@ -1296,6 +1302,8 @@ onBeforeUnmount(() => {
   aspect-ratio: 1 / 1;
   border-radius: 12px;
   overflow: hidden;
+  isolation: isolate;
+  transform: translateZ(0);
   box-shadow: 0 14px 32px rgba(0, 0, 0, 0.34);
 }
 
@@ -1368,7 +1376,8 @@ onBeforeUnmount(() => {
   justify-content: center;
   cursor: pointer;
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.38);
-  transform: scale(0.88);
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(0.88, 0.88, 1);
   .mixin-motion-crisp();
   transition: transform var(--motion-dur-press) var(--motion-spring-30);
 
@@ -1378,13 +1387,47 @@ onBeforeUnmount(() => {
   }
 
   &:hover {
-    transform: scale(1.06) !important;
+    transform: translate3d(0, 0, 0) scale3d(1.06, 1.06, 1) !important;
   }
 
-  &:active {
-    transform: scale(0.92) !important;
+  &:active:not([disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1) !important;
     transition-timing-function: var(--motion-ease-press-down);
   }
+}
+
+.centerPlayStage {
+  position: relative;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.centerPlaySlot {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transform: translate3d(0, 0, 0) scale3d(0.01, 0.01, 1);
+  will-change: transform, opacity;
+  .mixin-motion-crisp();
+  transition:
+    opacity 180ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 180ms cubic-bezier(0.4, 0, 0.2, 1);
+
+  &.centerPlayVisible {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  }
+}
+
+.centerPlayOptical svg {
+  transform: translateX(1px);
 }
 
 .reflectionFrame {
@@ -1530,6 +1573,16 @@ onBeforeUnmount(() => {
   p {
     margin: 0;
     font-size: 15px;
+  }
+}
+
+:global(:root.disableAnimation) .centerPlaySlot {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .centerPlaySlot {
+    transition: none;
   }
 }
 

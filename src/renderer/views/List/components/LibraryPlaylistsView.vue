@@ -377,14 +377,11 @@ const handleConfirmRename = async() => {
   user-select: none;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
   transition:
-    transform var(--motion-dur-fast) var(--motion-ease-out),
     background-color var(--motion-dur-fast) var(--motion-ease-out);
 
   &:hover {
-    transform: translate3d(0, -6px, 0);
-
     .coverImg {
-      transform: scale(1.04);
+      transform: translate3d(0, 0, 0) scale3d(1.04, 1.04, 1);
     }
 
     .playCircle {
@@ -400,6 +397,8 @@ const handleConfirmRename = async() => {
   aspect-ratio: 1 / 1;
   border-radius: 12px;
   overflow: hidden;
+  isolation: isolate;
+  transform: translateZ(0);
   background-color: rgba(128, 128, 128, 0.14);
 }
 
@@ -408,6 +407,8 @@ const handleConfirmRename = async() => {
   height: 100%;
   object-fit: cover;
   display: block;
+  backface-visibility: hidden;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
   transition: transform var(--motion-dur-fast) var(--motion-ease-out);
 }
 

@@ -1,17 +1,9 @@
 <template>
   <nav :class="$style.railNav" aria-label="Main navigation" ignore-tip>
     <base-tooltip-group placement="right" :offset="10">
-      <ul ref="navListRef" data-tauri-drag-region="false" :class="$style.list" role="toolbar">
-        <li
-          v-show="navPillVisible"
-          :class="[$style.navSlidingPill, { [$style.navPillAnimate]: navPillAnimate }]"
-          :style="navPillStyle"
-          role="presentation"
-          aria-hidden="true"
-        />
-        <li v-for="item in menus" :key="item.to" :class="$style.navItem" role="presentation">
+      <ul data-tauri-drag-region="false" :class="$style.list" role="toolbar">
+        <li v-for="item in menus" :key="item.to" role="presentation">
           <router-link
-            :data-indicator-key="item.name"
             :class="[$style.btn, { [$style.active]: $route.meta.name == item.name }]"
             role="tab"
             :aria-selected="$route.meta.name == item.name"
@@ -22,7 +14,7 @@
             <component
               :is="item.icon"
               :size="22"
-              :stroke-width="$route.meta.name == item.name ? 2.15 : 1.85"
+              :stroke-width="1.95"
               aria-hidden="true"
             />
           </router-link>
@@ -40,7 +32,7 @@
         >
           <Settings
             :size="22"
-            :stroke-width="$route.meta.name == 'Setting' ? 2.15 : 1.85"
+            :stroke-width="1.95"
             aria-hidden="true"
           />
         </router-link>
@@ -164,9 +156,8 @@ import {
 } from '@renderer/utils/ymTheme'
 import apiSourceInfo from '@renderer/utils/musicSdk/api-source-info'
 import { useI18n } from '@root/lang'
-import { useRoute, useRouter } from '@common/utils/vueRouter'
+import { useRouter } from '@common/utils/vueRouter'
 import { computed, onBeforeUnmount, ref } from '@common/utils/vueTools'
-import { useSlidingIndicator } from '@renderer/utils/compositions/useSlidingIndicator'
 import {
   Check,
   Compass,
@@ -193,9 +184,7 @@ export default {
   },
   setup() {
     const t = useI18n()
-    const route = useRoute()
     const router = useRouter()
-    const navListRef = ref<HTMLElement | null>(null)
     const sourceBtnRef = ref<HTMLButtonElement | null>(null)
     const sourceMenuRef = ref<HTMLElement | null>(null)
     const sourceMenuOpen = ref(false)
@@ -371,27 +360,9 @@ export default {
       })
     })
 
-    const activeMainMenuKey = computed(() => {
-      const current = String(route.meta.name ?? '')
-      return menus.value.some(m => m.name === current) ? current : ''
-    })
-
-    const {
-      pillVisible: navPillVisible,
-      pillAnimate: navPillAnimate,
-      pillStyle: navPillStyle,
-    } = useSlidingIndicator(navListRef, () => activeMainMenuKey.value, {
-      mode: '2d',
-      watchSource: () => menus.value.length,
-    })
-
     return {
       appSetting,
       menus,
-      navListRef,
-      navPillVisible,
-      navPillAnimate,
-      navPillStyle,
       apiSources,
       isApiReady,
       activeSourceId,
@@ -435,31 +406,6 @@ export default {
   gap: 8px;
 }
 
-.navSlidingPill {
-  position: absolute;
-  top: 0;
-  left: 0;
-  border-radius: 16px;
-  background-color: var(--ym-glass-raised);
-  pointer-events: none;
-  z-index: 0;
-  contain: layout style;
-  transition: none;
-  .mixin-motion-crisp();
-
-  &.navPillAnimate {
-    transition:
-      transform var(--motion-dur-glide) var(--motion-ease-glide),
-      width var(--motion-dur-fast) var(--motion-ease-snappy),
-      height var(--motion-dur-fast) var(--motion-ease-snappy);
-  }
-}
-
-.navItem {
-  position: relative;
-  z-index: 1;
-}
-
 .btn {
   width: 48px;
   height: 48px;
@@ -475,29 +421,36 @@ export default {
   outline: none;
   padding: 0;
   box-sizing: border-box;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
   transition:
-    background-color 160ms ease,
-    color 160ms ease,
+    background-color var(--motion-dur-quick) ease,
+    color var(--motion-dur-quick) ease,
     transform var(--motion-dur-press) var(--motion-spring-30);
   .mixin-motion-crisp();
+
+  svg {
+    display: block;
+    pointer-events: none;
+  }
 
   &:hover {
     color: var(--ym-nav-ink);
     background-color: var(--ym-glass-surface);
   }
 
-  .mixin-press-active(0.92);
+  &:active:not([disabled]):not([data-disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+    transition-timing-function: ease, ease, var(--motion-ease-press-down);
+  }
 
   &.active {
     color: var(--ym-nav-ink);
-  }
-}
+    background-color: var(--ym-glass-raised);
 
-.list .btn.active {
-  background-color: transparent;
-
-  &:hover {
-    background-color: transparent;
+    &:hover {
+      background-color: var(--ym-glass-raised);
+    }
   }
 }
 
@@ -507,10 +460,6 @@ export default {
   flex-direction: column;
   align-items: center;
   gap: 12px;
-
-  .btn.active {
-    background-color: var(--ym-glass-raised);
-  }
 }
 
 .sourceBtn {
@@ -528,12 +477,19 @@ export default {
   padding: 0;
   outline: none;
   box-sizing: border-box;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
   transition:
-    background-color 160ms ease,
-    border-color 160ms ease,
-    color 160ms ease,
+    background-color var(--motion-dur-quick) ease,
+    border-color var(--motion-dur-quick) ease,
+    color var(--motion-dur-quick) ease,
     transform var(--motion-dur-press) var(--motion-spring-30);
   .mixin-motion-crisp();
+
+  svg {
+    display: block;
+    pointer-events: none;
+  }
 
   &:hover {
     background-color: var(--ym-glass-raised);
@@ -546,7 +502,10 @@ export default {
     outline-offset: 2px;
   }
 
-  .mixin-press-active(0.94);
+  &:active:not([disabled]):not([data-disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+    transition-timing-function: ease, ease, ease, var(--motion-ease-press-down);
+  }
 
   &.sourceBtnActive {
     background-color: var(--ym-glass-raised);

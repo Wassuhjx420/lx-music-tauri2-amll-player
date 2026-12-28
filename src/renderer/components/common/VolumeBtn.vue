@@ -494,6 +494,8 @@ const isSingleWaveIcon = computed(() => icon.value === 'volume-low-outline' || i
   opacity: .75;
   justify-content: center;
   align-items: center;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
   transition:
     color var(--motion-dur-fast-xs) ease,
     opacity var(--motion-dur-fast-xs) ease,

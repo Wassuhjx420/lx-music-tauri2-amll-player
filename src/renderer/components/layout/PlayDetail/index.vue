@@ -1,307 +1,356 @@
-<template lang="pug">
-div(style="display: contents")
-  transition(
-    :enter-active-class="$style.detailEnterActive"
-    :enter-from-class="$style.detailEnterFrom"
-    :leave-active-class="$style.detailLeaveActive"
-    :leave-to-class="$style.detailLeaveTo"
-    @after-enter="handleAfterEnter"
-    @before-leave="handleBeforeLeave"
-    @after-leave="handleAfterLeave"
-  )
-    div(v-if="isShowPlayerDetail" :data-tauri-drag-region="isFullscreen ? null : 'deep'" data-tauri-drag-dblclick="false" :class="[$style.container, { fullscreen: isFullscreen }]" :style="detailThemeVars")
-      div(v-if="showFallbackBg" :class="$style.bg" :style="fallbackBgStyle")
-      AmllBackground(
-        v-if="bgVisibled && coverSource && !backgroundFailed"
-        :album="coverSource"
-        :is-playing="isPlay"
-        :has-lyric="!!(musicInfo.ttml || musicInfo.lrc || musicInfo.lxlrc)"
-        :bg-mode="appSetting['playDetail.bgMode']"
-        @ready="handleBackgroundReady($event)"
-        @error="handleBackgroundError"
-      )
-      div(:class="$style.backgroundScrim")
+<template>
+  <div style="display: contents">
+    <transition
+      :enter-active-class="$style.detailEnterActive"
+      :enter-from-class="$style.detailEnterFrom"
+      :leave-active-class="$style.detailLeaveActive"
+      :leave-to-class="$style.detailLeaveTo"
+      @after-enter="handleAfterEnter"
+      @before-leave="handleBeforeLeave"
+      @after-leave="handleAfterLeave"
+    >
+      <div v-if="isShowPlayerDetail" :data-tauri-drag-region="isFullscreen ? null : 'deep'" data-tauri-drag-dblclick="false" :class="[$style.container, { fullscreen: isFullscreen }]" :style="detailThemeVars">
+        <div v-if="showFallbackBg" :class="$style.bg" :style="fallbackBgStyle"></div>
+        <AmllBackground
+          v-if="bgVisibled && coverSource && !backgroundFailed"
+          :album="coverSource"
+          :is-playing="isPlay"
+          :has-lyric="!!(musicInfo.ttml || musicInfo.lrc || musicInfo.lxlrc)"
+          :bg-mode="appSetting['playDetail.bgMode']"
+          @ready="handleBackgroundReady($event)"
+          @error="handleBackgroundError"
+        ></AmllBackground>
+        <div :class="$style.backgroundScrim"></div>
 
-      div(:class="$style.headerLayer" :data-tauri-drag-region="isFullscreen ? null : 'deep'")
-        ControlBtnsRightHeader(:class="$style.windowBtnsLayer")
+        <div :class="$style.headerLayer" :data-tauri-drag-region="isFullscreen ? null : 'deep'">
+          <ControlBtnsRightHeader :class="$style.windowBtnsLayer"></ControlBtnsRightHeader>
 
-        div(:class="$style.modePillStage")
-          nav(ref="modePillBarRef" data-tauri-drag-region="false" :class="$style.modePillBar" :aria-label="$t('play_detail__tab_lyrics')")
-            div(
-              v-show="modePillVisible"
-              :class="[$style.modeSlidingPill, { [$style.modePillAnimate]: modePillAnimate }]"
-              :style="modePillStyle"
-              aria-hidden="true"
-            )
-            button(
-              v-for="tab in viewTabs"
-              :key="tab.id"
-              :data-indicator-key="tab.id"
-              type="button"
-              :class="[$style.modePill, { [$style.modePillActive]: activeView === tab.id }]"
-              @click="switchView(tab.id, $event)"
-            )
-              span(:class="$style.modePillText") {{ $t(tab.labelKey) }}
-
-      div(:class="[$style.main, { [$style.mainShowcase]: !isPrimaryView }]")
-        //- Primary Player Views: Cover+Lyrics & Vinyl+Lyrics (share same lyric instance)
-        div(v-show="isPrimaryView" :class="[$style.left, { [$style.panelReveal]: isPrimaryView }]")
-          div(data-tauri-drag-region="false" :class="$style.info")
-            div(:class="$style.artShowcase")
-              div(:class="$style.artGlow" aria-hidden="true")
-              div(
-                v-if="activeView !== 'vinyl'"
-                ref="deckGhostRef"
-                :class="[$style.deckGhostCover, deckGhostActive ? (deckGhostOnTop ? $style.deckGhostTop : $style.deckGhostUnder) : $style.deckGhostIdle]"
-                :style="deckGhostStyle"
+          <div :class="$style.modePillStage">
+            <nav ref="modePillBarRef" data-tauri-drag-region="false" :class="$style.modePillBar" :aria-label="$t('play_detail__tab_lyrics')">
+              <div
+                v-show="modePillVisible"
+                :class="[$style.modeSlidingPill, { [$style.modePillAnimate]: modePillAnimate }]"
+                :style="modePillStyle"
                 aria-hidden="true"
-              )
-                img(v-if="deckGhostPic" :src="deckGhostPic" :class="$style.deckGhostImg" alt="" loading="eager" decoding="async")
-              transition(
-                :enter-active-class="$style.artSwitchEnterActive"
-                :enter-from-class="$style.artSwitchEnterFrom"
-                :leave-active-class="$style.artSwitchLeaveActive"
-                :leave-to-class="$style.artSwitchLeaveTo"
-              )
-                //- Mode A: Apple Music Artwork / Live Motion Cover
-                div(
+              ></div>
+              <button
+                v-for="tab in viewTabs"
+                :key="tab.id"
+                :data-indicator-key="tab.id"
+                type="button"
+                :class="[$style.modePill, { [$style.modePillActive]: activeView === tab.id }]"
+                @click="switchView(tab.id, $event)"
+              >
+                <span :class="$style.modePillText">{{ $t(tab.labelKey) }}</span>
+              </button>
+            </nav>
+          </div>
+        </div>
+
+        <div :class="[$style.main, { [$style.mainShowcase]: !isPrimaryView }]">
+          <div v-show="isPrimaryView" :class="[$style.left, { [$style.panelReveal]: isPrimaryView }]">
+            <div data-tauri-drag-region="false" :class="$style.info">
+              <div :class="$style.artShowcase">
+                <div :class="$style.artGlow" aria-hidden="true"></div>
+                <div
                   v-if="activeView !== 'vinyl'"
-                  key="cover"
-                  :class="$style.coverStage"
-                )
-                  div(
-                    ref="coverPlayScaleRef"
-                    :class="[$style.coverPlayScale, { [$style.coverPlaying]: isCoverPlaying }]"
-                  )
-                    div(
-                      ref="coverFrameRef"
-                      :class="$style.coverFrame"
-                      ignore-tip
-                      :aria-label="$t('cover_picker__title')"
-                      @click="openCoverSourceModal"
-                    )
-                      AppleMusicCover(
-                        v-if="playMusicInfo.musicInfo"
-                        :class="$style.coverMedia"
-                        :music-info="playMusicInfo.musicInfo"
-                        :fallback-src="musicInfo.pic"
-                        :cover-override="coverOverride"
-                        :is-playing="isPlay"
-                      )
-                      div(v-else :class="$style.emptyArtPlaceholder")
-                        Disc3(:size="48" :stroke-width="1.5" aria-hidden="true")
-                      button(
-                        v-if="playMusicInfo.musicInfo"
-                        type="button"
-                        :class="$style.artHoverPill"
-                        @click.stop="openCoverSourceModal"
-                      )
-                        ImageIcon(:size="13" :stroke-width="2" aria-hidden="true")
-                        span {{ $t('play_detail__tool_cover') }}
+                  ref="deckGhostRef"
+                  :class="[$style.deckGhostCover, deckGhostActive ? (deckGhostOnTop ? $style.deckGhostTop : $style.deckGhostUnder) : $style.deckGhostIdle]"
+                  :style="deckGhostStyle"
+                  aria-hidden="true"
+                >
+                  <img v-if="deckGhostPic" :src="deckGhostPic" :class="$style.deckGhostImg" alt="" loading="eager" decoding="async">
+                </div>
+                <transition
+                  :enter-active-class="$style.artSwitchEnterActive"
+                  :enter-from-class="$style.artSwitchEnterFrom"
+                  :leave-active-class="$style.artSwitchLeaveActive"
+                  :leave-to-class="$style.artSwitchLeaveTo"
+                >
+                  <div
+                    v-if="activeView !== 'vinyl'"
+                    key="cover"
+                    :class="$style.coverStage"
+                  >
+                    <div
+                      ref="coverPlayScaleRef"
+                      :class="[$style.coverPlayScale, { [$style.coverPlaying]: isCoverPlaying }]"
+                    >
+                      <div
+                        ref="coverFrameRef"
+                        :class="$style.coverFrame"
+                        ignore-tip
+                        :aria-label="$t('cover_picker__title')"
+                        @click="openCoverSourceModal"
+                      >
+                        <AppleMusicCover
+                          v-if="playMusicInfo.musicInfo"
+                          :class="$style.coverMedia"
+                          :music-info="playMusicInfo.musicInfo"
+                          :fallback-src="musicInfo.pic"
+                          :cover-override="coverOverride"
+                          :is-playing="isPlay"
+                        ></AppleMusicCover>
+                        <div v-else :class="$style.emptyArtPlaceholder">
+                          <Disc3 :size="48" :stroke-width="1.5" aria-hidden="true"></Disc3>
+                        </div>
+                        <button
+                          v-if="playMusicInfo.musicInfo"
+                          type="button"
+                          :class="$style.artHoverPill"
+                          @click.stop="openCoverSourceModal"
+                        >
+                          <ImageIcon :size="13" :stroke-width="2" aria-hidden="true"></ImageIcon>
+                          <span>{{ $t('play_detail__tool_cover') }}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                  <div
+                    v-else
+                    key="vinyl"
+                    :class="$style.vinylStage"
+                    ignore-tip
+                    :aria-label="$t('cover_picker__title')"
+                    @click="openCoverSourceModal"
+                  >
+                    <div :class="[$style.vinylDisc, { [$style.vinylSpinning]: isPlay }]">
+                      <div :class="$style.vinylGrooves" aria-hidden="true"></div>
+                      <div :class="$style.vinylLabel">
+                        <AppleMusicCover
+                          v-if="playMusicInfo.musicInfo"
+                          :class="$style.vinylCoverMedia"
+                          :music-info="playMusicInfo.musicInfo"
+                          :fallback-src="musicInfo.pic"
+                          :cover-override="coverOverride"
+                          :is-playing="isPlay"
+                        ></AppleMusicCover>
+                        <div v-else :class="$style.emptyArtPlaceholder">
+                          <Disc3 :size="36" :stroke-width="1.5" aria-hidden="true"></Disc3>
+                        </div>
+                      </div>
+                      <div :class="$style.vinylSpindle" aria-hidden="true"></div>
+                    </div>
+                    <div :class="$style.vinylSheen" aria-hidden="true"></div>
+                    <svg :class="[$style.tonearm, { [$style.tonearmEngaged]: isPlay }]" viewBox="0 0 120 220" aria-hidden="true">
+                      <circle cx="86" cy="28" r="14" fill="rgba(255, 255, 255, 0.16)" stroke="rgba(255, 255, 255, 0.34)" stroke-width="2"></circle>
+                      <circle cx="86" cy="28" r="5" fill="#e5e5ea"></circle>
+                      <path d="M86 38 L82 142 L64 176" fill="none" stroke="rgba(240, 240, 245, 0.88)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"></path>
+                      <rect x="54" y="172" width="16" height="24" rx="4" transform="rotate(24 62 184)" fill="#f2f2f7"></rect>
+                    </svg>
+                  </div>
+                </transition>
+              </div>
 
-                //- Mode B: Turntable Vinyl Record
-                div(
-                  v-else
-                  key="vinyl"
-                  :class="$style.vinylStage"
-                  ignore-tip
-                  :aria-label="$t('cover_picker__title')"
-                  @click="openCoverSourceModal"
-                )
-                  div(:class="[$style.vinylDisc, { [$style.vinylSpinning]: isPlay }]")
-                    div(:class="$style.vinylGrooves" aria-hidden="true")
-                    div(:class="$style.vinylLabel")
-                      AppleMusicCover(
-                        v-if="playMusicInfo.musicInfo"
-                        :class="$style.vinylCoverMedia"
-                        :music-info="playMusicInfo.musicInfo"
-                        :fallback-src="musicInfo.pic"
-                        :cover-override="coverOverride"
-                        :is-playing="isPlay"
-                      )
-                      div(v-else :class="$style.emptyArtPlaceholder")
-                        Disc3(:size="36" :stroke-width="1.5" aria-hidden="true")
-                    div(:class="$style.vinylSpindle" aria-hidden="true")
-                  div(:class="$style.vinylSheen" aria-hidden="true")
-                  svg(:class="[$style.tonearm, { [$style.tonearmEngaged]: isPlay }]" viewBox="0 0 120 220" aria-hidden="true")
-                    circle(cx="86" cy="28" r="14" fill="rgba(255, 255, 255, 0.16)" stroke="rgba(255, 255, 255, 0.34)" stroke-width="2")
-                    circle(cx="86" cy="28" r="5" fill="#e5e5ea")
-                    path(d="M86 38 L82 142 L64 176" fill="none" stroke="rgba(240, 240, 245, 0.88)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round")
-                    rect(x="54" y="172" width="16" height="24" rx="4" transform="rotate(24 62 184)" fill="#f2f2f7")
+              <div :class="[$style.trackMeta, { [$style.trackEnter]: isTrackEntering }]">
+                <h1 :class="$style.trackTitle" :title="musicInfo.name">{{ musicInfo.name }}</h1>
+                <div :class="$style.trackSubRow">
+                  <p :class="$style.trackArtist">
+                    <common-singer-links
+                      v-if="playMusicInfo.musicInfo"
+                      :source="playMusicInfo.musicInfo.source"
+                      :singer="musicInfo.singer"
+                      @navigate="hide"
+                    ></common-singer-links>
+                    <span v-else>{{ musicInfo.singer }}</span>
+                  </p>
+                </div>
+                <div v-if="musicInfo.album" :class="$style.trackAlbumRow">
+                  <span
+                    v-if="canOpenCurrentAlbum"
+                    :class="['select', $style.albumLink]"
+                    :aria-label="musicInfo.album"
+                    @click.stop="handleAlbumLink"
+                  >{{ musicInfo.album }}</span>
+                  <span v-else :class="$style.albumText" :aria-label="musicInfo.album">{{ musicInfo.album }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
 
-            div(:class="[$style.trackMeta, { [$style.trackEnter]: isTrackEntering }]")
-              h1(:class="$style.trackTitle" :title="musicInfo.name") {{ musicInfo.name }}
-              div(:class="$style.trackSubRow")
-                p(:class="$style.trackArtist")
-                  common-singer-links(
-                    v-if="playMusicInfo.musicInfo"
-                    :source="playMusicInfo.musicInfo.source"
-                    :singer="musicInfo.singer"
-                    @navigate="hide"
-                  )
-                  span(v-else) {{ musicInfo.singer }}
-              div(v-if="musicInfo.album" :class="$style.trackAlbumRow")
-                span(
-                  v-if="canOpenCurrentAlbum"
-                  :class="['select', $style.albumLink]"
-                  :aria-label="musicInfo.album"
-                  @click.stop="handleAlbumLink"
-                ) {{ musicInfo.album }}
-                span(v-else :class="$style.albumText" :aria-label="musicInfo.album") {{ musicInfo.album }}
+          <div v-show="isPrimaryView" data-tauri-drag-region="false" :class="[$style.lyricSlot, { [$style.panelReveal]: isPrimaryView }]">
+            <transition enter-active-class="animated-quick fadeIn" leave-active-class="animated-quick fadeOut">
+              <div v-if="visibled && lyricRenderMode != 'legacy'" :class="$style.right" :style="{ '--amll-lp-font-size': lyricFontSize + 'rem', '--playDetail-lrc-font-weight': String(lyricFontWeight), '--playDetail-lrc-font-family': lyricFontFamily }">
+                <AmllLyricPlayer
+                  v-if="showAmllLyricPlayer"
+                  :music-id="musicInfo.id"
+                  :source="musicInfo"
+                  :now-play-time="playProgress.nowPlayTime"
+                  :is-playing="isPlay"
+                  :visible="isPrimaryView"
+                  :playback-rate="playbackRate"
+                  :lyric-offset="lyric.offset"
+                  :temp-offset="lyric.tempOffset"
+                  :align="appSetting['playDetail.style.align']"
+                  :font-size="lyricFontSize"
+                  :font-weight="lyricFontWeight"
+                  :font-family="lyricFontFamily"
+                  :show-translation="appSetting['player.isShowLyricTranslation']"
+                  :show-romanization="appSetting['player.isShowLyricRoma']"
+                  :swap-extended-lyrics="appSetting['player.isSwapLyricTranslationAndRoma']"
+                  :use-word-lyrics="appSetting['player.isPlayLxlrc']"
+                  @seek="handleAmllSeek"
+                  @contextmenu="handleShowLyricMenu"
+                  @error="handleAmllError"
+                  @untimed="handleAmllUntimed"
+                ></AmllLyricPlayer>
+                <UntimedLyricPlayer
+                  v-else-if="hasUntimedLyric && !isLyricLoading"
+                  :key="musicInfo.id"
+                  :lines="untimedLyricLines"
+                  :music-id="musicInfo.id"
+                  :align="appSetting['playDetail.style.align']"
+                  :font-size="lyricFontSize"
+                  @contextmenu="handleShowLyricMenu"
+                ></UntimedLyricPlayer>
+                <div
+                  v-else-if="!isLyricLoading"
+                  :class="$style.emptyPlaceholder"
+                  @contextmenu.stop.prevent="handleShowLyricMenu"
+                >
+                  <div :class="$style.emptyText">{{ $t('player__no_lyric') || '无歌词' }}</div>
+                </div>
+                <div v-if="hasAmllTimedLyric" :class="$style.offsetControls">
+                  <transition enter-active-class="animated fadeIn" leave-active-class="animated fadeOut">
+                    <div v-if="offsetToastVisible" :class="$style.offsetToastPill">{{ offsetToastText }}</div>
+                  </transition>
+                  <div
+                    :class="[$style.offsetBtns, { [$style.offsetBtnsVisible]: offsetToastVisible }]"
+                  >
+                    <button
+                      type="button"
+                      :class="$style.offsetBtn"
+                      :aria-label="$t('lyric_menu__offset_add_100')"
+                      @click.stop="handleAdjustOffset(100, $event)"
+                    >
+                      <span :class="$style.offsetBtnInner">
+                        <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                          <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.477 2 12s4.477 10 10 10 10-4.477 10-10S17.523 2 12 2zm1 6a1 1 0 0 0-2 0v3H8a1 1 0 0 0 0 2h3v3a1 1 0 0 0 2 0v-3h3a1 1 0 0 0 0-2h-3V8z"></path>
+                        </svg>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      :class="$style.offsetBtn"
+                      :aria-label="$t('lyric_menu__offset_dec_100')"
+                      @click.stop="handleAdjustOffset(-100, $event)"
+                    >
+                      <span :class="$style.offsetBtnInner">
+                        <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                          <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.477 2 12s4.477 10 10 10 10-4.477 10-10S17.523 2 12 2zM8 11a1 1 0 0 0 0 2h8a1 1 0 1 0 0-2H8z"></path>
+                        </svg>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      :class="[$style.offsetBtn, $style.transBtn, { [$style.transBtnActive]: isShowLyricTranslation }]"
+                      :aria-label="isShowLyricTranslation ? $t('player__translation_hide') : $t('player__translation_show')"
+                      @click.stop="handleToggleTranslation($event)"
+                    >
+                      <span :class="$style.offsetBtnInner">
+                        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M8.25 3v2.5M3.25 5.5h10M10.75 5.5c-.6 3.8-3 6.7-7.25 8.5M5.75 8c1.5 2.3 3.8 4.3 6.75 5.8"></path>
+                          <path d="M12.75 20.5 16.75 11.5l4 9M14.1 17.5h5.3"></path>
+                        </svg>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+                <LyricMenu
+                  v-if="lyricMenuVisible"
+                  v-model="lyricMenuVisible"
+                  :xy="lyricMenuXY"
+                  :lyric-info="lyricInfo"
+                  @update-lyric="handleUpdateLyric"
+                ></LyricMenu>
+              </div>
+              <LyricPlayer v-else-if="visibled && lyricRenderMode == 'legacy'"></LyricPlayer>
+            </transition>
+          </div>
 
-        div(v-show="isPrimaryView" data-tauri-drag-region="false" :class="[$style.lyricSlot, { [$style.panelReveal]: isPrimaryView }]")
-          transition(enter-active-class="animated-quick fadeIn" leave-active-class="animated-quick fadeOut")
-            div(v-if="visibled && lyricRenderMode != 'legacy'" :class="$style.right" :style="{ '--amll-lp-font-size': lyricFontSize + 'rem', '--playDetail-lrc-font-weight': String(lyricFontWeight), '--playDetail-lrc-font-family': lyricFontFamily }")
-              AmllLyricPlayer(
-                v-if="showAmllLyricPlayer"
-                :music-id="musicInfo.id"
-                :source="musicInfo"
-                :now-play-time="playProgress.nowPlayTime"
-                :is-playing="isPlay"
-                :visible="isPrimaryView"
-                :playback-rate="playbackRate"
-                :lyric-offset="lyric.offset"
-                :temp-offset="lyric.tempOffset"
-                :align="appSetting['playDetail.style.align']"
-                :font-size="lyricFontSize"
-                :font-weight="lyricFontWeight"
-                :font-family="lyricFontFamily"
-                :show-translation="appSetting['player.isShowLyricTranslation']"
-                :show-romanization="appSetting['player.isShowLyricRoma']"
-                :swap-extended-lyrics="appSetting['player.isSwapLyricTranslationAndRoma']"
-                :use-word-lyrics="appSetting['player.isPlayLxlrc']"
-                @seek="handleAmllSeek"
-                @contextmenu="handleShowLyricMenu"
-                @error="handleAmllError"
-              )
-              UntimedLyricPlayer(
-                v-else-if="hasUntimedLyric && !isLyricLoading"
-                :key="musicInfo.id"
-                :lines="untimedLyricLines"
-                :music-id="musicInfo.id"
-                :align="appSetting['playDetail.style.align']"
-                :font-size="lyricFontSize"
-                @contextmenu="handleShowLyricMenu"
-              )
-              div(
-                v-else-if="!isLyricLoading"
-                :class="$style.emptyPlaceholder"
-                @contextmenu.stop.prevent="handleShowLyricMenu"
-              )
-                div(:class="$style.emptyText") {{ $t('player__no_lyric') || '无歌词' }}
-              div(v-if="hasAmllTimedLyric" :class="$style.offsetControls")
-                transition(enter-active-class="animated fadeIn" leave-active-class="animated fadeOut")
-                  div(v-if="offsetToastVisible" :class="$style.offsetToastPill") {{ offsetToastText }}
-                div(
-                  :class="[$style.offsetBtns, { [$style.offsetBtnsVisible]: offsetToastVisible }]"
-                )
-                  button(
-                    type="button"
-                    :class="$style.offsetBtn"
-                    :aria-label="$t('lyric_menu__offset_add_100')"
-                    @click.stop="handleAdjustOffset(100, $event)"
-                  )
-                    span(:class="$style.offsetBtnInner")
-                      svg(viewBox="0 0 24 24" width="20" height="20" fill="currentColor")
-                        path(fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.477 2 12s4.477 10 10 10 10-4.477 10-10S17.523 2 12 2zm1 6a1 1 0 0 0-2 0v3H8a1 1 0 0 0 0 2h3v3a1 1 0 0 0 2 0v-3h3a1 1 0 0 0 0-2h-3V8z")
-                  button(
-                    type="button"
-                    :class="$style.offsetBtn"
-                    :aria-label="$t('lyric_menu__offset_dec_100')"
-                    @click.stop="handleAdjustOffset(-100, $event)"
-                  )
-                    span(:class="$style.offsetBtnInner")
-                      svg(viewBox="0 0 24 24" width="20" height="20" fill="currentColor")
-                        path(fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.477 2 12s4.477 10 10 10 10-4.477 10-10S17.523 2 12 2zM8 11a1 1 0 0 0 0 2h8a1 1 0 1 0 0-2H8z")
-                  button(
-                    type="button"
-                    :class="[$style.offsetBtn, $style.transBtn, { [$style.transBtnActive]: isShowLyricTranslation }]"
-                    :aria-label="isShowLyricTranslation ? $t('player__translation_hide') : $t('player__translation_show')"
-                    @click.stop="handleToggleTranslation($event)"
-                  )
-                    span(:class="$style.offsetBtnInner")
-                      svg(viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round")
-                        path(d="M8.25 3v2.5M3.25 5.5h10M10.75 5.5c-.6 3.8-3 6.7-7.25 8.5M5.75 8c1.5 2.3 3.8 4.3 6.75 5.8")
-                        path(d="M12.75 20.5 16.75 11.5l4 9M14.1 17.5h5.3")
-              LyricMenu(
-                v-if="lyricMenuVisible"
-                v-model="lyricMenuVisible"
-                :xy="lyricMenuXY"
-                :lyric-info="lyricInfo"
-                @update-lyric="handleUpdateLyric"
-              )
-            LyricPlayer(v-else-if="visibled && lyricRenderMode == 'legacy'")
-
-        //- Secondary View Left Column: Comments or Integrated Queue
-        div(v-show="!isPrimaryView" data-tauri-drag-region="false" :class="[$style.secondaryPanelCol, { [$style.panelReveal]: !isPrimaryView }]")
-          transition(
-            :enter-active-class="$style.subPanelEnterActive"
-            :enter-from-class="$style.subPanelEnterFrom"
-            :leave-active-class="$style.subPanelLeaveActive"
-            :leave-to-class="$style.subPanelLeaveTo"
-          )
-            music-comment(
-              v-if="visibled && commentMounted"
-              v-show="activeView === 'comments'"
-              :show="activeView === 'comments'"
-              :music-info="playMusicInfo.musicInfo"
-              :music-name="musicInfo.name"
-              :singer="musicInfo.singer"
-              :album="musicInfo.album"
-              @close="returnToPrimaryView"
-            )
-          transition(
-            :enter-active-class="$style.subPanelEnterActive"
-            :enter-from-class="$style.subPanelEnterFrom"
-            :leave-active-class="$style.subPanelLeaveActive"
-            :leave-to-class="$style.subPanelLeaveTo"
-          )
-            PlayDetailQueue(
-              v-if="visibled && queueMounted"
-              v-show="activeView === 'queue'"
-              :active="activeView === 'queue'"
-            )
-
-        //- Secondary View Right Column: Tilted Floating Artwork Showcase (YesPlayMusic v3.0)
-        div(v-show="!isPrimaryView" data-tauri-drag-region="false" :class="[$style.showcaseCol, { [$style.panelReveal]: !isPrimaryView }]")
-          div(:class="$style.showcaseStage")
-            div(
-              :class="[$style.tiltedArtWrap, activeView === 'comments' ? $style.tiltRight : $style.tiltLeft]"
-              :title="$t('play_detail__back_to_playing')"
-              @click="returnToPrimaryView"
-            )
-              div(:class="$style.artGlow" aria-hidden="true")
-              AppleMusicCover(
-                v-if="!isPrimaryView && playMusicInfo.musicInfo"
-                :class="$style.tiltedArt"
+          <div v-show="!isPrimaryView" data-tauri-drag-region="false" :class="[$style.secondaryPanelCol, { [$style.panelReveal]: !isPrimaryView }]">
+            <transition
+              :enter-active-class="$style.subPanelEnterActive"
+              :enter-from-class="$style.subPanelEnterFrom"
+              :leave-active-class="$style.subPanelLeaveActive"
+              :leave-to-class="$style.subPanelLeaveTo"
+            >
+              <music-comment
+                v-if="visibled && commentMounted"
+                v-show="activeView === 'comments'"
+                :show="activeView === 'comments'"
                 :music-info="playMusicInfo.musicInfo"
-                :fallback-src="musicInfo.pic"
-                :cover-override="coverOverride"
-                :is-playing="isPlay && !isPrimaryView"
-              )
-              div(v-else-if="!isPrimaryView" :class="[$style.tiltedArt, $style.emptyArtPlaceholder]")
-                Disc3(:size="48" :stroke-width="1.5" aria-hidden="true")
-            transition(
-              :enter-active-class="$style.captionEnterActive"
-              :enter-from-class="$style.captionEnterFrom"
-              :leave-active-class="$style.captionLeaveActive"
-              :leave-to-class="$style.captionLeaveTo"
-            )
-              div(v-if="activeView === 'queue' && musicInfo.name" :class="$style.showcaseCaption")
-                div(:class="$style.showcaseTitle") {{ musicInfo.name }}
-                div(:class="$style.showcaseArtist") {{ musicInfo.singer }}
+                :music-name="musicInfo.name"
+                :singer="musicInfo.singer"
+                :album="musicInfo.album"
+                @close="returnToPrimaryView"
+              ></music-comment>
+            </transition>
+            <transition
+              :enter-active-class="$style.subPanelEnterActive"
+              :enter-from-class="$style.subPanelEnterFrom"
+              :leave-active-class="$style.subPanelLeaveActive"
+              :leave-to-class="$style.subPanelLeaveTo"
+            >
+              <PlayDetailQueue
+                v-if="visibled && queueMounted"
+                v-show="activeView === 'queue'"
+                :active="activeView === 'queue'"
+              ></PlayDetailQueue>
+            </transition>
+          </div>
 
-      play-bar(
-        data-tauri-drag-region="false"
-        :class="$style.footerLayer"
-        :active-view="activeView"
-        @toggle-queue="handleToggleQueue"
-      )
-      transition(enter-active-class="animated-fast fadeIn" leave-active-class="animated-fast fadeOut")
-        common-audio-visualizer(v-if="appSetting['player.audioVisualization'] && visibled")
-      material-modal(:show="isShowSourceModal" :close-btn="false" :dark="true" bg-close="bg-close" teleport="#root" @close="closeSourceModal")
-        LyricSourcePanel(v-if="isShowSourceModal && sourceModalPage == 'lyric'" @close="closeSourceModal" @open-cover="openCoverSourceModal")
-        CoverSourcePanel(v-else-if="isShowSourceModal" @back="openLyricSourceModal" @close="closeSourceModal")
+          <div v-show="!isPrimaryView" data-tauri-drag-region="false" :class="[$style.showcaseCol, { [$style.panelReveal]: !isPrimaryView }]">
+            <div :class="$style.showcaseStage">
+              <div
+                :class="[$style.tiltedArtWrap, activeView === 'comments' ? $style.tiltRight : $style.tiltLeft]"
+                :title="$t('play_detail__back_to_playing')"
+                @click="returnToPrimaryView"
+              >
+                <div :class="$style.artGlow" aria-hidden="true"></div>
+                <AppleMusicCover
+                  v-if="!isPrimaryView && playMusicInfo.musicInfo"
+                  :class="$style.tiltedArt"
+                  :music-info="playMusicInfo.musicInfo"
+                  :fallback-src="musicInfo.pic"
+                  :cover-override="coverOverride"
+                  :is-playing="isPlay && !isPrimaryView"
+                ></AppleMusicCover>
+                <div v-else-if="!isPrimaryView" :class="[$style.tiltedArt, $style.emptyArtPlaceholder]">
+                  <Disc3 :size="48" :stroke-width="1.5" aria-hidden="true"></Disc3>
+                </div>
+              </div>
+              <transition
+                :enter-active-class="$style.captionEnterActive"
+                :enter-from-class="$style.captionEnterFrom"
+                :leave-active-class="$style.captionLeaveActive"
+                :leave-to-class="$style.captionLeaveTo"
+              >
+                <div v-if="activeView === 'queue' && musicInfo.name" :class="$style.showcaseCaption">
+                  <div :class="$style.showcaseTitle">{{ musicInfo.name }}</div>
+                  <div :class="$style.showcaseArtist">{{ musicInfo.singer }}</div>
+                </div>
+              </transition>
+            </div>
+          </div>
+        </div>
+
+        <play-bar
+          data-tauri-drag-region="false"
+          :class="$style.footerLayer"
+          :active-view="activeView"
+          @toggle-queue="handleToggleQueue"
+        ></play-bar>
+        <transition enter-active-class="animated-fast fadeIn" leave-active-class="animated-fast fadeOut">
+          <common-audio-visualizer v-if="appSetting['player.audioVisualization'] && visibled"></common-audio-visualizer>
+        </transition>
+        <material-modal :show="isShowSourceModal" :close-btn="false" :dark="true" bg-close="bg-close" teleport="#root" @close="closeSourceModal">
+          <LyricSourcePanel v-if="isShowSourceModal && sourceModalPage == 'lyric'" @close="closeSourceModal" @open-cover="openCoverSourceModal"></LyricSourcePanel>
+          <CoverSourcePanel v-else-if="isShowSourceModal" @back="openLyricSourceModal" @close="closeSourceModal"></CoverSourcePanel>
+        </material-modal>
+      </div>
+    </transition>
+  </div>
 </template>
 
 
@@ -494,6 +543,12 @@ export default {
       mode: 'pill',
     })
     const lyricRenderMode = ref('amll')
+    const amllUntimedLines = ref([])
+    const amllTimedFailed = ref(false)
+    const resetAmllFallbackState = () => {
+      amllUntimedLines.value = []
+      amllTimedFailed.value = false
+    }
     const backgroundReady = ref(false)
     const backgroundFailed = ref(false)
     const coverSource = ref(musicInfo.pic)
@@ -624,8 +679,12 @@ export default {
         hadAmllTimedLyric.value = false
       }
     }, { immediate: true })
-    const showAmllLyricPlayer = computed(() => hasAmllTimedLyric.value || (isLyricLoading.value && hadAmllTimedLyric.value))
+    const showAmllLyricPlayer = computed(() => {
+      if (amllUntimedLines.value.length || amllTimedFailed.value) return false
+      return hasAmllTimedLyric.value || (isLyricLoading.value && hadAmllTimedLyric.value)
+    })
     const untimedLyricLines = computed(() => {
+      if (amllUntimedLines.value.length) return amllUntimedLines.value
       if (hasAmllTimedLyric.value) return []
       const raw = musicInfo.lrc ?? musicInfo.lxlrc
       if (!raw) return []
@@ -769,6 +828,7 @@ export default {
 
       coverSource.value = musicInfo.pic
       lyricRenderMode.value = 'amll'
+      resetAmllFallbackState()
       backgroundReady.value = false
       backgroundFailed.value = false
       visibled.value = true
@@ -808,6 +868,7 @@ export default {
       queueMounted.value = false
       coverSource.value = ''
       lyricRenderMode.value = 'amll'
+      resetAmllFallbackState()
       backgroundReady.value = false
       backgroundFailed.value = false
       lyricMenuVisible.value = false
@@ -818,8 +879,15 @@ export default {
       requestIdleCacheTrim()
     }
 
+    const handleAmllUntimed = lines => {
+      amllTimedFailed.value = false
+      amllUntimedLines.value = Array.isArray(lines) ? lines : []
+    }
+
     const handleAmllError = error => {
       console.warn('[PlayDetail] AMLL lyric failed, falling back to legacy player', error)
+      amllUntimedLines.value = []
+      amllTimedFailed.value = true
       lyricRenderMode.value = hasLegacyLyric.value ? 'legacy' : 'amll'
     }
 
@@ -1123,11 +1191,15 @@ export default {
       if (id == previous?.[0]) return
       if (previous?.[0] && visibled.value) triggerTrackTransition(prevPic)
       lyricRenderMode.value = 'amll'
+      resetAmllFallbackState()
       lyricMenuVisible.value = false
     })
 
     watch(() => [musicInfo.lrc, musicInfo.lxlrc, musicInfo.ttml], (value, previous) => {
-      if (value.some((item, index) => item != previous?.[index])) lyricRenderMode.value = 'amll'
+      if (value.some((item, index) => item != previous?.[index])) {
+        lyricRenderMode.value = 'amll'
+        resetAmllFallbackState()
+      }
     })
 
 
@@ -1186,6 +1258,7 @@ export default {
       handleBeforeLeave,
       handleAfterLeave,
       handleAmllError,
+      handleAmllUntimed,
       handleBackgroundReady,
       handleBackgroundError,
       handleAmllSeek,
@@ -1909,6 +1982,8 @@ export default {
   position: relative;
   width: min(100%, 56vh, 390px);
   aspect-ratio: 1;
+  isolation: isolate;
+  transform: translateZ(0);
 }
 
 .tiltedArtWrap {
@@ -1916,19 +1991,21 @@ export default {
   width: 100%;
   height: 100%;
   cursor: pointer;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) rotate(0deg) scale3d(1, 1, 1);
   .mixin-motion-crisp();
   transition: transform 400ms var(--motion-ease-snappy);
 
   &.tiltRight {
-    transform: rotate(3.2deg);
+    transform: translate3d(0, 0, 0) rotate(3.2deg) scale3d(1, 1, 1);
   }
 
   &.tiltLeft {
-    transform: rotate(-2.4deg);
+    transform: translate3d(0, 0, 0) rotate(-2.4deg) scale3d(1, 1, 1);
   }
 
   &:hover {
-    transform: rotate(0deg) scale(1.015);
+    transform: translate3d(0, 0, 0) rotate(0deg) scale3d(1.015, 1.015, 1);
   }
 }
 

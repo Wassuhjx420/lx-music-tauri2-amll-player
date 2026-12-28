@@ -1,12 +1,11 @@
 import Lyric from '@common/utils/lyric-font-player'
-import { getAnalyser, getCurrentTime as getPlayerCurrentTime } from '@renderer/plugins/player'
+import { getCurrentTime as getPlayerCurrentTime } from '@renderer/plugins/player'
 import { lyric, setLines, setOffset, setTempOffset, setText } from '@renderer/store/player/lyric'
 import { isPlay, musicInfo } from '@renderer/store/player/state'
 import { setStatusText } from '@renderer/store/player/action'
 import { markRawList } from '@common/utils/vueTools'
 import { invoke } from '@tauri-apps/api/core'
 import { appSetting } from '@renderer/store/setting'
-import { onNewDesktopLyricProcess } from '@renderer/utils/ipc'
 import { onWindowSleep, onWindowWake } from '@renderer/core/windowLifecycle'
 import { convertTtmlToLrc } from '@renderer/core/music/lyricProvider'
 
@@ -15,75 +14,7 @@ const getCurrentTime = () => {
 }
 
 let lrc: Lyric
-let desktopLyricPort: Electron.IpcRendererEvent['ports'][0] | null = null
-const analyserTools: {
-  dataArray: Uint8Array
-  bufferLength: number
-  analyser: AnalyserNode | null
-  sendDataArray: () => void
-} = {
-  dataArray: new Uint8Array(),
-  bufferLength: 0,
-  analyser: null,
-  sendDataArray() {
-    if (this.analyser == null) {
-      this.analyser = getAnalyser()
-      // console.log(this.analyser)
-      if (!this.analyser) return
-      this.bufferLength = this.analyser.frequencyBinCount
-    }
-    const dataArray = new Uint8Array(this.bufferLength)
-    this.analyser.getByteFrequencyData(dataArray)
-    sendDesktopLyricInfo({
-      action: 'send_analyser_data_array',
-      data: dataArray,
-    }, [dataArray.buffer])
-  },
-}
 
-export const sendDesktopLyricInfo = (info: LX.DesktopLyric.LyricActions, transferList?: Transferable[]) => {
-  if (desktopLyricPort == null) return
-  if (transferList) desktopLyricPort.postMessage(info, transferList)
-  else desktopLyricPort.postMessage(info)
-}
-const handleDesktopLyricMessage = (action: LX.DesktopLyric.WinMainActions) => {
-  switch (action) {
-    case 'get_info':
-      sendDesktopLyricInfo({
-        action: 'set_info',
-        data: {
-          id: musicInfo.id,
-          singer: musicInfo.singer,
-          name: musicInfo.name,
-          album: musicInfo.album,
-          lrc: musicInfo.lrc,
-          tlrc: musicInfo.tlrc,
-          rlrc: musicInfo.rlrc,
-          lxlrc: musicInfo.lxlrc,
-          // pic: musicInfo.pic,
-          isPlay: isPlay.value,
-          line: lyric.line,
-          played_time: getCurrentTime(),
-        },
-      })
-      break
-    case 'get_status':
-      sendDesktopLyricInfo({
-        action: 'set_status',
-        data: {
-          isPlay: isPlay.value,
-          line: lyric.line,
-          played_time: getCurrentTime(),
-        },
-      })
-      break
-    case 'get_analyser_data_array':
-      analyserTools.sendDataArray()
-      break
-    default:
-      break
-  }
-}
 export const init = () => {
   lrc = new Lyric({
     shadowContent: false,
@@ -108,24 +39,6 @@ export const init = () => {
     // offset: 80,
   })
   lrc.setLyric('')
-
-  onNewDesktopLyricProcess(({ event }) => {
-    console.log('onNewDesktopLyricProcess')
-    const [port] = event.ports
-    desktopLyricPort = port
-
-    port.onmessage = ({ data }) => {
-      handleDesktopLyricMessage(data.action)
-      // The event data can be any serializable object (and the event could even
-      // carry other MessagePorts with it!)
-      // const result = doWork(event.data)
-      // port.postMessage(result)
-    }
-
-    port.onmessageerror = (event) => {
-      console.log('onmessageerror', event)
-    }
-  })
 
   onWindowSleep(() => {
     if (!appSetting['player.isShowStatusBarLyric'] && !appSetting['openAPI.enable']) {
@@ -168,19 +81,13 @@ export const setLyricOffset = (offset: number) => {
   const tempOffset = offset - lyric.offset
   setTempOffset(tempOffset)
   lrc.setOffset(tempOffset)
-  sendDesktopLyricInfo({
-    action: 'set_offset',
-    data: tempOffset,
-  })
   if (musicInfo.id) persistLyricOffset(musicInfo.id, Math.round(tempOffset))
 
   if (isPlay.value) {
+    const targetId = musicInfo.id
     setTimeout(() => {
+      if (!isPlay.value || musicInfo.id !== targetId) return
       const time = getCurrentTime()
-      sendDesktopLyricInfo({
-        action: 'set_play',
-        data: time,
-      })
       lrc.play(time)
     })
   }
@@ -190,7 +97,9 @@ export const setPlaybackRate = (rate: number) => {
   lrc.setPlaybackRate(rate)
 
   if (isPlay.value) {
+    const targetId = musicInfo.id
     setTimeout(() => {
+      if (!isPlay.value || musicInfo.id !== targetId) return
       const time = getCurrentTime()
       lrc.play(time)
     })
@@ -238,15 +147,6 @@ export const setLyric = () => {
 
   if (primaryLrc) {
     lrc.setLyric(primaryLrc, extendedLyrics)
-    sendDesktopLyricInfo({
-      action: 'set_lyric',
-      data: {
-        lrc: musicInfo.lrc,
-        tlrc: musicInfo.tlrc,
-        rlrc: musicInfo.rlrc,
-        lxlrc: musicInfo.lxlrc,
-      },
-    })
     const targetId = musicInfo.id
     void invoke<number>('lyric_offset_get', { id: targetId }).then(savedOffset => {
       if (musicInfo.id !== targetId) return
@@ -256,7 +156,6 @@ export const setLyric = () => {
       }
       if (isPlay.value) {
         const time = getCurrentTime()
-        sendDesktopLyricInfo({ action: 'set_play', data: time })
         lrc.play(time)
       } else {
         syncLineToTime(getCurrentTime())
@@ -269,9 +168,10 @@ export const setLyric = () => {
   }
 
   if (isPlay.value) {
+    const targetId = musicInfo.id
     setTimeout(() => {
+      if (!isPlay.value || musicInfo.id !== targetId) return
       const time = getCurrentTime()
-      sendDesktopLyricInfo({ action: 'set_play', data: time })
       lrc.play(time)
     })
   } else {
@@ -283,7 +183,6 @@ export const seek = (timeSec: number) => {
   const timeMs = Math.max(0, (Number.isFinite(timeSec) ? timeSec : 0) * 1000)
   if (isPlay.value) {
     lrc.play(timeMs)
-    sendDesktopLyricInfo({ action: 'set_play', data: timeMs })
   } else {
     syncLineToTime(timeMs)
   }
@@ -308,37 +207,14 @@ export const play = () => {
   // if (!musicInfo.lrc) return
   const currentTime = getCurrentTime()
   lrc.play(currentTime)
-  sendDesktopLyricInfo({ action: 'set_play', data: currentTime })
 }
 
 export const pause = () => {
   lrc.pause()
-  sendDesktopLyricInfo({ action: 'set_pause' })
 }
 
 export const stop = () => {
   lrc.setLyric('')
-  sendDesktopLyricInfo({ action: 'set_stop' })
   setLines([])
   setText('', 0)
-}
-
-export const sendInfo = () => {
-  sendDesktopLyricInfo({
-    action: 'set_info',
-    data: {
-      id: musicInfo.id,
-      singer: musicInfo.singer,
-      name: musicInfo.name,
-      album: musicInfo.album,
-      lrc: musicInfo.lrc,
-      tlrc: musicInfo.tlrc,
-      rlrc: musicInfo.rlrc,
-      lxlrc: musicInfo.lxlrc,
-      // pic: musicInfo.pic,
-      isPlay: isPlay.value,
-      line: lyric.line,
-      played_time: getCurrentTime(),
-    },
-  })
 }

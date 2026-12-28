@@ -345,8 +345,13 @@ export const parseAmllLyric = (
     }
   }
 
-  const useWordLyrics = options.useWordLyrics && !!source.lxlrc
-  const mainLines = parseTaggedLines(useWordLyrics ? source.lxlrc : source.lrc)
+  let useWordLyrics = options.useWordLyrics && !!source.lxlrc
+  let mainLines = parseTaggedLines(useWordLyrics ? source.lxlrc : source.lrc)
+
+  if (!mainLines.length && useWordLyrics && source.lrc) {
+    useWordLyrics = false
+    mainLines = parseTaggedLines(source.lrc)
+  }
 
   if (!mainLines.length) {
     return { lines: [], untimedLines: [], format: 'lrc', hasTimeline: false }

@@ -1,34 +1,43 @@
-<template lang="pug">
-div(:class="$style.container")
-  ul
-    li(v-for="item in comments" :key="item.id" :class="$style.listItem")
-      div(:class="$style.content")
-        div(:class="$style.left")
-          img(:class="$style.avatar" :src="item.avatar || commentDefImg" decoding="async" @error="handleUserImg")
-        div(:class="$style.right")
-          div(:class="$style.info")
-            div.select(:class="$style.name") {{ item.userName }}
-            time(v-if="item.timeStr" :class="$style.label") {{ timeFormat(item.timeStr) }}
-            span(v-if="item.location" :class="$style.label") {{ $t('comment__location', { location: item.location }) }}
-          p.select(:class="$style.comment_text") {{ item.text }}
-          div(v-if="item.images?.length" :class="$style.comment_images")
-            img(
-              v-for="(url, index) in item.images"
-              :key="index"
-              :src="url"
-              loading="lazy"
-              decoding="async"
-              @click.stop="handlePreviewImage(url)"
-            )
-          div(v-if="item.likedCount != null" :class="$style.likes")
-            ThumbsUp(:size="12" :stroke-width="2" :class="$style.likesIcon" aria-hidden="true")
-            span {{ item.likedCount }}
-          comment-floor(
-            v-if="item.reply && item.reply.length"
-            :class="$style.reply_floor"
-            :comments="item.reply"
-            @preview-image="handlePreviewImage"
-          )
+<template>
+  <div :class="$style.container">
+    <ul>
+      <li v-for="item in comments" :key="item.id" :class="$style.listItem">
+        <div :class="$style.content">
+          <div :class="$style.left">
+            <img :class="$style.avatar" :src="item.avatar || commentDefImg" decoding="async" @error="handleUserImg">
+          </div>
+          <div :class="$style.right">
+            <div :class="$style.info">
+              <div class="select" :class="$style.name">{{ item.userName }}</div>
+              <time v-if="item.timeStr" :class="$style.label">{{ timeFormat(item.timeStr) }}</time>
+              <span v-if="item.location" :class="$style.label">{{ $t('comment__location', { location: item.location }) }}</span>
+            </div>
+            <p class="select" :class="$style.comment_text">{{ item.text }}</p>
+            <div v-if="item.images?.length" :class="$style.comment_images">
+              <img
+                v-for="(url, index) in item.images"
+                :key="index"
+                :src="url"
+                loading="lazy"
+                decoding="async"
+                @click.stop="handlePreviewImage(url)"
+              >
+            </div>
+            <div v-if="item.likedCount != null" :class="$style.likes">
+              <ThumbsUp :size="12" :stroke-width="2" :class="$style.likesIcon" aria-hidden="true"></ThumbsUp>
+              <span>{{ item.likedCount }}</span>
+            </div>
+            <comment-floor
+              v-if="item.reply && item.reply.length"
+              :class="$style.reply_floor"
+              :comments="item.reply"
+              @preview-image="handlePreviewImage"
+            ></comment-floor>
+          </div>
+        </div>
+      </li>
+    </ul>
+  </div>
 </template>
 
 <script>

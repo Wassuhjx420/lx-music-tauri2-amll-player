@@ -1,12 +1,14 @@
-<template lang="pug">
-button(
-  :class="$style.btn"
-  :disabled="!playMusicInfo.musicInfo"
-  :aria-label="$t('lyric_source__title')"
-  @click="openLyricSourceModal"
-)
-  svg(version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="95%" viewBox="0 0 24 24" space="preserve")
-    use(xlink:href="#icon-text")
+<template>
+  <button
+    :class="$style.btn"
+    :disabled="!playMusicInfo.musicInfo"
+    :aria-label="$t('lyric_source__title')"
+    @click="openLyricSourceModal"
+  >
+    <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="95%" viewBox="0 0 24 24" space="preserve">
+      <use xlink:href="#icon-text"></use>
+    </svg>
+  </button>
 </template>
 
 <script>

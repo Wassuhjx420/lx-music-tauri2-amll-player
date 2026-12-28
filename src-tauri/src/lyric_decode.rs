@@ -716,11 +716,192 @@ pub fn decode_qrc_internal(lrc: &str, tlrc: &str, rlrc: &str) -> Result<QrcLyric
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    fn zlib_compress(data: &[u8]) -> Vec<u8> {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn krc_payload(plain: &str) -> String {
+        let compressed = zlib_compress(plain.as_bytes());
+        let mut raw = vec![0x01, 0x02, 0x03, 0x04];
+        for (i, b) in compressed.iter().enumerate() {
+            raw.push(b ^ KRC_KEY[i % KRC_KEY.len()]);
+        }
+        B64.encode(raw)
+    }
+
+    fn kw_payload(compressed_body: &[u8]) -> String {
+        let mut buf = b"tp=content\r\nContent-Type: text/plain\r\n\r\n".to_vec();
+        buf.extend_from_slice(compressed_body);
+        B64.encode(buf)
+    }
 
     #[test]
     fn qrc_des_matches_addon_vector() {
         let input = hex::decode("00000000000000001122334455667788").unwrap();
         let decrypted = qrc_triple_des_decrypt(&input);
         assert_eq!(hex::encode(decrypted), "d4f80aa34ca0b59c4ee8da7ee62c29b4");
+    }
+
+    #[test]
+    fn qrc_des_pads_partial_final_block() {
+        let full = hex::decode("000000000000000011").unwrap();
+        let head = hex::decode("0000000000000000").unwrap();
+        let padded_tail = hex::decode("1100000000000000").unwrap();
+        let dec_full = qrc_triple_des_decrypt(&full);
+        let dec_head = qrc_triple_des_decrypt(&head);
+        let dec_tail = qrc_triple_des_decrypt(&padded_tail);
+        assert_eq!(dec_full.len(), 16);
+        assert_eq!(&dec_full[..8], &dec_head[..]);
+        assert_eq!(&dec_full[8..], &dec_tail[..]);
+    }
+
+    #[test]
+    fn decode_krc_valid_payload_decodes_lx_translation_and_romanization() {
+        let lang_json = serde_json::json!({
+            "content": [
+                { "type": 1, "lyricContent": [["翻译一行"], ["翻译二行"]] },
+                { "type": 0, "lyricContent": [["罗马一行"], ["罗马二行"]] }
+            ]
+        });
+        let lang_b64 = B64.encode(lang_json.to_string());
+        let plain = format!(
+            "[id:$00000000]\n[language:{lang_b64}]\n[1000,500]<0,300,0>Hello <300,200,0>world\n[2000,500]<0,500,0>Second Don&apos;t line\n"
+        );
+        let res = decode_krc(krc_payload(&plain)).expect("valid KRC should decode");
+        assert_eq!(res.lyric, "[00:01.000]Hello world\n[00:02.000]Second Don't line\n");
+        assert_eq!(
+            res.lxlyric,
+            "[00:01.000]<0,300>Hello <300,200>world\n[00:02.000]<0,500>Second Don't line\n"
+        );
+        assert_eq!(res.tlyric, "[00:01.000]翻译一行\n[00:02.000]翻译二行");
+        assert_eq!(res.rlyric, "[00:01.000]罗马一行\n[00:02.000]罗马二行");
+    }
+
+    #[test]
+    fn decode_krc_handles_empty_short_and_malformed_payloads() {
+        let empty = decode_krc(String::new()).expect("empty payload returns empty result");
+        assert!(empty.lyric.is_empty());
+        assert!(empty.lxlyric.is_empty());
+
+        let bad_b64 = decode_krc("not base64!!!".to_string()).unwrap_err();
+        assert!(bad_b64.contains("KRC base64 decode error"), "got: {bad_b64}");
+
+        let too_short = decode_krc(B64.encode([1u8, 2, 3])).unwrap_err();
+        assert!(too_short.contains("too short"), "got: {too_short}");
+
+        // Valid base64 framing but garbage zlib after XOR.
+        let garbage = B64.encode([0u8; 12]);
+        let err = decode_krc(garbage).unwrap_err();
+        assert!(err.contains("zlib inflate failed"), "got: {err}");
+    }
+
+    #[test]
+    fn decode_krc_tolerates_malformed_language_block() {
+        let plain = "[id:$1]\n[language:@@@notb64]\n[3000,200]<0,100>Line\n";
+        let res = decode_krc(krc_payload(plain)).expect("malformed language tag must not fail decode");
+        assert_eq!(res.lxlyric, "[00:03.000]<0,100>Line\n");
+        assert_eq!(res.lyric, "[00:03.000]Line\n");
+        assert!(res.tlyric.is_empty());
+        assert!(res.rlyric.is_empty());
+    }
+
+    #[test]
+    fn html_entity_and_word_tag_helpers_edge_cases() {
+        assert_eq!(
+            decode_html_entities("a&amp;b&lt;c&gt;d&quot;e&apos;f&#65;&#x42;&#x1F600;&nbsp;"),
+            "a&b<c>d\"e'fAB😀\u{00a0}"
+        );
+        assert_eq!(decode_html_entities("plain text"), "plain text");
+        assert_eq!(decode_html_entities("&bogus; & &amp"), "&bogus; & &amp");
+        assert_eq!(decode_html_entities("中文&amp;测试 &amp; &lt;"), "中文&测试 & <");
+        assert_eq!(
+            decode_html_entities("&this_entity_is_way_too_long_to_match;"),
+            "&this_entity_is_way_too_long_to_match;"
+        );
+        assert_eq!(decode_html_entities("&#x110000;"), "&#x110000;");
+
+        assert_eq!(
+            strip_third_word_param("<0,300,0>Hi <10,20,30>there <1,2>kept <a,b,c>also"),
+            "<0,300>Hi <10,20>there <1,2>kept <a,b,c>also"
+        );
+        assert_eq!(strip_third_word_param("<0,300"), "<0,300");
+        assert_eq!(strip_third_word_param("未闭合 < 测试"), "未闭合 < 测试");
+
+        assert_eq!(
+            strip_word_tags("[00:01.00]<0,300>Hello <300,200>world <1,2,3>raw"),
+            "[00:01.00]Hello world <1,2,3>raw"
+        );
+        assert_eq!(strip_word_tags("no tags < here >"), "no tags < here >");
+        assert_eq!(
+            strip_word_tags("<123>x<,5>y<5,>z<a,b>w"),
+            "<123>x<,5>y<5,>z<a,b>w"
+        );
+    }
+
+    #[test]
+    fn decode_kw_lyric_internal_variants_and_errors() {
+        assert_eq!(decode_kw_lyric_internal("", false).unwrap(), "");
+        let bad = decode_kw_lyric_internal("not base64!!", false).unwrap_err();
+        assert!(bad.contains("KW base64 decode error"), "got: {bad}");
+
+        let missing_sep = decode_kw_lyric_internal(&B64.encode(b"tp=content\r\nno-sep"), false)
+            .unwrap_err();
+        assert!(missing_sep.contains("missing header separator"), "got: {missing_sep}");
+
+        let bad_zlib = decode_kw_lyric_internal(
+            &B64.encode(b"tp=content\r\nContent-Type: text\r\n\r\nnot-zlib"),
+            false,
+        )
+        .unwrap_err();
+        assert!(bad_zlib.contains("zlib inflate failed"), "got: {bad_zlib}");
+
+        // Plain GB18030 LRC payload.
+        let (gb_plain, _, _) = GB18030.encode("测试歌词");
+        let input = kw_payload(&zlib_compress(&gb_plain));
+        let out = decode_kw_lyric_internal(&input, false).unwrap();
+        assert_eq!(String::from_utf8(B64.decode(out).unwrap()).unwrap(), "测试歌词");
+
+        // lyricx payload: zlib(base64(gb_bytes XOR KW_KEY)).
+        let (gb_x, _, _) = GB18030.encode("歌词X");
+        let mut xored = gb_x.into_owned();
+        for (i, b) in xored.iter_mut().enumerate() {
+            *b ^= KW_KEY[i % KW_KEY.len()];
+        }
+        let inner_b64 = B64.encode(&xored);
+        let input_x = kw_payload(&zlib_compress(inner_b64.as_bytes()));
+        let out_x = decode_kw_lyric_internal(&input_x, true).unwrap();
+        assert_eq!(String::from_utf8(B64.decode(out_x).unwrap()).unwrap(), "歌词X");
+    }
+
+    #[test]
+    fn decode_qrc_internal_empty_and_malformed_inputs() {
+        let empty = decode_qrc_internal("  ", "", "").unwrap();
+        assert!(empty.lyric.is_empty());
+        assert!(empty.tlyric.is_empty());
+        assert!(empty.rlyric.is_empty());
+
+        let bad_hex = decode_qrc_internal("zz", "", "").unwrap_err();
+        assert!(bad_hex.contains("QRC hex decode error"), "got: {bad_hex}");
+        let odd_hex = decode_qrc_internal("abc", "", "").unwrap_err();
+        assert!(odd_hex.contains("QRC hex decode error"), "got: {odd_hex}");
+
+        // Decrypts to garbage bytes, which must fail zlib inflation without panicking.
+        assert!(decode_qrc_internal("00", "", "").is_err());
+    }
+
+    #[test]
+    fn inflate_zlib_tolerant_recovers_truncated_stream() {
+        let data = b"hello world ".repeat(64);
+        let compressed = zlib_compress(&data);
+        let truncated = &compressed[..compressed.len() - 2];
+        let out = inflate_zlib_tolerant(truncated)
+            .expect("tolerant inflate should recover truncated stream body");
+        assert_eq!(out, data);
     }
 }

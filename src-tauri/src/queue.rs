@@ -146,10 +146,8 @@ impl BackgroundQueueController {
     }
 
     fn main_window(&self) -> Option<tauri::WebviewWindow> {
-        self.app
-            .lock()
-            .as_ref()
-            .and_then(|app| app.get_webview_window("main"))
+        let app = self.app.lock().clone();
+        app.and_then(|app| app.get_webview_window("main"))
     }
 
     pub fn sync_from_frontend(&self, payload: QueueSyncPayload) {
@@ -232,7 +230,8 @@ impl BackgroundQueueController {
             (snapshot_meta, has_track)
         };
 
-        if let Some(app) = self.app.lock().clone() {
+        let app_opt = self.app.lock().clone();
+        if let Some(app) = app_opt {
             app.state::<Arc<crate::platform::taskbar::TaskbarController>>()
                 .update_state(&app, Some(has_track), None, None);
         }
@@ -354,7 +353,8 @@ impl BackgroundQueueController {
         let cur = self.audio.snapshot().volume;
         let next = (cur + delta).clamp(0.0, 1.0);
         self.audio.set_volume(next);
-        if let Some(app) = self.app.lock().clone() {
+        let app_opt = self.app.lock().clone();
+        if let Some(app) = app_opt {
             let storage = app.state::<Arc<AppStorage>>();
             let _ = storage.save_setting(json!({ "player.volume": next }));
         }
@@ -884,7 +884,9 @@ fn parse_interval_ms(interval: &str) -> u64 {
     };
     let mins: u64 = a.parse().unwrap_or(0);
     let secs: u64 = b.parse().unwrap_or(0);
-    (mins * 60 + secs) * 1000
+    mins.saturating_mul(60)
+        .saturating_add(secs)
+        .saturating_mul(1000)
 }
 
 pub fn build_old_music_info_json(minfo: &QueueTrack) -> Value {
@@ -1011,5 +1013,148 @@ mod tests {
         assert_eq!(mapped["songmid"], "001ABC");
         assert_eq!(mapped["strMediaMid"], "001MID");
         assert_eq!(mapped["songId"], 123456);
+    }
+
+    #[test]
+    fn parse_interval_ms_handles_edge_cases_without_overflow() {
+        assert_eq!(parse_interval_ms("03:30"), 210_000);
+        assert_eq!(parse_interval_ms(" 00:05 "), 5_000);
+        assert_eq!(parse_interval_ms(""), 0);
+        assert_eq!(parse_interval_ms("42"), 0);
+        assert_eq!(parse_interval_ms("aa:bb"), 0);
+        assert_eq!(parse_interval_ms("184467440737095516:0"), u64::MAX);
+        assert_eq!(parse_interval_ms("99999999999999999999:0"), 0);
+    }
+
+    #[test]
+    fn coalesce_audio_events_merges_only_consecutive_stream_updates() {
+        let events = vec![
+            AudioInternalEvent::Progress {
+                epoch: 1,
+                position_ms: 1,
+                duration_ms: 10,
+                playback_rate: 1.0,
+                sent_unix_ms: 1,
+            },
+            AudioInternalEvent::Progress {
+                epoch: 1,
+                position_ms: 2,
+                duration_ms: 10,
+                playback_rate: 1.0,
+                sent_unix_ms: 2,
+            },
+            AudioInternalEvent::LowFreq { value: 0.1 },
+            AudioInternalEvent::LowFreq { value: 0.2 },
+            AudioInternalEvent::Spectrum { bins: vec![1, 2] },
+            AudioInternalEvent::Progress {
+                epoch: 1,
+                position_ms: 3,
+                duration_ms: 10,
+                playback_rate: 1.0,
+                sent_unix_ms: 3,
+            },
+            AudioInternalEvent::Paused { epoch: 1 },
+            AudioInternalEvent::Paused { epoch: 1 },
+            AudioInternalEvent::Progress {
+                epoch: 1,
+                position_ms: 4,
+                duration_ms: 10,
+                playback_rate: 1.0,
+                sent_unix_ms: 4,
+            },
+            AudioInternalEvent::Spectrum { bins: vec![3] },
+            AudioInternalEvent::Spectrum { bins: vec![4, 5] },
+        ];
+        let out = coalesce_audio_events(events);
+        assert_eq!(out.len(), 8);
+        assert!(matches!(&out[0], AudioInternalEvent::Progress { position_ms: 2, .. }));
+        assert!(matches!(&out[1], AudioInternalEvent::LowFreq { value } if (*value - 0.2).abs() < 1e-6));
+        assert!(matches!(&out[2], AudioInternalEvent::Spectrum { bins } if bins == &vec![1u8, 2]));
+        assert!(matches!(&out[3], AudioInternalEvent::Progress { position_ms: 3, .. }));
+        assert!(matches!(&out[4], AudioInternalEvent::Paused { .. }));
+        assert!(matches!(&out[5], AudioInternalEvent::Paused { .. }));
+        assert!(matches!(&out[6], AudioInternalEvent::Progress { position_ms: 4, .. }));
+        assert!(matches!(&out[7], AudioInternalEvent::Spectrum { bins } if bins == &vec![4u8, 5]));
+    }
+
+    #[test]
+    fn old_music_info_maps_local_kg_mg_and_explicit_fields() {
+        let local = QueueTrack {
+            id: "local_1".into(),
+            name: "Local".into(),
+            singer: "S".into(),
+            album_name: String::new(),
+            interval: "00:30".into(),
+            source: "local".into(),
+            meta: json!({ "filePath": "C:\\a.mp3", "ext": "mp3" }),
+        };
+        let mapped = build_old_music_info_json(&local);
+        assert_eq!(mapped["filePath"], "C:\\a.mp3");
+        assert_eq!(mapped["ext"], "mp3");
+        assert_eq!(mapped["types"], json!([]));
+        assert!(mapped.get("hash").is_none());
+
+        let kg = QueueTrack {
+            id: "kg_1".into(),
+            name: "KG".into(),
+            singer: "S".into(),
+            album_name: "Al".into(),
+            interval: "01:00".into(),
+            source: "kg".into(),
+            meta: json!({ "hash": "HASH", "albumAudioId": 42, "explicit": true }),
+        };
+        let mapped_kg = build_old_music_info_json(&kg);
+        assert_eq!(mapped_kg["hash"], "HASH");
+        assert_eq!(mapped_kg["albumAudioId"], 42);
+        assert_eq!(mapped_kg["explicit"], true);
+        assert_eq!(mapped_kg["albumId"], "");
+
+        let mg = QueueTrack {
+            id: "mg_1".into(),
+            name: "MG".into(),
+            singer: "S".into(),
+            album_name: "Al".into(),
+            interval: "02:00".into(),
+            source: "mg".into(),
+            meta: json!({
+                "copyrightId": "C1",
+                "lrcUrl": "L",
+                "mrcUrl": "M",
+                "trcUrl": "T",
+                "explicit": false
+            }),
+        };
+        let mapped_mg = build_old_music_info_json(&mg);
+        assert_eq!(mapped_mg["copyrightId"], "C1");
+        assert_eq!(mapped_mg["lrcUrl"], "L");
+        assert_eq!(mapped_mg["mrcUrl"], "M");
+        assert_eq!(mapped_mg["trcUrl"], "T");
+        assert!(mapped_mg.get("explicit").is_none());
+    }
+
+    #[test]
+    fn queue_sync_payload_deserializes_with_defaults() {
+        let minimal: QueueSyncPayload = serde_json::from_value(json!({})).unwrap();
+        assert!(minimal.list_id.is_none());
+        assert!(minimal.player_list.is_none());
+        assert!(minimal.temp_play_list.is_none());
+
+        let full: QueueSyncPayload = serde_json::from_value(json!({
+            "listId": "userlist_1",
+            "playerList": [{ "id": "m1", "name": "N", "singer": "S", "source": "wy" }],
+            "listRevision": 7,
+            "playerPlayIndex": 0,
+            "playIndex": 0,
+            "tempPlayList": [{ "musicInfo": { "id": "m2", "name": "T", "singer": "S", "source": "tx" } }],
+            "togglePlayMethod": "random",
+            "playQuality": "320k"
+        }))
+        .unwrap();
+        assert_eq!(full.list_id.as_deref(), Some("userlist_1"));
+        let tracks = full.player_list.as_ref().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].album_name, "");
+        assert_eq!(full.temp_play_list.as_ref().unwrap()[0].is_temp_play, true);
+        assert_eq!(full.toggle_play_method.as_deref(), Some("random"));
     }
 }

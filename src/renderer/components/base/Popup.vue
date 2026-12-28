@@ -114,12 +114,11 @@ onBeforeUnmount(() => {
   border: 1px solid var(--ui-card-border);
   box-shadow: @shadow-popover;
   opacity: 0;
-  transform: scale(var(--motion-scale-popover));
-  transform-origin: calc(var(--arrow-left, 50%) + 8px) 0 0;
+  transform: translate3d(0, -4px, 0);
   transition:
     transform var(--motion-dur-quick) var(--motion-ease-exit),
     opacity var(--motion-dur-quick) var(--motion-ease-exit);
-  .mixin-motion-overlay();
+  .mixin-motion-crisp();
   max-height: 250px;
   z-index: 1000;
   pointer-events: none;
@@ -137,23 +136,23 @@ onBeforeUnmount(() => {
     border-bottom: 8px solid var(--ui-popover-bg);
   }
 
-  &.active {
-    opacity: 1;
-    transform: scale(1);
-    pointer-events: auto;
-    transition:
-      transform var(--motion-dur-fast) var(--motion-ease-snappy),
-      opacity var(--motion-dur-fast) var(--motion-ease-out);
-  }
-
   &.top {
-    transform-origin: calc(var(--arrow-left, 50%) + 8px) 100% 0;
+    transform: translate3d(0, 4px, 0);
 
     &:before {
       top: 100%;
       border-bottom: none;
       border-top: 8px solid var(--ui-popover-bg);
     }
+  }
+
+  &.active {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    pointer-events: auto;
+    transition:
+      transform var(--motion-dur-fast) var(--motion-ease-snappy),
+      opacity var(--motion-dur-fast) var(--motion-ease-out);
   }
 }
 

@@ -9,7 +9,6 @@ import {
   seek,
   stop,
   init,
-  sendInfo,
   setPlaybackRate,
 } from '@renderer/core/lyric'
 import { appSetting } from '@renderer/store/setting'
@@ -21,7 +20,6 @@ export default () => {
 
   const setPlayInfo = () => {
     stop()
-    sendInfo()
   }
 
   watch(() => appSetting['player.isShowLyricTranslation'], setLyric)

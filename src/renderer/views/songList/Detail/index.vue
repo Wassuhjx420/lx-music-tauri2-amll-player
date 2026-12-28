@@ -568,10 +568,21 @@ export default {
   padding: 0;
   cursor: pointer;
   outline: none;
-  transition: background-color var(--motion-dur-fast-xs) ease, color var(--motion-dur-fast-xs) ease;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  .mixin-motion-crisp();
+  transition:
+    background-color var(--motion-dur-fast-xs) ease,
+    color var(--motion-dur-fast-xs) ease,
+    transform var(--motion-dur-press) var(--motion-spring-30);
 
   &:hover:not(:disabled) {
     background-color: var(--pl-card-ghost-hover);
+  }
+
+  &:active:not([disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+    transition-timing-function: ease, ease, var(--motion-ease-press-down);
   }
 
   &:disabled {

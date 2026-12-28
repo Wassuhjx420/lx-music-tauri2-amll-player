@@ -69,7 +69,6 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
-  Wrench,
 } from '@lucide/vue'
 
 import SettingBasic from './components/SettingBasic.vue'
@@ -86,7 +85,6 @@ export default {
     SettingDownload: defineAsyncComponent(async() => import('./components/SettingDownload.vue')),
     SettingHotKey: defineAsyncComponent(async() => import('./components/SettingHotKey.vue')),
     SettingNetwork: defineAsyncComponent(async() => import('./components/SettingNetwork.vue')),
-    SettingOdc: defineAsyncComponent(async() => import('./components/SettingOdc.vue')),
     SettingBackup: defineAsyncComponent(async() => import('./components/SettingBackup.vue')),
     SettingOther: defineAsyncComponent(async() => import('./components/SettingOther.vue')),
     SettingUpdate: defineAsyncComponent(async() => import('./components/SettingUpdate.vue')),
@@ -110,7 +108,6 @@ export default {
         { id: 'SettingDownload', title: t('setting__download'), icon: Download },
         { id: 'SettingHotKey', title: t('setting__hot_key'), icon: Keyboard },
         { id: 'SettingNetwork', title: t('setting__network'), icon: Globe },
-        { id: 'SettingOdc', title: t('setting__odc'), icon: Wrench },
         { id: 'SettingBackup', title: t('setting__backup'), icon: Archive },
         { id: 'SettingOther', title: t('setting__other'), icon: Layers },
         { id: 'SettingUpdate', title: t('setting__update'), icon: ArrowUpCircle },

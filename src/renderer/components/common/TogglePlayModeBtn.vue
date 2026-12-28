@@ -12,23 +12,17 @@
     >
       <span :class="[$style.pressWrap, { [$style.pressed]: isPressed }]" aria-hidden="true">
         <span :class="$style.iconStage">
-          <span v-if="isShuffleKind" :class="$style.iconSlot">
+          <span v-if="isShuffleKind" :class="[$style.iconSlot, $style.iconVisible]">
             <Shuffle :size="pill ? 20 : 16" :stroke-width="1.95" />
           </span>
-          <transition
-            v-else
-            :enter-active-class="$style.iconEnterActive"
-            :enter-from-class="$style.iconHidden"
-            :leave-active-class="$style.iconLeaveActive"
-            :leave-to-class="$style.iconHidden"
-          >
-            <span v-if="mode === 'singleLoop'" key="single" :class="$style.iconSlot">
+          <template v-else>
+            <span :class="[$style.iconSlot, { [$style.iconVisible]: mode === 'singleLoop' }]">
               <Repeat1 :size="pill ? 20 : 16" :stroke-width="1.95" />
             </span>
-            <span v-else key="loop" :class="$style.iconSlot">
+            <span :class="[$style.iconSlot, { [$style.iconVisible]: mode !== 'singleLoop' }]">
               <Repeat :size="pill ? 20 : 16" :stroke-width="1.95" />
             </span>
-          </transition>
+          </template>
         </span>
       </span>
       <span v-if="pill" :class="[$style.dot, { [$style.dotVisible]: isActive }]" aria-hidden="true" />
@@ -131,18 +125,27 @@ const handleClick = () => {
   transform-origin: center center;
   will-change: transform;
   backface-visibility: hidden;
-  transition: transform 210ms var(--motion-spring-12);
+  transition: transform var(--motion-dur-press) var(--motion-spring-30);
   .mixin-motion-crisp();
 
   &.pressed {
-    transform: translate3d(0, 0, 0) scale3d(0.88, 0.88, 1);
-    transition: transform 75ms cubic-bezier(0.2, 0, 0, 1);
+    transform: translate3d(0, 0, 0) scale3d(0.86, 0.86, 1);
+    transition: transform var(--motion-dur-press) var(--motion-ease-press-down);
   }
 }
 
 :global(:root.disableAnimation) .pressWrap,
+:global(:root.disableAnimation) .iconSlot,
 :global(:root.disableAnimation) .dot {
   transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pressWrap,
+  .iconSlot,
+  .dot {
+    transition: none !important;
+  }
 }
 
 .btn {
@@ -221,21 +224,18 @@ const handleClick = () => {
   display: flex;
   align-items: center;
   justify-content: center;
-  will-change: transform, opacity;
-  backface-visibility: hidden;
-}
-
-.iconEnterActive,
-.iconLeaveActive {
-  transition:
-    opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
-  .mixin-motion-crisp();
-}
-
-.iconHidden {
   opacity: 0;
-  transform: scale3d(0.72, 0.72, 1);
+  transform: translate3d(0, 0, 0) scale3d(0.01, 0.01, 1);
+  will-change: transform, opacity;
+  .mixin-motion-crisp();
+  transition:
+    opacity 180ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 180ms cubic-bezier(0.4, 0, 0.2, 1);
+
+  &.iconVisible {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  }
 }
 
 .dot {

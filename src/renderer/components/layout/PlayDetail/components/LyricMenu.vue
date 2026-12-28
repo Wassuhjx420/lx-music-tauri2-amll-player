@@ -261,10 +261,7 @@ export default {
   font-size: 12px;
   position: absolute;
   opacity: 0;
-  transform: scale(0);
-  transform-origin: 0 0 0;
-  transition: .14s ease;
-  transition-property: transform, opacity;
+  transition: opacity .14s ease;
   border-radius: @radius-border;
   background-color: var(--color-content-background);
   box-shadow: 0 1px 8px 0 rgba(0,0,0,.2);

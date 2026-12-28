@@ -372,17 +372,19 @@ export const resolveTrackForSource = async(
   return candidates[0] ?? null
 }
 
-/**
- * 在单一在线源中精确解析歌手 ID。
- */
-export const searchBestArtistInSource = async(
+interface SourceSearchOutcome<T> {
+  target: T | null
+  succeeded: boolean
+}
+
+const searchBestArtistInSourceDetailed = async(
   source: LX.OnlineSource,
   name: string,
-): Promise<ResolvedArtistTarget | null> => {
+): Promise<SourceSearchOutcome<ResolvedArtistTarget>> => {
   const trimmed = name.trim()
-  if (!trimmed) return null
+  if (!trimmed) return { target: null, succeeded: false }
   const singerSdk = musicSdk[source]?.singer
-  if (!singerSdk?.search) return null
+  if (!singerSdk?.search) return { target: null, succeeded: false }
 
   try {
     const res = await singerSdk.search(trimmed, 1, 20)
@@ -397,16 +399,29 @@ export const searchBestArtistInSource = async(
         bestItem = item
       }
     }
-    if (!bestItem || bestScore < 60) return null
+    if (!bestItem || bestScore < 60) return { target: null, succeeded: true }
     return {
-      source,
-      id: String(bestItem.id),
-      name: (bestItem.name ?? trimmed).trim() || trimmed,
-      avatar: typeof bestItem.img === 'string' && bestItem.img.trim() ? bestItem.img.trim() : undefined,
+      target: {
+        source,
+        id: String(bestItem.id),
+        name: (bestItem.name ?? trimmed).trim() || trimmed,
+        avatar: typeof bestItem.img === 'string' && bestItem.img.trim() ? bestItem.img.trim() : undefined,
+      },
+      succeeded: true,
     }
   } catch {
-    return null
+    return { target: null, succeeded: false }
   }
+}
+
+/**
+ * 在单一在线源中精确解析歌手 ID。
+ */
+export const searchBestArtistInSource = async(
+  source: LX.OnlineSource,
+  name: string,
+): Promise<ResolvedArtistTarget | null> => {
+  return (await searchBestArtistInSourceDetailed(source, name)).target
 }
 
 /**
@@ -444,6 +459,7 @@ export const resolveArtistAcrossSources = async(
   }
 
   const order = getMetadataSourceOrder(hintSource)
+  let hadAnySuccess = false
   for (const source of order) {
     // 若已走到 hintSource 且已有明确 id，无需重复搜索
     if (source === hintSource && hintId) {
@@ -451,29 +467,27 @@ export const resolveArtistAcrossSources = async(
       artistResolveCache.set(cacheKey, target)
       return target
     }
-    const found = await searchBestArtistInSource(source, trimmed)
+    const { target: found, succeeded } = await searchBestArtistInSourceDetailed(source, trimmed)
+    if (succeeded) hadAnySuccess = true
     if (found) {
       artistResolveCache.set(cacheKey, found)
       return found
     }
   }
 
-  artistResolveCache.set(cacheKey, null)
+  if (hadAnySuccess) artistResolveCache.set(cacheKey, null)
   return null
 }
 
-/**
- * 在单一在线源中精确解析专辑 ID。
- */
-export const searchBestAlbumInSource = async(
+const searchBestAlbumInSourceDetailed = async(
   source: LX.OnlineSource,
   albumName: string,
   singer = '',
-): Promise<ResolvedAlbumTarget | null> => {
+): Promise<SourceSearchOutcome<ResolvedAlbumTarget>> => {
   const trimmedAlbum = albumName.trim()
-  if (!trimmedAlbum) return null
+  if (!trimmedAlbum) return { target: null, succeeded: false }
   const albumSdk = musicSdk[source]?.album
-  if (!albumSdk?.search) return null
+  if (!albumSdk?.search) return { target: null, succeeded: false }
 
   const primarySinger = splitArtists(singer)[0] ?? ''
   const cleanAlbum = sanitizeSearchQuery(trimmedAlbum)
@@ -484,10 +498,12 @@ export const searchBestAlbumInSource = async(
 
   let bestItem: RawAlbumSearchItem | null = null
   let bestScore = -1
+  let succeeded = false
 
   for (const query of queries) {
     try {
       const res = await albumSdk.search(query, 1, 20)
+      succeeded = true
       const list = (Array.isArray(res?.list) ? res.list : []) as RawAlbumSearchItem[]
       for (const item of list) {
         if (!item?.id || String(item.id) === '0') continue
@@ -501,13 +517,27 @@ export const searchBestAlbumInSource = async(
     } catch {}
   }
 
-  if (!bestItem || bestScore < 65) return null
+  if (!bestItem || bestScore < 65) return { target: null, succeeded }
   return {
-    source,
-    id: String(bestItem.id),
-    name: bestItem.name,
-    img: typeof bestItem.img === 'string' && bestItem.img.trim() ? bestItem.img.trim() : undefined,
+    target: {
+      source,
+      id: String(bestItem.id),
+      name: bestItem.name,
+      img: typeof bestItem.img === 'string' && bestItem.img.trim() ? bestItem.img.trim() : undefined,
+    },
+    succeeded,
   }
+}
+
+/**
+ * 在单一在线源中精确解析专辑 ID。
+ */
+export const searchBestAlbumInSource = async(
+  source: LX.OnlineSource,
+  albumName: string,
+  singer = '',
+): Promise<ResolvedAlbumTarget | null> => {
+  return (await searchBestAlbumInSourceDetailed(source, albumName, singer)).target
 }
 
 /**
@@ -548,19 +578,21 @@ export const resolveAlbumAcrossSources = async(params: {
   }
 
   const order = getMetadataSourceOrder(hintSource).filter(src => !exclude.has(src))
+  let hadAnySuccess = false
   for (const source of order) {
     if (source === hintSource && hintId) {
       const target: ResolvedAlbumTarget = { source, id: hintId, name: albumName }
       albumResolveCache.set(cacheKey, target)
       return target
     }
-    const found = await searchBestAlbumInSource(source, albumName, singer)
+    const { target: found, succeeded } = await searchBestAlbumInSourceDetailed(source, albumName, singer)
+    if (succeeded) hadAnySuccess = true
     if (found) {
       albumResolveCache.set(cacheKey, found)
       return found
     }
   }
 
-  albumResolveCache.set(cacheKey, null)
+  if (hadAnySuccess) albumResolveCache.set(cacheKey, null)
   return null
 }

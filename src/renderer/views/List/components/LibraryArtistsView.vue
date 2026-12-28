@@ -352,7 +352,7 @@ onBeforeUnmount(() => {
 
   &:hover {
     .avatarImg {
-      transform: scale(1.06);
+      transform: translate3d(0, 0, 0) scale3d(1.06, 1.06, 1);
     }
 
     .avatarRing {
@@ -380,6 +380,8 @@ onBeforeUnmount(() => {
   display: block;
   border-radius: 50%;
   overflow: hidden;
+  isolation: isolate;
+  transform: translateZ(0);
   background-color: var(--color-button-background);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
   transition: box-shadow var(--motion-dur-fast) var(--motion-ease-out);
@@ -390,6 +392,8 @@ onBeforeUnmount(() => {
   height: 100%;
   object-fit: cover;
   display: block;
+  backface-visibility: hidden;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
   transition: transform var(--motion-dur-fast) var(--motion-ease-out);
 }
 

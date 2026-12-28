@@ -54,6 +54,7 @@ const emit = defineEmits<{
   error: [error: unknown]
   seek: [seconds: number]
   contextmenu: [eventInfo: MouseEvent]
+  untimed: [lines: string[]]
 }>()
 
 const root = ref<HTMLElement | null>(null)
@@ -78,6 +79,7 @@ let resizeObserver: ResizeObserver | null = null
 let resizeTimer: ReturnType<typeof setTimeout> | null = null
 let resizeRaf = 0
 let visibilityRestoreRaf = 0
+let visibilityRestorePending = false
 let heavyResumeTimer: ReturnType<typeof setTimeout> | null = null
 let emptyClearTimer: ReturnType<typeof setTimeout> | null = null
 let pendingVisualRelayout = false
@@ -97,6 +99,14 @@ const scheduleResizeCalc = () => {
     const currentWidth = root.value?.clientWidth ?? 0
     const currentHeight = root.value?.clientHeight ?? 0
     if (currentWidth <= 0 || currentHeight <= 0) return
+    if (visibilityRestorePending) {
+      if (!restoreAmllPlayerVisibility(player)) return
+      cancelVisibilityRestore()
+      visibilityRestorePending = false
+      pendingVisualRelayout = false
+      syncVisibilityRestore(player)
+      return
+    }
     const coreSize = player.size
     const coreSizeStale = !coreSize || coreSize[0] <= 0 || coreSize[1] <= 0 ||
       Math.abs(coreSize[0] - currentWidth) > 1 || Math.abs(coreSize[1] - currentHeight) > 1
@@ -160,8 +170,26 @@ const fail = (error: unknown) => {
   if (hasFailed) return
   hasFailed = true
   stopAnimation()
-  player?.dispose()
-  player = null
+  cancelVisibilityRestore()
+  visibilityRestorePending = false
+  if (heavyResumeTimer) {
+    clearTimeout(heavyResumeTimer)
+    heavyResumeTimer = null
+  }
+  if (emptyClearTimer) {
+    clearTimeout(emptyClearTimer)
+    emptyClearTimer = null
+  }
+  bgGroups = []
+  delayedBackgroundLines = new WeakSet<object>()
+  frozenBackgroundLines = new WeakSet<object>()
+  normalizedAnimations = new WeakSet<Animation>()
+  normalizedBgLines = new WeakSet<object>()
+  if (player) {
+    removePlayerListeners(player)
+    player.dispose()
+    player = null
+  }
   emit('error', error)
 }
 
@@ -414,6 +442,7 @@ const animationTick = (time: number) => {
   if (time < getHeavyRenderResumeAt()) {
     animationFrame = 0
     lastFrameTime = 0
+    scheduleHeavyResume()
     return
   }
 
@@ -490,6 +519,29 @@ const startAnimation = () => {
   animationFrame = requestAnimationFrame(animationTick)
 }
 
+const scheduleHeavyResume = () => {
+  if (heavyResumeTimer) {
+    clearTimeout(heavyResumeTimer)
+    heavyResumeTimer = null
+  }
+  const delay = Math.max(0, getHeavyRenderResumeAt() - performance.now()) + 16
+  heavyResumeTimer = setTimeout(() => {
+    heavyResumeTimer = null
+    if (!player || hasFailed || !isRenderActive()) return
+    if (performance.now() < getHeavyRenderResumeAt()) {
+      scheduleHeavyResume()
+      return
+    }
+    try {
+      estimatedPlayTime = getCurrentTime()
+      syncCurrentTime(false)
+      if (props.isPlaying) startAnimation()
+    } catch (error) {
+      fail(error)
+    }
+  }, delay)
+}
+
 const wakePausedScrollAnimation = () => {
   if (props.isPlaying || !player || hasFailed || !isRenderActive()) return
   pausedUpdateUntil = performance.now() + 900
@@ -538,8 +590,23 @@ const cancelVisibilityRestore = () => {
   visibilityRestoreRaf = 0
 }
 
+const syncVisibilityRestore = (currentPlayer: LyricPlayer) => {
+  lastRootWidth = root.value?.clientWidth ?? 0
+  lastRootHeight = root.value?.clientHeight ?? 0
+  estimatedPlayTime = props.isPlaying ? getCurrentTime() : props.nowPlayTime
+  const effectiveTime = getEffectiveTime(estimatedPlayTime)
+  lastSubmittedTimeMs = effectiveTime
+  currentPlayer.resetScroll()
+  currentPlayer.setCurrentTime(effectiveTime, true)
+  currentPlayer.calcLayout(LayoutReason.RebuildView)
+  currentPlayer.update(0)
+  syncBackgroundLinePlayback(effectiveTime)
+  syncPlayingState()
+}
+
 const scheduleVisibilityRestore = (retry = 0) => {
   cancelVisibilityRestore()
+  visibilityRestorePending = true
   // Wait one frame so `v-show` has removed `display: none` and layout is real.
   visibilityRestoreRaf = requestAnimationFrame(() => {
     visibilityRestoreRaf = 0
@@ -553,17 +620,8 @@ const scheduleVisibilityRestore = (retry = 0) => {
         handleResize()
         return
       }
-      lastRootWidth = root.value?.clientWidth ?? 0
-      lastRootHeight = root.value?.clientHeight ?? 0
-      estimatedPlayTime = props.isPlaying ? getCurrentTime() : props.nowPlayTime
-      const effectiveTime = getEffectiveTime(estimatedPlayTime)
-      lastSubmittedTimeMs = effectiveTime
-      player.resetScroll()
-      player.setCurrentTime(effectiveTime, true)
-      player.calcLayout(LayoutReason.RebuildView)
-      player.update(0)
-      syncBackgroundLinePlayback(effectiveTime)
-      syncPlayingState()
+      visibilityRestorePending = false
+      syncVisibilityRestore(player)
     } catch (error) {
       fail(error)
     }
@@ -583,8 +641,17 @@ const clearLyricDisplay = (currentPlayer: LyricPlayer) => {
 }
 
 const loadLyric = async() => {
+  if (hasFailed) {
+    try {
+      createPlayer()
+      updateVisualConfig()
+    } catch (error) {
+      fail(error)
+      return
+    }
+  }
   const currentPlayer = player
-  if (!currentPlayer || hasFailed) return
+  if (!currentPlayer) return
   const currentLoadId = ++lyricLoadId
   if (emptyClearTimer) {
     clearTimeout(emptyClearTimer)
@@ -613,6 +680,11 @@ const loadLyric = async() => {
     const parsed = parseAmllLyric(props.source, options)
 
     if (!parsed.lines.length) {
+      if (parsed.untimedLines.length) {
+        clearLyricDisplay(currentPlayer)
+        emit('untimed', parsed.untimedLines)
+        return
+      }
       fail(new Error('No valid lyric lines'))
       return
     }
@@ -684,6 +756,30 @@ const handleLineContextMenu = (event: Event) => {
   emit('contextmenu', event)
 }
 
+const removePlayerListeners = (currentPlayer: LyricPlayer) => {
+  currentPlayer.removeEventListener('line-click', handleLineClick)
+  currentPlayer.removeEventListener('line-contextmenu', handleLineContextMenu)
+  currentPlayer.getElement().removeEventListener('wheel', wakePausedScrollAnimation)
+  currentPlayer.getElement().removeEventListener('touchstart', wakePausedScrollAnimation)
+  currentPlayer.getElement().removeEventListener('touchmove', wakePausedScrollAnimation)
+}
+
+const createPlayer = () => {
+  if (!root.value) throw new Error('AMLL lyric root is unavailable')
+  hasFailed = false
+  const nextPlayer = new LyricPlayer()
+  player = nextPlayer
+  nextPlayer.setEnableAutoSeekDetection(false)
+  installAmllPerfPatch(nextPlayer)
+  root.value.appendChild(nextPlayer.getElement())
+  nextPlayer.addEventListener('line-click', handleLineClick)
+  nextPlayer.addEventListener('line-contextmenu', handleLineContextMenu)
+  nextPlayer.getElement().addEventListener('wheel', wakePausedScrollAnimation, { passive: true })
+  nextPlayer.getElement().addEventListener('touchstart', wakePausedScrollAnimation, { passive: true })
+  nextPlayer.getElement().addEventListener('touchmove', wakePausedScrollAnimation, { passive: true })
+  return nextPlayer
+}
+
 let removeWindowSleepListener: (() => void) | null = null
 let removeWindowWakeListener: (() => void) | null = null
 let removeWindowFocusListener: (() => void) | null = null
@@ -691,16 +787,7 @@ let removeHeavyPauseListener: (() => void) | null = null
 
 onMounted(() => {
   try {
-    if (!root.value) throw new Error('AMLL lyric root is unavailable')
-    player = new LyricPlayer()
-    player.setEnableAutoSeekDetection(false)
-    installAmllPerfPatch(player)
-    root.value.appendChild(player.getElement())
-    player.addEventListener('line-click', handleLineClick)
-    player.addEventListener('line-contextmenu', handleLineContextMenu)
-    player.getElement().addEventListener('wheel', wakePausedScrollAnimation, { passive: true })
-    player.getElement().addEventListener('touchstart', wakePausedScrollAnimation, { passive: true })
-    player.getElement().addEventListener('touchmove', wakePausedScrollAnimation, { passive: true })
+    createPlayer()
     if (typeof ResizeObserver !== 'undefined' && root.value) {
       resizeObserver = new ResizeObserver(() => {
         handleResize()
@@ -732,20 +819,9 @@ onMounted(() => {
         snapToLiveTime(liveTime)
       }
     })
-    removeHeavyPauseListener = onHeavyRenderPause(durationMs => {
+    removeHeavyPauseListener = onHeavyRenderPause(() => {
       stopAnimation()
-      if (heavyResumeTimer) clearTimeout(heavyResumeTimer)
-      heavyResumeTimer = setTimeout(() => {
-        heavyResumeTimer = null
-        if (!player || hasFailed || !isRenderActive()) return
-        try {
-          estimatedPlayTime = getCurrentTime()
-          syncCurrentTime(false)
-          if (props.isPlaying) startAnimation()
-        } catch (error) {
-          fail(error)
-        }
-      }, durationMs)
+      scheduleHeavyResume()
     })
     updateVisualConfig()
     void loadLyric()
@@ -789,6 +865,12 @@ watch(
     // unless it represents a real seek or a large desync.
     if (props.isPlaying && animationFrame && !isSeek && drift <= 0.6) return
 
+    // Recover the animation loop if it was stopped during a heavy-render pause
+    // whose resume timer fired early (or the loop was dropped while playing).
+    if (props.isPlaying && !animationFrame && performance.now() >= getHeavyRenderResumeAt()) {
+      startAnimation()
+    }
+
     const isDriftCorrection = !isSeek && drift > 0.6
     if (isDriftCorrection) {
       const nowPerf = performance.now()
@@ -811,6 +893,7 @@ watch(() => props.isPlaying, syncPlayingState)
 watch(() => props.visible, visible => {
   if (!visible) {
     cancelVisibilityRestore()
+    visibilityRestorePending = false
     slowFrameStreak = 0
     stopAnimation()
     player?.pause()
@@ -852,6 +935,7 @@ onBeforeUnmount(() => {
     resizeRaf = 0
   }
   cancelVisibilityRestore()
+  visibilityRestorePending = false
   if (heavyResumeTimer) {
     clearTimeout(heavyResumeTimer)
     heavyResumeTimer = null
@@ -868,11 +952,7 @@ onBeforeUnmount(() => {
   normalizedBgLines = new WeakSet<object>()
   rootStyle.value = {}
   if (!player) return
-  player.removeEventListener('line-click', handleLineClick)
-  player.removeEventListener('line-contextmenu', handleLineContextMenu)
-  player.getElement().removeEventListener('wheel', wakePausedScrollAnimation)
-  player.getElement().removeEventListener('touchstart', wakePausedScrollAnimation)
-  player.getElement().removeEventListener('touchmove', wakePausedScrollAnimation)
+  removePlayerListeners(player)
   player.dispose()
   player = null
 })

@@ -195,7 +195,7 @@ impl HttpBridge {
             }
         }
 
-        let (cancel_rx, _cancel_guard) = if let Some(id) = req_id {
+        let (mut cancel_rx, _cancel_guard) = if let Some(id) = req_id {
             let (tx, rx) = oneshot::channel();
             self.cancels.insert(id, tx);
             (Some((id, rx)), Some(CancelGuard(&self.cancels, id)))
@@ -204,15 +204,13 @@ impl HttpBridge {
         };
 
         let send_fut = req_builder.send();
-        let resp = if let Some((id, rx)) = cancel_rx {
+        let resp = if let Some((_, ref mut rx)) = cancel_rx {
             let res = tokio::select! {
-                _ = rx => {
-                    self.cancels.remove(&id);
+                _ = &mut *rx => {
                     return Err("CANCELED:Request canceled".to_string());
                 }
                 r = send_fut => r,
             };
-            self.cancels.remove(&id);
             res
         } else {
             send_fut.await
@@ -255,17 +253,26 @@ impl HttpBridge {
             }
         }
 
-        let raw_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    format!("ETIMEDOUT:{e}")
-                } else {
-                    format!("UNACHIEVABLE:{e}")
+        let bytes_fut = resp.bytes();
+        let raw_bytes = if let Some((_, ref mut rx)) = cancel_rx {
+            let res = tokio::select! {
+                _ = &mut *rx => {
+                    return Err("CANCELED:Request canceled".to_string());
                 }
-            })?
-            .to_vec();
+                r = bytes_fut => r,
+            };
+            res
+        } else {
+            bytes_fut.await
+        }
+        .map_err(|e| {
+            if e.is_timeout() {
+                format!("ETIMEDOUT:{e}")
+            } else {
+                format!("UNACHIEVABLE:{e}")
+            }
+        })?
+        .to_vec();
 
         Ok(HttpResponsePayload {
             status_code,
@@ -407,6 +414,10 @@ pub fn deflate_raw(data: Vec<u8>) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::read::DeflateDecoder;
+    use std::io::Read;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn http_bridge_client_selection_works() {
@@ -441,5 +452,173 @@ mod tests {
         assert_eq!(meta["statusMessage"], "OK");
         assert_eq!(meta["headers"]["content-type"], "text/html");
         assert_eq!(&frame[4 + meta_len..], b"<html>ok</html>");
+    }
+
+    #[test]
+    fn deflate_raw_roundtrips_and_handles_empty() {
+        for input in [
+            Vec::new(),
+            b"hello".to_vec(),
+            b"abc123".repeat(512),
+        ] {
+            let compressed = deflate_raw(input.clone()).expect("deflate succeeds");
+            let mut decoder = DeflateDecoder::new(&compressed[..]);
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out).expect("inflate succeeds");
+            assert_eq!(out, input);
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_gets_status_headers_and_aggregates_set_cookie() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (req_tx, req_rx) = oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 256];
+            loop {
+                let n = stream.read(&mut tmp).await.expect("read req");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = req_tx.send(String::from_utf8_lossy(&buf).into_owned());
+            let resp = "HTTP/1.1 201 Created\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Path=/\r\nX-Mixed-Case: Value\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let bridge = HttpBridge::new();
+        let mut headers = HashMap::new();
+        headers.insert("x-test".to_string(), Value::String("1".to_string()));
+        let url = format!("http://{addr}/path?q=1");
+        let payload = bridge
+            .execute(
+                None,
+                url,
+                "get".to_string(),
+                headers,
+                None,
+                None,
+                None,
+                Some(5000),
+                None,
+            )
+            .await
+            .expect("request succeeds");
+        assert_eq!(payload.status_code, 201);
+        assert_eq!(payload.status_message, "Created");
+        assert_eq!(payload.raw_bytes, b"ok");
+        assert_eq!(
+            payload.headers.get("x-mixed-case").and_then(|v| v.as_str()),
+            Some("Value")
+        );
+        match payload.headers.get("set-cookie") {
+            Some(Value::Array(arr)) => {
+                assert_eq!(arr.len(), 2);
+                assert_eq!(arr[0], "a=1; Path=/");
+                assert_eq!(arr[1], "b=2; Path=/");
+            }
+            other => panic!("unexpected set-cookie header: {other:?}"),
+        }
+
+        let req_head = req_rx.await.expect("request captured");
+        let lower = req_head.to_ascii_lowercase();
+        assert!(lower.starts_with("get /path?q=1 http/"), "req: {req_head}");
+        assert!(lower.contains("x-test: 1"), "req: {req_head}");
+    }
+
+    #[tokio::test]
+    async fn execute_cancel_aborts_during_stalled_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (head_tx, head_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let partial =
+                "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nx";
+            let _ = stream.write_all(partial.as_bytes()).await;
+            let _ = stream.flush().await;
+            let _ = head_tx.send(());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let bridge = Arc::new(HttpBridge::new());
+        let bridge_cl = Arc::clone(&bridge);
+        let url = format!("http://{addr}/stall");
+        let handle = tokio::spawn(async move {
+            bridge_cl
+                .execute(
+                    Some(42),
+                    url,
+                    "GET".to_string(),
+                    HashMap::new(),
+                    None,
+                    None,
+                    None,
+                    Some(10_000),
+                    None,
+                )
+                .await
+        });
+        head_rx.await.expect("server sent partial body");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        bridge.cancel(42);
+        let res = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("cancel must not hang")
+            .expect("task join");
+        let err = res.expect_err("stalled body must be canceled");
+        assert!(err.contains("CANCELED"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_invalid_method_and_unreachable_url() {
+        let bridge = HttpBridge::new();
+        let err = bridge
+            .execute(
+                None,
+                "http://127.0.0.1:1/".to_string(),
+                "BAD METHOD".to_string(),
+                HashMap::new(),
+                None,
+                None,
+                None,
+                Some(2000),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("Invalid method"), "got: {err}");
+
+        let err = bridge
+            .execute(
+                None,
+                "http://127.0.0.1:1/".to_string(),
+                "GET".to_string(),
+                HashMap::new(),
+                None,
+                None,
+                None,
+                Some(1200),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.starts_with("UNACHIEVABLE:")
+                || err.starts_with("ETIMEDOUT:")
+                || err.starts_with("ENOTFOUND:")
+                || err.starts_with("HTTP_ERR:"),
+            "got: {err}"
+        );
     }
 }

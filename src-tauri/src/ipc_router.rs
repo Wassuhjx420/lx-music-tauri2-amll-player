@@ -1375,3 +1375,90 @@ async fn handle_save_dialog(app: &AppHandle, payload: &Value) -> Result<Value, S
         "filePath": file_path,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_size_lookup_uses_safe_fallback() {
+        assert_eq!(size_for_id(0), (828, 540));
+        assert_eq!(
+            size_for_id(WINDOW_SIZES.len() - 1),
+            *WINDOW_SIZES.last().unwrap()
+        );
+        assert_eq!(size_for_id(999), (1440, 900));
+        assert_eq!(size_for_id(usize::MAX), (1440, 900));
+    }
+
+    #[test]
+    fn parse_lx_shortcut_parses_modifiers_and_rejects_invalid() {
+        let canonical = parse_lx_shortcut("Control+Shift+A");
+        let reordered = parse_lx_shortcut("shift+ctrl+a");
+        assert_eq!(canonical, reordered);
+        assert_eq!(
+            canonical,
+            Some(Shortcut::new(
+                Some(Modifiers::CONTROL | Modifiers::SHIFT),
+                Code::KeyA
+            ))
+        );
+        assert!(parse_lx_shortcut("alt+f4").is_some());
+        assert!(parse_lx_shortcut("Mod+1").is_some());
+        assert_eq!(
+            parse_lx_shortcut("media_play_pause"),
+            Some(Shortcut::new(None, Code::MediaPlayPause))
+        );
+        assert!(parse_lx_shortcut("").is_none());
+        assert!(parse_lx_shortcut("+").is_none());
+        assert!(parse_lx_shortcut("ctrl+").is_none());
+        assert!(parse_lx_shortcut("ctrl+not_a_key").is_none());
+    }
+
+    #[test]
+    fn window_state_live_stream_gating_and_tooltip() {
+        let state = WindowState::new();
+        assert!(state.can_emit_live_stream());
+
+        state.window_hidden.store(true, Ordering::Relaxed);
+        assert!(!state.can_emit_live_stream());
+        state.window_hidden.store(false, Ordering::Relaxed);
+        assert!(state.can_emit_live_stream());
+
+        state.last_minimized.store(true, Ordering::Relaxed);
+        assert!(!state.can_emit_live_stream());
+        state.last_minimized.store(false, Ordering::Relaxed);
+        assert!(state.can_emit_live_stream());
+
+        state.frontend_visible.store(false, Ordering::Relaxed);
+        assert!(!state.can_emit_live_stream());
+        state.frontend_visible.store(true, Ordering::Relaxed);
+        state.touch_renderer_heartbeat();
+        assert!(state.can_emit_live_stream());
+
+        // No tray icon attached yet: must dedupe and return without panicking.
+        state.set_tray_tooltip("Song - Singer".to_string());
+        state.set_tray_tooltip("Song - Singer".to_string());
+
+        let hotkeys = HotkeyManager::new();
+        assert_eq!(hotkeys.status_value(), json!({}));
+    }
+
+    #[test]
+    fn extract_library_id_and_show_item_in_folder_edges() {
+        assert_eq!(extract_library_id(&json!("abc")), Some("abc".to_string()));
+        assert_eq!(
+            extract_library_id(&json!({ "id": "x" })),
+            Some("x".to_string())
+        );
+        assert_eq!(extract_library_id(&json!({ "id": 5 })), None);
+        assert_eq!(extract_library_id(&Value::Null), None);
+
+        assert!(show_item_in_folder(String::new()).is_ok());
+        #[cfg(target_os = "windows")]
+        {
+            let missing = "C:\\LX_MUSIC_NONEXISTENT_PATH_9f8e7d\\missing.mp3";
+            assert!(show_item_in_folder(missing.to_string()).is_err());
+        }
+    }
+}

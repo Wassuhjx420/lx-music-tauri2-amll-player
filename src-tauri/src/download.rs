@@ -690,7 +690,7 @@ pub async fn local_read_lyric(path: String) -> Result<Option<String>, String> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1048,6 +1048,295 @@ mod tests {
         assert!(evts[refresh_pos].data.is_null());
 
         drop(evts);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_helpers_parse_range_progress_and_speed() {
+        assert_eq!(parse_content_range_total("bytes 0-99/200"), Some(200));
+        assert_eq!(parse_content_range_total("bytes */ 200 "), Some(200));
+        assert_eq!(parse_content_range_total("bytes 0-99/*"), None);
+        assert_eq!(parse_content_range_total("bytes 0-99/notanumber"), None);
+        assert_eq!(parse_content_range_total("no-slash"), None);
+        assert_eq!(parse_content_range_total("bytes */0"), Some(0));
+
+        assert_eq!(calc_progress(0, 0), 0.0);
+        assert_eq!(calc_progress(0, 100), 0.0);
+        assert_eq!(calc_progress(50, 100), 50.0);
+        assert_eq!(calc_progress(100, 100), 99.9);
+        assert_eq!(calc_progress(200, 100), 99.9);
+        assert!((calc_progress(1, 3) - 33.33).abs() < 1e-9);
+
+        assert_eq!(format_speed(0.0), "0 B/s");
+        assert_eq!(format_speed(-5.0), "0 B/s");
+        assert_eq!(format_speed(f64::NAN), "0 B/s");
+        assert_eq!(format_speed(f64::INFINITY), "0 B/s");
+        assert_eq!(format_speed(512.0), "512 B/s");
+        assert_eq!(format_speed(2048.0), "2 KB/s");
+        assert_eq!(format_speed(2.0 * 1024.0 * 1024.0), "2.00 MB/s");
+
+        assert_eq!(
+            part_path_for(Path::new("C:\\Music\\song.flac")),
+            PathBuf::from("C:\\Music\\song.flac.part")
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_download_416_resets_part_and_restarts_from_zero() {
+        let body = pattern_bytes(48 * 1024);
+        let body_srv = body.clone();
+        let saw_range = Arc::new(AtomicUsize::new(0));
+        let saw_plain = Arc::new(AtomicUsize::new(0));
+        let saw_range_srv = Arc::clone(&saw_range);
+        let saw_plain_srv = Arc::clone(&saw_plain);
+        let base = spawn_test_server(move |req, _| {
+            if req.headers.contains_key("range") {
+                saw_range_srv.fetch_add(1, Ordering::SeqCst);
+                TestResponse {
+                    status: 416,
+                    reason: "Range Not Satisfiable",
+                    headers: vec![(
+                        "Content-Range".to_string(),
+                        format!("bytes */{}", body_srv.len()),
+                    )],
+                    body: Vec::new(),
+                }
+            } else {
+                saw_plain_srv.fetch_add(1, Ordering::SeqCst);
+                TestResponse::ok(body_srv.clone())
+            }
+        })
+        .await;
+
+        let dir = unique_temp_dir("416-reset");
+        let file_path = dir.join("song.flac");
+        let part_path = dir.join("song.flac.part");
+        // Stale `.part` larger than the actual body forces Range -> 416.
+        std::fs::write(&part_path, vec![0xAAu8; body.len() + 128]).unwrap();
+
+        let events: Arc<Mutex<Vec<DownloadTaskEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let emit = move |evt: DownloadTaskEvent| {
+            events_cb.lock().unwrap().push(evt);
+        };
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_url_tx, url_rx) = mpsc::unbounded_channel::<String>();
+        let client = test_client();
+        let url = format!("{base}/song.bin");
+
+        let outcome = download_file_stream(
+            &client,
+            "task-416",
+            &url,
+            &file_path,
+            false,
+            cancel_rx,
+            url_rx,
+            emit,
+        )
+        .await
+        .expect("download should recover from 416");
+
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        assert_eq!(std::fs::read(&file_path).unwrap(), body);
+        assert!(!part_path.exists());
+        assert_eq!(saw_range.load(Ordering::SeqCst), 1);
+        assert_eq!(saw_plain.load(Ordering::SeqCst), 1);
+        assert!(!events.lock().unwrap().iter().any(|e| e.action == "error"));
+
+        drop(events);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stream_download_200_discards_stale_part_content() {
+        let body = pattern_bytes(32 * 1024);
+        let body_srv = body.clone();
+        let saw_range = Arc::new(AtomicBool::new(false));
+        let saw_range_srv = Arc::clone(&saw_range);
+        let base = spawn_test_server(move |req, _| {
+            if req.headers.contains_key("range") {
+                saw_range_srv.store(true, Ordering::SeqCst);
+            }
+            // Server ignores Range and replies 200 with the complete body.
+            TestResponse::ok(body_srv.clone())
+        })
+        .await;
+
+        let dir = unique_temp_dir("200-ignore-range");
+        let file_path = dir.join("song.flac");
+        let part_path = dir.join("song.flac.part");
+        std::fs::write(&part_path, b"stale-garbage-prefix").unwrap();
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_url_tx, url_rx) = mpsc::unbounded_channel::<String>();
+        let client = test_client();
+        let url = format!("{base}/song.bin");
+        let outcome = download_file_stream(
+            &client,
+            "task-200",
+            &url,
+            &file_path,
+            false,
+            cancel_rx,
+            url_rx,
+            |_| {},
+        )
+        .await
+        .expect("download should succeed");
+
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        assert!(saw_range.load(Ordering::SeqCst), "resume Range must be sent");
+        assert_eq!(std::fs::read(&file_path).unwrap(), body);
+        assert!(!part_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stream_download_skip_existing_only_when_non_empty() {
+        let body = pattern_bytes(4096);
+        let body_srv = body.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let base = spawn_test_server(move |_, _| {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            TestResponse::ok(body_srv.clone())
+        })
+        .await;
+
+        let dir = unique_temp_dir("skip-existing");
+        let file_path = dir.join("song.flac");
+        std::fs::write(&file_path, b"already-there").unwrap();
+
+        let client = test_client();
+        let url = format!("{base}/song.bin");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_url_tx, url_rx) = mpsc::unbounded_channel::<String>();
+        let events: Arc<Mutex<Vec<DownloadTaskEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let outcome = download_file_stream(
+            &client,
+            "task-skip",
+            &url,
+            &file_path,
+            true,
+            cancel_rx,
+            url_rx,
+            move |evt| events_cb.lock().unwrap().push(evt),
+        )
+        .await
+        .expect("skip existing succeeds");
+        assert_eq!(outcome, DownloadOutcome::SkippedExisting);
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"already-there");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let actions: Vec<String> = events.lock().unwrap().iter().map(|e| e.action.clone()).collect();
+        assert_eq!(actions, vec!["start", "complete"]);
+        drop(events);
+
+        // Empty existing file must NOT be treated as complete.
+        std::fs::write(&file_path, b"").unwrap();
+        let (_cancel_tx2, cancel_rx2) = watch::channel(false);
+        let (_url_tx2, url_rx2) = mpsc::unbounded_channel::<String>();
+        let outcome2 = download_file_stream(
+            &client,
+            "task-empty-exists",
+            &url,
+            &file_path,
+            true,
+            cancel_rx2,
+            url_rx2,
+            |_| {},
+        )
+        .await
+        .expect("empty existing file should download");
+        assert_eq!(outcome2, DownloadOutcome::Completed);
+        assert_eq!(std::fs::read(&file_path).unwrap(), body);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stream_download_cancel_during_body_preserves_part() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind slow listener");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 512];
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(head).await;
+                    let _ = stream.write_all(&vec![7u8; 4096]).await;
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        let dir = unique_temp_dir("cancel");
+        let file_path = dir.join("song.flac");
+        let part_path = dir.join("song.flac.part");
+        let events: Arc<Mutex<Vec<DownloadTaskEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (_url_tx, url_rx) = mpsc::unbounded_channel::<String>();
+        let client = test_client();
+        let url = format!("http://{addr}/slow.bin");
+        let file_path_cl = file_path.clone();
+        let handle = tokio::spawn(async move {
+            download_file_stream(
+                &client,
+                "task-cancel",
+                &url,
+                &file_path_cl,
+                false,
+                cancel_rx,
+                url_rx,
+                move |evt| events_cb.lock().unwrap().push(evt),
+            )
+            .await
+        });
+
+        let mut saw_progress = false;
+        for _ in 0..150 {
+            if events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.action == "progress")
+            {
+                saw_progress = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_progress, "expected initial progress before cancel");
+
+        let _ = cancel_tx.send(true);
+        let outcome = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("cancel must complete promptly")
+            .expect("download task join")
+            .expect("cancel is Ok(Cancelled)");
+        assert_eq!(outcome, DownloadOutcome::Cancelled);
+        assert!(part_path.exists(), "partial file must be preserved for resume");
+        assert!(!file_path.exists());
+        assert!(!events.lock().unwrap().iter().any(|e| e.action == "complete"));
+
+        drop(events);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

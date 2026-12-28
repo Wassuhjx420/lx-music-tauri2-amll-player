@@ -16,11 +16,9 @@ export default () => {
   // const setLockDesktopLyric = useCommit('setLockDesktopLyric')
   let collect = false
   let lastProgressIpcTime = 0
-  let lastSentProgressPercent = -1
 
   const resetProgressIpcThrottle = () => {
     lastProgressIpcTime = 0
-    lastSentProgressPercent = -1
   }
 
   const updateCollectStatus = async() => {
@@ -149,24 +147,9 @@ export default () => {
     }
   })
   watch(() => playProgress.nowPlayTime, (newValue, oldValue) => {
-    const needOpenApi = appSetting['openAPI.enable']
-    const needTaskProgress = appSetting['player.isShowTaskProgess']
-    if (!needOpenApi && !needTaskProgress) return
-
-    const percent = playProgress.maxPlayTime > 0
-      ? Math.min(100, Math.max(0, Math.round((newValue / playProgress.maxPlayTime) * 100)))
-      : -1
+    if (!appSetting['openAPI.enable']) return
     const now = performance.now()
-
-    if (needOpenApi && (now - lastProgressIpcTime >= 1000 || Math.abs(newValue - oldValue) > 2)) {
-      lastProgressIpcTime = now
-      if (percent >= 0) lastSentProgressPercent = percent
-      sendPlayerStatus({ progress: newValue })
-      return
-    }
-
-    if (needTaskProgress && percent >= 0 && percent !== lastSentProgressPercent) {
-      lastSentProgressPercent = percent
+    if (now - lastProgressIpcTime >= 1000 || Math.abs(newValue - oldValue) > 2) {
       lastProgressIpcTime = now
       sendPlayerStatus({ progress: newValue })
     }

@@ -813,7 +813,7 @@ export const releasePooledBackground = (bg: AmllIsolationBackground | null, forc
   if (!bg) return
   clearPooledIdleTimer()
   if (pooledUsers > 0) pooledUsers--
-  bg.detach()
+  if (pooledUsers === 0) bg.detach()
   if (forceDispose && pooledUsers === 0) {
     if (pooledBackground === bg) pooledBackground = null
     bg.dispose()

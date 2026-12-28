@@ -1091,12 +1091,21 @@ export default {
   cursor: pointer;
   padding: 0;
   outline: none;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  .mixin-motion-crisp();
   transition:
     background-color var(--motion-dur-fast-xs) ease,
-    color var(--motion-dur-fast-xs) ease;
+    color var(--motion-dur-fast-xs) ease,
+    transform var(--motion-dur-press) var(--motion-spring-30);
 
   &:hover:not(:disabled) {
     background-color: var(--ym-glass-hover);
+  }
+
+  &:active:not([disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+    transition-timing-function: ease, ease, var(--motion-ease-press-down);
   }
 
   &.collected {
@@ -1217,12 +1226,21 @@ export default {
   cursor: pointer;
   padding: 0;
   outline: none;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  .mixin-motion-crisp();
   transition:
     background-color var(--motion-dur-fast-xs) ease,
-    color var(--motion-dur-fast-xs) ease;
+    color var(--motion-dur-fast-xs) ease,
+    transform var(--motion-dur-press) var(--motion-spring-30);
 
   &:hover:not(:disabled) {
     background-color: var(--ym-glass-hover);
+  }
+
+  &:active:not([disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+    transition-timing-function: ease, ease, var(--motion-ease-press-down);
   }
 
   &:disabled {
@@ -1313,12 +1331,14 @@ export default {
   .mixin-motion-crisp();
   transition:
     background-color 360ms ease,
-    transform 200ms cubic-bezier(0.33, 1, 0.68, 1),
     box-shadow 200ms cubic-bezier(0.33, 1, 0.68, 1);
 
   &:hover {
-    transform: translate3d(0, -4px, 0);
     box-shadow: 0 22px 44px -10px rgba(0, 0, 0, 0.52);
+
+    .latestCover img {
+      transform: translate3d(0, 0, 0) scale3d(1.04, 1.04, 1);
+    }
   }
 }
 
@@ -1334,6 +1354,8 @@ export default {
   height: 140px;
   border-radius: 14px;
   overflow: hidden;
+  isolation: isolate;
+  transform: translateZ(0);
   background-color: rgba(0, 0, 0, 0.24);
   box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28);
 
@@ -1342,6 +1364,9 @@ export default {
     height: 100%;
     object-fit: cover;
     display: block;
+    backface-visibility: hidden;
+    transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+    transition: transform 400ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 }
 
@@ -1409,21 +1434,24 @@ export default {
   justify-content: center;
   cursor: pointer;
   outline: none;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
   .mixin-motion-crisp();
   transition:
     opacity 160ms ease,
-    transform 180ms var(--motion-spring-30);
+    transform var(--motion-dur-press) var(--motion-spring-30);
 
   svg {
     margin-left: 2px;
   }
 
   &:hover {
-    transform: scale3d(1.06, 1.06, 1);
+    transform: translate3d(0, 0, 0) scale3d(1.06, 1.06, 1);
   }
 
-  &:active {
-    transform: scale3d(0.94, 0.94, 1);
+  &:active:not([disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+    transition-timing-function: ease, var(--motion-ease-press-down);
   }
 }
 
@@ -1652,12 +1680,21 @@ export default {
   justify-content: center;
   cursor: pointer;
   outline: none;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  .mixin-motion-crisp();
   transition:
     background-color 140ms ease,
-    opacity 140ms ease;
+    opacity 140ms ease,
+    transform var(--motion-dur-press) var(--motion-spring-30);
 
   &:hover:not(:disabled) {
     background-color: var(--ym-glass-hover);
+  }
+
+  &:active:not([disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+    transition-timing-function: ease, ease, var(--motion-ease-press-down);
   }
 
   &:disabled {
@@ -1686,12 +1723,21 @@ export default {
 
   &:hover {
     .albumTileImg {
-      transform: scale3d(1.05, 1.05, 1);
+      transform: translate3d(0, 0, 0) scale3d(1.05, 1.05, 1);
     }
 
     .tilePlayBtn {
       opacity: 1;
-      transform: translate3d(0, 0, 0);
+      transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+
+      &:hover {
+        transform: translate3d(0, 0, 0) scale3d(1.06, 1.06, 1);
+      }
+
+      &:active:not([disabled]) {
+        transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+        transition-timing-function: ease, var(--motion-ease-press-down);
+      }
     }
   }
 }
@@ -1702,6 +1748,8 @@ export default {
   aspect-ratio: 1 / 1;
   border-radius: 14px;
   overflow: hidden;
+  isolation: isolate;
+  transform: translateZ(0);
   background-color: var(--ym-surface);
 }
 
@@ -1711,6 +1759,7 @@ export default {
   object-fit: cover;
   display: block;
   .mixin-motion-crisp();
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
   transition: transform 400ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -1740,23 +1789,16 @@ export default {
   justify-content: center;
   cursor: pointer;
   outline: none;
+  will-change: transform;
   opacity: 0;
-  transform: translate3d(0, 8px, 0);
+  transform: translate3d(0, 8px, 0) scale3d(1, 1, 1);
   .mixin-motion-crisp();
   transition:
     opacity 160ms ease,
-    transform 180ms cubic-bezier(0.33, 1, 0.68, 1);
+    transform var(--motion-dur-press) var(--motion-spring-30);
 
   svg {
     margin-left: 2px;
-  }
-
-  &:hover {
-    transform: translate3d(0, 0, 0) scale3d(1.06, 1.06, 1);
-  }
-
-  &:active {
-    transform: translate3d(0, 0, 0) scale3d(0.94, 0.94, 1);
   }
 }
 
@@ -1780,7 +1822,11 @@ export default {
 // ---- Reduced Motion ----
 :global(:root.disableAnimation) .stickyHeader,
 :global(:root.disableAnimation) .latestCard,
+:global(:root.disableAnimation) .latestCover img,
 :global(:root.disableAnimation) .latestPlayBtn,
+:global(:root.disableAnimation) .circleBtn,
+:global(:root.disableAnimation) .stickyCircleBtn,
+:global(:root.disableAnimation) .pagerBtn,
 :global(:root.disableAnimation) .albumTileImg,
 :global(:root.disableAnimation) .tilePlayBtn {
   transition: none;
@@ -1789,7 +1835,11 @@ export default {
 @media (prefers-reduced-motion: reduce) {
   .stickyHeader,
   .latestCard,
+  .latestCover img,
   .latestPlayBtn,
+  .circleBtn,
+  .stickyCircleBtn,
+  .pagerBtn,
   .albumTileImg,
   .tilePlayBtn {
     transition: none;

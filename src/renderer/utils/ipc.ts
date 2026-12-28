@@ -739,13 +739,6 @@ export const focusWindow = () => {
   rendererSend(WIN_MAIN_RENDERER_EVENT_NAME.focus)
 }
 /**
- * 是否启用电源锁
- */
-export const setPowerSaveBlocker = (enabled: boolean) => {
-  rendererSend<boolean>(WIN_MAIN_RENDERER_EVENT_NAME.set_power_save_blocker, enabled)
-}
-
-/**
  * 窗口获取焦点事件
  * @param listener
  * @returns
@@ -833,23 +826,6 @@ export const sendSyncAction = async(action: LX.Sync.SyncServiceActions) => {
   return rendererInvoke<LX.Sync.SyncServiceActions>(WIN_MAIN_RENDERER_EVENT_NAME.sync_action, action)
 }
 
-/**
- * 获取同步服务端连接设备历史列表
- * @returns
- */
-export const getSyncServerDevices = () => {
-  return rendererInvoke<LX.Sync.ServerDevices>(WIN_MAIN_RENDERER_EVENT_NAME.sync_get_server_devices)
-}
-
-/**
- * 移除同步服务端连接设备
- * @returns
- */
-export const removeSyncServerDevice = (clientId: string) => {
-  return rendererInvoke<string>(WIN_MAIN_RENDERER_EVENT_NAME.sync_remove_server_device, clientId)
-}
-
-
 // export const refreshSyncCode = async(): Promise<string> => {
 //   return rendererInvoke(WIN_MAIN_RENDERER_EVENT_NAME.sync_generate_code)
 // }
@@ -861,19 +837,6 @@ export const removeSyncServerDevice = (clientId: string) => {
 //     rendererOff(WIN_MAIN_RENDERER_EVENT_NAME.sync_status, listener)
 //   }
 // }
-
-/**
- * 桌面歌词进程创建事件
- * @param listener
- * @returns
- */
-export const onNewDesktopLyricProcess = (listener: LX.IpcRendererEventListener): RemoveListener => {
-  rendererOn(WIN_MAIN_RENDERER_EVENT_NAME.process_new_desktop_lyric_client, listener)
-  return () => {
-    rendererOff(WIN_MAIN_RENDERER_EVENT_NAME.process_new_desktop_lyric_client, listener)
-  }
-}
-
 
 export const downloadTasksGet = async() => {
   return rendererInvoke<LX.Download.ListItem[]>(WIN_MAIN_RENDERER_EVENT_NAME.download_list_get)

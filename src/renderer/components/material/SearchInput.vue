@@ -285,6 +285,8 @@ export default {
     padding: 0;
     border-radius: @radius-pill;
     color: var(--color-font-label);
+    will-change: transform, opacity;
+    transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
     transition: background-color @transition-fast, color @transition-fast;
 
     &:hover {
@@ -340,11 +342,11 @@ export default {
 @keyframes searchListFadeIn {
   from {
     opacity: 0;
-    transform: translateY(-4px) scale(0.98);
+    transform: translate3d(0, -4px, 0);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -352,22 +354,28 @@ export default {
   width: 100%;
 }
 
-.clearBtnEnterActive {
+.search .clearBtn.clearBtnEnterActive,
+.search .clearBtn.clearBtnLeaveActive {
   .mixin-motion-crisp();
   transition:
-    opacity var(--motion-dur-quick) var(--motion-ease-out-cubic),
-    transform var(--motion-dur-press) var(--motion-spring-30);
+    opacity 180ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 180ms cubic-bezier(0.4, 0, 0.2, 1);
 }
 
-.clearBtnLeaveActive {
-  .mixin-motion-crisp();
-  transition:
-    opacity var(--motion-dur-instant) var(--motion-ease-exit),
-    transform var(--motion-dur-instant) var(--motion-ease-exit);
-}
-
-.clearBtnHidden {
+.search .clearBtn.clearBtnHidden {
   opacity: 0;
-  transform: scale(0.75);
+  transform: translate3d(0, 0, 0) scale3d(0.01, 0.01, 1);
+}
+
+:global(:root.disableAnimation) .clearBtnEnterActive,
+:global(:root.disableAnimation) .clearBtnLeaveActive {
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .clearBtnEnterActive,
+  .clearBtnLeaveActive {
+    transition: none !important;
+  }
 }
 </style>

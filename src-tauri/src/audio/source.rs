@@ -93,7 +93,7 @@ pub fn mime_to_ext(content_type: &str, url: &str) -> Option<String> {
         "audio/wav" | "audio/x-wav" | "audio/wave" => return Some("wav".to_string()),
         _ => {}
     }
-    let path_part = url.split('?').next().unwrap_or(url);
+    let path_part = url.split(|c| c == '?' || c == '#').next().unwrap_or(url);
     ext_from_path(Path::new(path_part))
 }
 
@@ -319,5 +319,115 @@ impl MediaSource for StreamedMediaSource {
                 session, total_len, ..
             } => total_len.or_else(|| session.meta.read().as_ref().and_then(|m| m.total_len)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom};
+    use symphonia::core::io::MediaSource;
+
+    fn temp_root() -> PathBuf {
+        let preferred = PathBuf::from("F:/DevCache/tmp");
+        if preferred.is_dir() {
+            preferred
+        } else {
+            std::env::temp_dir()
+        }
+    }
+
+    #[test]
+    fn resolve_local_path_handles_urls_and_windows_paths() {
+        assert_eq!(resolve_local_path(""), None);
+        assert_eq!(resolve_local_path("   "), None);
+        assert_eq!(resolve_local_path("http://example.com/a.mp3"), None);
+        assert_eq!(resolve_local_path("https://example.com/a.mp3?sig=1"), None);
+        assert_eq!(
+            resolve_local_path("C:\\Music\\song.flac"),
+            Some(PathBuf::from("C:\\Music\\song.flac"))
+        );
+        assert_eq!(
+            resolve_local_path("file:///C:/Music/My%20Song.flac"),
+            Some(PathBuf::from("C:\\Music\\My Song.flac"))
+        );
+        assert_eq!(
+            resolve_local_path("file:///C:/Music/%E4%B8%AD%E6%96%87.mp3"),
+            Some(PathBuf::from("C:\\Music\\中文.mp3"))
+        );
+        assert_eq!(
+            resolve_local_path("file:///C:/a%ZZb%2"),
+            Some(PathBuf::from("C:\\a%ZZb%2"))
+        );
+    }
+
+    #[test]
+    fn mime_to_ext_prefers_mime_then_url_without_query_or_fragment() {
+        assert_eq!(
+            mime_to_ext("audio/flac; charset=utf-8", "https://x/unknown"),
+            Some("flac".to_string())
+        );
+        assert_eq!(mime_to_ext("AUDIO/MPEG", ""), Some("mp3".to_string()));
+        assert_eq!(
+            mime_to_ext("application/octet-stream", "https://x/a.FLAC?token=1"),
+            Some("flac".to_string())
+        );
+        assert_eq!(
+            mime_to_ext("audio/mp4", "https://x/a"),
+            Some("m4a".to_string())
+        );
+        assert_eq!(
+            mime_to_ext("application/octet-stream", "https://x/a.MP3#t=1"),
+            Some("mp3".to_string())
+        );
+        assert_eq!(mime_to_ext("", "https://x/noext"), None);
+        assert_eq!(
+            mime_to_ext("application/octet-stream", "https://x/dir.name/track?a=b.mp4"),
+            None
+        );
+    }
+
+    #[test]
+    fn streamed_file_source_reads_seeks_and_reports_bounds() {
+        let path = temp_root().join(format!(
+            "lx_source_test_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let mut src = StreamedMediaSource::from_file(file, len);
+        assert!(src.is_seekable());
+        assert_eq!(src.byte_len(), Some(64));
+
+        let mut head = [0u8; 4];
+        assert_eq!(src.read(&mut head).unwrap(), 4);
+        assert_eq!(head, [0, 1, 2, 3]);
+
+        assert_eq!(src.seek(SeekFrom::Start(10)).unwrap(), 10);
+        let mut mid = [0u8; 3];
+        assert_eq!(src.read(&mut mid).unwrap(), 3);
+        assert_eq!(mid, [10, 11, 12]);
+
+        assert_eq!(src.seek(SeekFrom::Current(-2)).unwrap(), 11);
+        let mut one = [0u8; 1];
+        assert_eq!(src.read(&mut one).unwrap(), 1);
+        assert_eq!(one[0], 11);
+
+        assert_eq!(src.seek(SeekFrom::End(-3)).unwrap(), 61);
+        let mut tail = [0u8; 8];
+        assert_eq!(src.read(&mut tail).unwrap(), 3);
+        assert_eq!(&tail[..3], &[61, 62, 63]);
+        assert_eq!(src.read(&mut tail).unwrap(), 0);
+
+        let neg = src.seek(SeekFrom::Current(-100)).unwrap_err();
+        assert_eq!(neg.kind(), std::io::ErrorKind::InvalidInput);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -146,7 +146,7 @@
 </template>
 
 <script>
-import { computed, ref, watch } from '@common/utils/vueTools'
+import { computed, nextTick, onMounted, ref, watch } from '@common/utils/vueTools'
 import { useRoute, useRouter } from '@common/utils/vueRouter'
 import { Search, X } from '@lucide/vue'
 import { debounce } from '@common/utils'
@@ -159,6 +159,7 @@ import { listInfos as albumListInfos } from '@renderer/store/search/album'
 import { listInfos as singerListInfos } from '@renderer/store/search/singer'
 import { listInfos as songlistListInfos } from '@renderer/store/search/songlist'
 import { sourceNames } from '@renderer/store'
+import { appSetting } from '@renderer/store/setting'
 import { useSlidingIndicator } from '@renderer/utils/compositions/useSlidingIndicator'
 
 import AllOverview from './AllOverview.vue'
@@ -237,6 +238,14 @@ export default {
     const sourceTabsRef = ref(null)
     const inputValue = ref(searchText.value || '')
     const inputFocused = ref(false)
+
+    onMounted(() => {
+      if (appSetting['search.isFocusSearchBox']) {
+        void nextTick(() => {
+          inputRef.value?.focus()
+        })
+      }
+    })
     const visibleTips = ref(false)
     const tipList = ref([])
     const tipSelectIndex = ref(-1)

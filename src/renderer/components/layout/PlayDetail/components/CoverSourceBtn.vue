@@ -1,12 +1,14 @@
-<template lang="pug">
-button(
-  :class="$style.btn"
-  :disabled="!playMusicInfo.musicInfo"
-  :aria-label="$t('cover_picker__title')"
-  @click="openCoverSourceModal"
-)
-  svg(version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="85%" viewBox="0 0 425.2 425.2" space="preserve")
-    use(xlink:href="#icon-album")
+<template>
+  <button
+    :class="$style.btn"
+    :disabled="!playMusicInfo.musicInfo"
+    :aria-label="$t('cover_picker__title')"
+    @click="openCoverSourceModal"
+  >
+    <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xlink="http://www.w3.org/1999/xlink" width="85%" viewBox="0 0 425.2 425.2" space="preserve">
+      <use xlink:href="#icon-album"></use>
+    </svg>
+  </button>
 </template>
 
 <script>

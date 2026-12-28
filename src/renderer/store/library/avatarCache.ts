@@ -3,7 +3,7 @@ import { rendererInvoke } from '@common/rendererIpc'
 import { LIBRARY_EVENT_NAME } from '@common/ipcNames'
 import musicSdk from '@renderer/utils/musicSdk'
 import { resolveArtistAcrossSources } from '@renderer/core/metadataResolver'
-import { onWindowDeepSleep } from '@renderer/core/windowLifecycle'
+import { onForegroundMemoryTrim, onWindowDeepSleep } from '@renderer/core/windowLifecycle'
 import { bumpLibraryRevision } from './action'
 import {
   artistAvatarCache,
@@ -18,6 +18,11 @@ const FLUSH_DELAY = 1500
 const MAX_FLUSH_BATCH = 8
 // 已尝试 key 集合的上限，超出时按插入顺序淘汰最旧条目
 const ATTEMPTED_KEYS_LIMIT = 1000
+// 内存态头像表上限（超出后按 updatedAt 淘汰最旧条目；SQLite 冷缓存仍保留完整记录）
+const MAX_AVATAR_CACHE_ENTRIES = 1000
+const AVATAR_CACHE_TRIM_TARGET = 800
+const FOREGROUND_TRIM_AVATAR_CACHE_ENTRIES = 600
+const DEEP_SLEEP_AVATAR_CACHE_ENTRIES = 200
 
 interface ArtistAvatarFetchInput {
   source: LX.Source
@@ -48,9 +53,30 @@ const markAttemptedKey = (key: string) => {
   }
 }
 
-// 深度休眠/空闲时释放已尝试 key 集合，不影响进行中的请求
+// 深度休眠/空闲时释放已尝试 key 集合并裁剪内存态头像表，不影响进行中的请求
+const trimArtistAvatarCache = (maxEntries: number) => {
+  const keys = Object.keys(artistAvatarCache)
+  const excess = keys.length - maxEntries
+  if (excess <= 0) return
+  keys.sort((a, b) => (artistAvatarCache[a]?.updatedAt ?? 0) - (artistAvatarCache[b]?.updatedAt ?? 0))
+  for (let i = 0; i < excess; i++) {
+    Reflect.deleteProperty(artistAvatarCache, keys[i])
+  }
+}
+
+const trimArtistAvatarCacheIfNeeded = () => {
+  if (Object.keys(artistAvatarCache).length > MAX_AVATAR_CACHE_ENTRIES) {
+    trimArtistAvatarCache(AVATAR_CACHE_TRIM_TARGET)
+  }
+}
+
+onForegroundMemoryTrim(() => {
+  trimArtistAvatarCache(FOREGROUND_TRIM_AVATAR_CACHE_ENTRIES)
+})
+
 onWindowDeepSleep(() => {
   attemptedKeys.clear()
+  trimArtistAvatarCache(DEEP_SLEEP_AVATAR_CACHE_ENTRIES)
 })
 
 const pendingFlush = new Map<string, LX.Library.ArtistAvatarCacheEntry>()
@@ -124,6 +150,7 @@ const runTask = async(task: ArtistAvatarTask) => {
     updatedAt: Date.now(),
   }
   artistAvatarCache[task.cacheKey] = entry
+  trimArtistAvatarCacheIfNeeded()
   bumpLibraryRevision()
   pendingFlush.set(task.cacheKey, entry)
   scheduleFlush()
@@ -185,6 +212,7 @@ export const cacheArtistAvatarFromDetail = (name?: string | null, singerId?: str
     updatedAt: Date.now(),
   }
   artistAvatarCache[cacheKey] = entry
+  trimArtistAvatarCacheIfNeeded()
   bumpLibraryRevision()
   pendingFlush.set(cacheKey, entry)
   scheduleFlush()

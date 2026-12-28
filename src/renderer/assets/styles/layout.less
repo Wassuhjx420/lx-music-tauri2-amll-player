@@ -53,9 +53,11 @@
 
 .mixin-press-feedback(@scale: 0.95) {
   .mixin-motion-crisp();
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
   transition: transform var(--motion-dur-press) var(--motion-spring-30);
   &:active:not([disabled]):not([data-disabled]) {
-    transform: scale(@scale);
+    transform: translate3d(0, 0, 0) scale3d(@scale, @scale, 1);
     transition-timing-function: var(--motion-ease-press-down);
   }
 }
@@ -63,7 +65,7 @@
 // Compose with elements that already declare background/color transitions
 .mixin-press-active(@scale: 0.95) {
   &:active:not([disabled]):not([data-disabled]) {
-    transform: scale(@scale);
+    transform: translate3d(0, 0, 0) scale3d(@scale, @scale, 1);
     transition-timing-function: var(--motion-ease-press-down);
   }
 }

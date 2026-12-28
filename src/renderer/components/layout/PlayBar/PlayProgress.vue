@@ -17,7 +17,7 @@
 </template>
 
 <script>
-import { ref } from '@common/utils/vueTools'
+import { ref, onBeforeUnmount } from '@common/utils/vueTools'
 import usePlayProgress from '@renderer/utils/compositions/usePlayProgress'
 import { isShowPlayerDetail } from '@renderer/store/player/state'
 
@@ -68,6 +68,13 @@ export default {
       if (visible.value) return
       visibleProgress.value = false
     }
+
+    onBeforeUnmount(() => {
+      if (timeout) {
+        clearTimeout(timeout)
+        timeout = null
+      }
+    })
 
     // onMounted(() => {
     //   visible.value = true

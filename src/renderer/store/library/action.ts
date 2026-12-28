@@ -139,9 +139,16 @@ const setSavedArtistsState = (artists: LX.Library.ArtistInfo[]) => {
   bumpLibraryRevision()
 }
 
+const MAX_LOADED_AVATAR_CACHE_ENTRIES = 1000
+
 const setAvatarCacheState = (entries: LX.Library.ArtistAvatarCacheEntry[]) => {
   for (const key of Object.keys(artistAvatarCache)) Reflect.deleteProperty(artistAvatarCache, key)
-  for (const entry of entries) {
+  let boundedEntries = entries
+  if (entries.length > MAX_LOADED_AVATAR_CACHE_ENTRIES) {
+    const sorted = [...entries].sort((a, b) => b.updatedAt - a.updatedAt)
+    boundedEntries = sorted.slice(0, MAX_LOADED_AVATAR_CACHE_ENTRIES)
+  }
+  for (const entry of boundedEntries) {
     artistAvatarCache[entry.cacheKey] = entry
   }
 }

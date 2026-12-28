@@ -538,7 +538,7 @@ impl AudioEngine {
 
     pub fn seek(&self, sec: f64) {
         self.shared.touch_activity();
-        if !self.shared.has_source.load(Ordering::Acquire) {
+        if !sec.is_finite() || !self.shared.has_source.load(Ordering::Acquire) {
             return;
         }
         let dur_sec = self.shared.duration_ms.load(Ordering::Relaxed) as f64 / 1000.0;
@@ -569,9 +569,14 @@ impl AudioEngine {
     }
 
     pub fn set_volume(&self, volume: f32) {
+        let clamped = if volume.is_nan() {
+            0.0
+        } else {
+            volume.clamp(0.0, 1.0)
+        };
         self.shared
             .volume_bits
-            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            .store(clamped.to_bits(), Ordering::Relaxed);
     }
 
     pub fn set_mute(&self, muted: bool) {
@@ -579,7 +584,7 @@ impl AudioEngine {
     }
 
     pub fn set_playback_rate(&self, rate: f32) {
-        let clamped = rate.clamp(0.5, 2.0);
+        let clamped = if rate.is_nan() { 1.0 } else { rate.clamp(0.5, 2.0) };
         self.shared
             .playback_rate_bits
             .store(clamped.to_bits(), Ordering::Relaxed);
@@ -603,7 +608,7 @@ impl AudioEngine {
     }
 
     pub fn set_pitch_shifter(&self, val: f32) {
-        let clamped = val.clamp(0.5, 1.5);
+        let clamped = if val.is_nan() { 1.0 } else { val.clamp(0.5, 1.5) };
         {
             let mut dsp = self.shared.dsp.lock();
             dsp.pitch_factor = clamped;
@@ -960,6 +965,9 @@ struct StereoRenderState {
 /// 20% at `-28 dB`, 10% at `-40 dB`, and preserves bit-exact `1.0` at 100%.
 #[inline]
 fn perceptual_volume_gain(vol: f32) -> f32 {
+    if vol.is_nan() {
+        return 0.0;
+    }
     let v = vol.clamp(0.0, 1.0);
     if v <= 0.0001 {
         0.0
@@ -2362,5 +2370,14 @@ mod tests {
         assert!((perceptual_volume_gain(0.5) - 0.25).abs() < 1e-6);
         assert!((perceptual_volume_gain(0.2) - 0.04).abs() < 1e-6);
         assert!(perceptual_volume_gain(0.01) > 0.0);
+    }
+
+    #[test]
+    fn perceptual_volume_curve_rejects_nan_and_handles_infinities() {
+        assert_eq!(perceptual_volume_gain(f32::NAN), 0.0);
+        assert_eq!(perceptual_volume_gain(f32::NEG_INFINITY), 0.0);
+        assert_eq!(perceptual_volume_gain(f32::INFINITY), 1.0);
+        assert!((perceptual_volume_gain(0.9999) - 1.0).abs() < 1e-6);
+        assert_eq!(perceptual_volume_gain(0.0001), 0.0);
     }
 }

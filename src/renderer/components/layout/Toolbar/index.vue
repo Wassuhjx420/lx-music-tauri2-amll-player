@@ -89,15 +89,30 @@ const goBack = () => {
   justify-content: center;
   outline: none;
   padding: 0;
-  transition: background-color 160ms ease;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  .mixin-motion-crisp();
+  transition:
+    background-color 160ms ease,
+    transform var(--motion-dur-press) var(--motion-spring-30);
 
   &:hover:not(:disabled) {
     background-color: var(--ym-glass-raised);
   }
 
+  &:active:not([disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+    transition-timing-function: ease, var(--motion-ease-press-down);
+  }
+
   &:disabled {
     opacity: 0.35;
     cursor: default;
+  }
+
+  svg {
+    display: block;
+    pointer-events: none;
   }
 }
 

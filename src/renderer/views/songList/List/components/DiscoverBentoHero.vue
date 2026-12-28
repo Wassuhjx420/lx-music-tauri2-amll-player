@@ -71,8 +71,14 @@
 
               <div :class="$style.ctaRow">
                 <button type="button" :class="$style.ctaPill" @click="handleRadioPrimary">
-                  <Pause v-if="isRadioPlayingNow" :size="15" :stroke-width="2.3" fill="currentColor" aria-hidden="true" />
-                  <Play v-else :size="15" :stroke-width="2.3" fill="currentColor" aria-hidden="true" />
+                  <span :class="$style.ctaIconStage" aria-hidden="true">
+                    <span :class="[$style.ctaIconSlot, { [$style.ctaIconVisible]: isRadioPlayingNow }]">
+                      <Pause :size="15" :stroke-width="2.3" fill="currentColor" />
+                    </span>
+                    <span :class="[$style.ctaIconSlot, $style.ctaIconOptical, { [$style.ctaIconVisible]: !isRadioPlayingNow }]">
+                      <Play :size="15" :stroke-width="2.3" fill="currentColor" />
+                    </span>
+                  </span>
                   <span>{{ isRadioPlayingNow ? $t('player__pause') : $t('player__play') }}</span>
                 </button>
                 <button
@@ -658,6 +664,45 @@ const quickCards = computed(() => {
   }
 }
 
+.ctaIconStage {
+  position: relative;
+  width: 15px;
+  height: 15px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.ctaIconSlot {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transform: translate3d(0, 0, 0) scale3d(0.01, 0.01, 1);
+  will-change: transform, opacity;
+  .mixin-motion-crisp();
+  transition:
+    opacity 180ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 180ms cubic-bezier(0.4, 0, 0.2, 1);
+
+  svg {
+    display: block;
+  }
+
+  &.ctaIconVisible {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  }
+}
+
+.ctaIconOptical svg {
+  transform: translateX(1px);
+}
+
 .circleNextBtn {
   width: 36px;
   height: 36px;
@@ -669,15 +714,19 @@ const quickCards = computed(() => {
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  .mixin-motion-crisp();
   transition: background-color 140ms ease,
-    transform var(--motion-dur-micro) var(--motion-ease-press);
+    transform var(--motion-dur-press) var(--motion-spring-30);
 
   &:hover {
     background-color: var(--ym-hover);
   }
 
-  &:active {
-    transform: scale(0.94);
+  &:active:not([disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+    transition-timing-function: ease, var(--motion-ease-press-down);
   }
 }
 
@@ -687,6 +736,8 @@ const quickCards = computed(() => {
   width: 178px;
   height: 120px;
   z-index: 1;
+  isolation: isolate;
+  transform: translateZ(0);
 }
 
 .fannedItem {
@@ -697,37 +748,39 @@ const quickCards = computed(() => {
   overflow: hidden;
   background-color: var(--ym-raised);
   box-shadow: 0 12px 26px rgba(0, 0, 0, 0.34);
+  will-change: transform;
+  .mixin-motion-crisp();
   transition: transform @spring-smooth;
 
   &.fan0 {
     left: 6px;
     top: 16px;
-    transform: rotate(-8deg);
+    transform: translate3d(0, 0, 0) rotate(-8deg);
     z-index: 1;
   }
 
   &.fan1 {
     left: 42px;
     top: 8px;
-    transform: rotate(-1deg);
+    transform: translate3d(0, 0, 0) rotate(-1deg);
     z-index: 2;
   }
 
   &.fan2 {
     left: 78px;
     top: 14px;
-    transform: rotate(7deg);
+    transform: translate3d(0, 0, 0) rotate(7deg);
     z-index: 3;
   }
 }
 
 .mixCard:hover {
   .fan0 {
-    transform: rotate(-11deg) translateX(-4px);
+    transform: translate3d(-4px, 0, 0) rotate(-11deg);
   }
 
   .fan2 {
-    transform: rotate(10deg) translateX(4px);
+    transform: translate3d(4px, 0, 0) rotate(10deg);
   }
 }
 
@@ -806,7 +859,7 @@ const quickCards = computed(() => {
     background-color: var(--ym-raised);
 
     .quickImg {
-      transform: scale(1.06);
+      transform: translate3d(0, 0, 0) scale3d(1.06, 1.06, 1);
     }
 
     .quickPlayBtn {
@@ -822,6 +875,8 @@ const quickCards = computed(() => {
   height: 44px;
   border-radius: 10px;
   overflow: hidden;
+  isolation: isolate;
+  transform: translateZ(0);
   background-color: var(--ym-raised);
 }
 
@@ -830,6 +885,8 @@ const quickCards = computed(() => {
   height: 100%;
   object-fit: cover;
   display: block;
+  backface-visibility: hidden;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
   transition: transform var(--motion-dur-fast) var(--motion-ease-out);
 }
 
@@ -876,16 +933,30 @@ const quickCards = computed(() => {
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  .mixin-motion-crisp();
   transition: background-color 140ms ease, color 140ms ease,
-    transform var(--motion-dur-micro) var(--motion-ease-press);
+    transform var(--motion-dur-press) var(--motion-spring-30);
 
-  &:active {
-    transform: scale(0.92);
+  &:active:not([disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+    transition-timing-function: ease, ease, var(--motion-ease-press-down);
   }
 }
 
 .playShift {
   transform: translateX(1px);
+}
+
+:global(:root.disableAnimation) .ctaIconSlot {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ctaIconSlot {
+    transition: none;
+  }
 }
 
 @media (max-width: 920px) {

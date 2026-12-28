@@ -33,7 +33,7 @@ struct BiquadBand {
 
 impl BiquadBand {
     fn configure(&mut self, sample_rate: f32, freq: f32, gain_db: f32) {
-        if gain_db.abs() < 0.01 || freq >= sample_rate * 0.49 {
+        if !gain_db.is_finite() || gain_db.abs() < 0.01 || freq >= sample_rate * 0.49 {
             self.active = false;
             self.b0 = 1.0;
             self.b1 = 0.0;
@@ -107,7 +107,13 @@ impl BiquadEq {
     }
 
     pub fn set_gains(&mut self, gains: [f32; 10]) {
-        self.gains_db = gains;
+        for (dst, src) in self.gains_db.iter_mut().zip(gains) {
+            *dst = if src.is_finite() {
+                src.clamp(-24.0, 24.0)
+            } else {
+                0.0
+            };
+        }
         self.recompute();
     }
 
@@ -173,8 +179,16 @@ impl StereoPanner {
 
     pub fn set_params(&mut self, enabled: bool, sound_r: f32, speed: f32) {
         self.enabled = enabled;
-        self.sound_r = sound_r.clamp(0.05, 3.5);
-        self.speed = speed.clamp(0.1, 12.0);
+        self.sound_r = if sound_r.is_finite() {
+            sound_r.clamp(0.05, 3.5)
+        } else {
+            0.5
+        };
+        self.speed = if speed.is_finite() {
+            speed.clamp(0.1, 12.0)
+        } else {
+            5.0
+        };
         if !enabled {
             self.phase_rad = 0.0;
         }
@@ -304,8 +318,16 @@ impl FftConvolver {
     }
 
     pub fn set_gains(&mut self, main_gain: f32, send_gain: f32) {
-        self.main_gain = main_gain.clamp(0.0, 8.0);
-        self.send_gain = send_gain.clamp(0.0, 8.0);
+        self.main_gain = if main_gain.is_finite() {
+            main_gain.clamp(0.0, 8.0)
+        } else {
+            1.0
+        };
+        self.send_gain = if send_gain.is_finite() {
+            send_gain.clamp(0.0, 8.0)
+        } else {
+            0.0
+        };
     }
 
     pub fn reset(&mut self) {
@@ -322,6 +344,7 @@ impl FftConvolver {
     }
 
     pub fn load_wav_ir(&mut self, wav_bytes: &[u8], target_sr: u32) -> Result<(), String> {
+        let target_sr = target_sr.max(1);
         let cursor = std::io::Cursor::new(wav_bytes.to_vec());
         let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
         let mut hint = Hint::new();
@@ -343,7 +366,8 @@ impl FftConvolver {
             .codec_params
             .channels
             .map(|c| c.count())
-            .unwrap_or(2);
+            .unwrap_or(2)
+            .max(1);
         let track_id = track.id;
         let mut decoder = symphonia::default::get_codecs()
             .make(&track.codec_params, &DecoderOptions::default())
@@ -653,7 +677,11 @@ impl WsolaTimeScaler {
     }
 
     pub fn set_speed(&mut self, speed: f64) {
-        self.speed_factor = speed.clamp(0.35, 3.0);
+        self.speed_factor = if speed.is_finite() {
+            speed.clamp(0.35, 3.0)
+        } else {
+            1.0
+        };
     }
 
     pub fn reset(&mut self) {
@@ -796,7 +824,11 @@ impl ResampleStage {
     pub fn set_rates(&mut self, in_sr: u32, out_sr: u32, speed_ratio: f64) {
         let in_sr = in_sr.max(8000);
         let out_sr = out_sr.max(8000);
-        let speed_ratio = speed_ratio.clamp(0.35, 3.0);
+        let speed_ratio = if speed_ratio.is_finite() {
+            speed_ratio.clamp(0.35, 3.0)
+        } else {
+            1.0
+        };
         if in_sr != self.in_sr || out_sr != self.out_sr {
             self.in_sr = in_sr;
             self.out_sr = out_sr;
@@ -1022,5 +1054,198 @@ mod tests {
         let out2 = stage.process_interleaved(&pkt2, true);
         assert!(!out2.is_empty());
         assert!(out2.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn biquad_eq_sanitizes_non_finite_and_extreme_gains() {
+        let orig = vec![0.25_f32, -0.25].repeat(256);
+        let mut eq = BiquadEq::new(48000);
+        eq.set_gains([
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e30,
+            -1e30,
+            3.0,
+            -3.0,
+            0.0,
+            6.0,
+            -6.0,
+        ]);
+        let mut buf = orig.clone();
+        eq.process_interleaved(&mut buf);
+        assert!(buf.iter().all(|v| v.is_finite()));
+        assert!(buf.iter().any(|v| v.abs() > 1e-6));
+
+        let mut all_nan = BiquadEq::new(48000);
+        all_nan.set_gains([f32::NAN; 10]);
+        let mut untouched = orig.clone();
+        all_nan.process_interleaved(&mut untouched);
+        assert_eq!(untouched, orig);
+    }
+
+    #[test]
+    fn biquad_eq_handles_odd_length_and_nyquist_bypass() {
+        let mut eq = BiquadEq::new(8000);
+        eq.set_gains([6.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 6.0]);
+        // 16 kHz band is above Nyquist for an 8 kHz stream and must stay bypassed.
+        assert!(!eq.bands[9].active);
+
+        let mut odd = vec![0.1_f32, -0.1, 0.2, -0.2, 0.3];
+        let trailing = odd[4];
+        eq.process_interleaved(&mut odd);
+        assert!(odd.iter().all(|v| v.is_finite()));
+        assert_eq!(odd[4], trailing);
+
+        let mut empty: Vec<f32> = Vec::new();
+        eq.process_interleaved(&mut empty);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn stereo_panner_sanitizes_and_clamps_params() {
+        let mut panner = StereoPanner::new(48000);
+        panner.set_params(true, f32::NAN, f32::NAN);
+        assert!((panner.sound_r - 0.5).abs() < 1e-6);
+        assert!((panner.speed - 5.0).abs() < 1e-6);
+
+        let mut buf = vec![0.5_f32, -0.5].repeat(128);
+        panner.process_interleaved(&mut buf);
+        assert!(buf.iter().all(|v| v.is_finite()));
+
+        panner.set_params(true, 99.0, -50.0);
+        assert!((panner.sound_r - 3.5).abs() < 1e-6);
+        assert!((panner.speed - 0.1).abs() < 1e-6);
+
+        panner.set_params(false, 0.5, 5.0);
+        let orig = vec![0.25_f32, 0.75].repeat(16);
+        let mut bypass = orig.clone();
+        panner.process_interleaved(&mut bypass);
+        assert_eq!(bypass, orig);
+    }
+
+    fn build_wav_pcm16(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let byte_rate = sample_rate * channels as u32 * 2;
+        let block_align = channels * 2;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn fft_convolver_sanitizes_gains_and_handles_ir_errors() {
+        let mut conv = FftConvolver::new();
+        conv.set_gains(f32::NAN, f32::INFINITY);
+        assert_eq!(conv.main_gain, 1.0);
+        assert_eq!(conv.send_gain, 0.0);
+        conv.set_gains(-5.0, 99.0);
+        assert_eq!(conv.main_gain, 0.0);
+        assert_eq!(conv.send_gain, 8.0);
+
+        assert!(conv.load_wav_ir(b"not a wav", 48000).is_err());
+        assert!(!conv.active);
+        conv.clear_ir();
+        conv.shrink_unused_buffers();
+
+        let mut buf = vec![0.5_f32, -0.5];
+        conv.process_interleaved(&mut buf);
+        assert_eq!(buf, vec![0.5, -0.5]);
+    }
+
+    #[test]
+    fn fft_convolver_loads_valid_ir_and_processes_finite() {
+        let mut pcm = Vec::with_capacity(64 * 2);
+        for i in 0..64 {
+            let l = if i == 0 { 16000 } else { ((i as i32 * 373) % 700) as i16 };
+            let r = if i == 0 { 15000 } else { ((i as i32 * 197) % 500) as i16 };
+            pcm.push(l);
+            pcm.push(r);
+        }
+        let wav_44k = build_wav_pcm16(44100, 2, &pcm);
+        let mut conv = FftConvolver::new();
+        conv.load_wav_ir(&wav_44k, 48000).expect("valid WAV IR should load");
+        assert!(conv.active);
+        conv.set_gains(0.5, 0.8);
+
+        let mut samples = Vec::with_capacity(4096 * 2);
+        for i in 0..4096 {
+            let s = (2.0 * PI * 220.0 * (i as f32) / 48000.0).sin() * 0.25;
+            samples.push(s);
+            samples.push(-s);
+        }
+        let dry_only: Vec<f32> = samples.iter().map(|s| s * 0.5).collect();
+        conv.process_interleaved(&mut samples);
+        assert!(samples.iter().all(|v| v.is_finite()));
+        assert!(
+            samples
+                .iter()
+                .zip(dry_only.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-3),
+            "expected wet convolution contribution"
+        );
+
+        // Clear/shrink then reload must reallocate working buffers safely.
+        conv.clear_ir();
+        assert!(!conv.active);
+        conv.shrink_unused_buffers();
+        conv.load_wav_ir(&wav_44k, 48000).expect("reload after shrink");
+        assert!(conv.active);
+    }
+
+    #[test]
+    fn wsola_time_scaler_sanitizes_speed_and_handles_empty_and_odd_input() {
+        let mut wsola = WsolaTimeScaler::new(48000);
+        wsola.set_speed(f64::NAN);
+        assert!(wsola.is_bypass());
+        wsola.set_speed(f64::INFINITY);
+        assert!(wsola.is_bypass());
+        wsola.set_speed(0.0);
+        assert!((wsola.speed_factor - 0.35).abs() < 1e-9);
+        wsola.set_speed(99.0);
+        assert!((wsola.speed_factor - 3.0).abs() < 1e-9);
+        wsola.set_speed(f64::NAN);
+        assert!(wsola.process_interleaved(&[], true).is_empty());
+
+        let mut wsola2 = WsolaTimeScaler::new(48000);
+        wsola2.set_speed(1.5);
+        let src: Vec<f32> = (0..2048)
+            .flat_map(|i| {
+                let s = (i as f32 * 0.01).sin() * 0.3;
+                [s, -s]
+            })
+            .collect();
+        let out = wsola2.process_interleaved(&src, true);
+        assert!(out.iter().all(|v| v.is_finite()));
+        let odd = wsola2.process_interleaved(&[0.1, 0.2, 0.3], true);
+        assert!(odd.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn resample_stage_sanitizes_non_finite_speed_and_handles_small_flush_input() {
+        let mut stage = ResampleStage::new(48000, 48000);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            stage.set_rates(48000, 48000, bad);
+            let input = vec![0.25_f32, -0.25];
+            assert_eq!(stage.process_interleaved(&input, false), input);
+        }
+        let mut stage2 = ResampleStage::new(44100, 48000);
+        let out = stage2.process_interleaved(&[0.2, -0.2], true);
+        assert!(out.iter().all(|v| v.is_finite()));
     }
 }

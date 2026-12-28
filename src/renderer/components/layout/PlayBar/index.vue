@@ -167,19 +167,12 @@
               aria-hidden="true"
             >
               <span :class="$style.playIconStage">
-                <transition
-                  :enter-active-class="$style.playIconEnterActive"
-                  :enter-from-class="$style.playIconHidden"
-                  :leave-active-class="$style.playIconLeaveActive"
-                  :leave-to-class="$style.playIconHidden"
-                >
-                  <span v-if="isPlay" key="pause" :class="$style.playIconSlot">
-                    <Pause :size="22" :stroke-width="2.2" fill="currentColor" :class="$style.playIconSvg" />
-                  </span>
-                  <span v-else key="play" :class="[$style.playIconSlot, $style.playIconOptical]">
-                    <Play :size="22" :stroke-width="2.2" fill="currentColor" :class="$style.playIconSvg" />
-                  </span>
-                </transition>
+                <span :class="[$style.playIconSlot, { [$style.playIconVisible]: isPlay }]">
+                  <Pause :size="22" :stroke-width="2.2" fill="currentColor" :class="$style.playIconSvg" />
+                </span>
+                <span :class="[$style.playIconSlot, $style.playIconOptical, { [$style.playIconVisible]: !isPlay }]">
+                  <Play :size="22" :stroke-width="2.2" fill="currentColor" :class="$style.playIconSvg" />
+                </span>
               </span>
             </span>
           </button>
@@ -878,13 +871,19 @@ export default {
   cursor: pointer;
   outline: none;
   color: var(--ym-muted);
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
   transition:
     opacity var(--motion-dur-fast-xs) ease,
     color var(--motion-dur-fast-xs) ease,
     background-color var(--motion-dur-fast-xs) ease,
     transform var(--motion-dur-press) var(--motion-spring-30);
   .mixin-motion-crisp();
-  .mixin-press-active(0.86);
+
+  &:active:not([disabled]):not([data-disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.86, 0.86, 1);
+    transition-timing-function: ease, ease, ease, var(--motion-ease-press-down);
+  }
 
   &:hover {
     color: var(--ym-ink);
@@ -1155,11 +1154,11 @@ export default {
   transform-origin: center center;
   will-change: transform;
   backface-visibility: hidden;
-  transition: transform 210ms var(--motion-spring-12);
+  transition: transform var(--motion-dur-press) var(--motion-spring-30);
 
   &.pressed {
-    transform: translate3d(0, 0, 0) scale3d(0.88, 0.88, 1);
-    transition: transform 75ms cubic-bezier(0.2, 0, 0, 1);
+    transform: translate3d(0, 0, 0) scale3d(0.86, 0.86, 1);
+    transition: transform var(--motion-dur-press) var(--motion-ease-press-down);
   }
 }
 
@@ -1179,8 +1178,18 @@ export default {
   display: flex;
   align-items: center;
   justify-content: center;
+  opacity: 0;
+  transform: translate3d(0, 0, 0) scale3d(0.01, 0.01, 1);
   will-change: transform, opacity;
-  backface-visibility: hidden;
+  .mixin-motion-crisp();
+  transition:
+    opacity 180ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 180ms cubic-bezier(0.4, 0, 0.2, 1);
+
+  &.playIconVisible {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  }
 }
 
 .playIconOptical svg {
@@ -1191,22 +1200,8 @@ export default {
   display: block;
 }
 
-.playIconEnterActive,
-.playIconLeaveActive {
-  transition:
-    opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
-  .mixin-motion-crisp();
-}
-
-.playIconHidden {
-  opacity: 0;
-  transform: scale3d(0.72, 0.72, 1);
-}
-
 :global(:root.disableAnimation) .pressWrap,
-:global(:root.disableAnimation) .playIconEnterActive,
-:global(:root.disableAnimation) .playIconLeaveActive,
+:global(:root.disableAnimation) .playIconSlot,
 :global(:root.disableAnimation) .lyricLineEnterActive,
 :global(:root.disableAnimation) .lyricLineLeaveActive,
 :global(:root.disableAnimation) .miniLyricStage,
@@ -1219,8 +1214,7 @@ export default {
 
 @media (prefers-reduced-motion: reduce) {
   .pressWrap,
-  .playIconEnterActive,
-  .playIconLeaveActive,
+  .playIconSlot,
   .lyricLineEnterActive,
   .lyricLineLeaveActive,
   .miniLyricStage,

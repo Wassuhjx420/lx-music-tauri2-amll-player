@@ -3089,4 +3089,655 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    impl SqliteDb {
+        fn open_in_memory() -> Self {
+            let conn = Connection::open_in_memory().expect("open in-memory sqlite");
+            init_schema(&conn).expect("init schema");
+            Self {
+                conn: Mutex::new(conn),
+                db_path: None,
+            }
+        }
+    }
+
+    fn make_list(id: &str, name: &str, source_list_id: Option<&str>) -> UserListInfo {
+        UserListInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+            source: Some("wy".to_string()),
+            source_list_id: source_list_id.map(str::to_string),
+            location_update_time: None,
+            kind: None,
+            cover_url: None,
+            description: None,
+            creator: None,
+            created_at: None,
+            updated_at: None,
+        }
+    }
+
+    #[test]
+    fn dislike_rules_roundtrip_dedupes_and_appends() {
+        let db = SqliteDb::open_in_memory();
+        db.overwrite_dislike_music_infos(
+            "Song A@Singer A\n@singer B\nsong a@singer a\n@SINGER B\nSong C",
+        )
+        .unwrap();
+        let dto = db.get_dislike_music_infos().unwrap();
+        assert_eq!(dto.names, vec!["song a@singer a"]);
+        assert_eq!(dto.singer_names, vec!["singer b"]);
+        assert_eq!(dto.music_names, vec!["song c"]);
+        let mut rule_lines: Vec<&str> = dto.rules.lines().collect();
+        rule_lines.sort_unstable();
+        assert_eq!(
+            rule_lines,
+            vec!["@singer b", "song a@singer a", "song c"]
+        );
+
+        db.add_dislike_music_infos(&[
+            DislikeMusicInfo {
+                name: Some("Song D".to_string()),
+                singer: Some("Singer D".to_string()),
+            },
+            DislikeMusicInfo {
+                name: Some("Song A".to_string()),
+                singer: Some("Singer A".to_string()),
+            },
+        ])
+        .unwrap();
+        let dto2 = db.get_dislike_music_infos().unwrap();
+        assert_eq!(dto2.names.len(), 2);
+        assert!(dto2.names.contains(&"song d@singer d".to_string()));
+        assert!(dto2.names.contains(&"song a@singer a".to_string()));
+
+        db.clear_dislike_music_infos().unwrap();
+        let cleared = db.get_dislike_music_infos().unwrap();
+        assert!(cleared.rules.is_empty());
+        assert!(cleared.names.is_empty());
+        assert!(cleared.music_names.is_empty());
+        assert!(cleared.singer_names.is_empty());
+    }
+
+    #[test]
+    fn user_list_crud_positions_and_cascade_cleanup() {
+        let db = SqliteDb::open_in_memory();
+        db.add_user_lists(
+            0,
+            &[
+                make_list("userlist_a", "A", None),
+                make_list("userlist_b", "B", Some("wy__album__1")),
+            ],
+        )
+        .unwrap();
+        let lists = db.get_all_user_lists().unwrap();
+        let ids: Vec<&str> = lists.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids, vec!["userlist_a", "userlist_b"]);
+        assert_eq!(lists[0].kind.as_deref(), Some("created"));
+        assert_eq!(lists[1].kind.as_deref(), Some("collected"));
+        assert!(lists[0].created_at.is_some());
+
+        db.add_user_lists(0, &[make_list("userlist_c", "C", None)])
+            .unwrap();
+        let ids: Vec<String> = db
+            .get_all_user_lists()
+            .unwrap()
+            .into_iter()
+            .map(|l| l.id)
+            .collect();
+        assert_eq!(ids, vec!["userlist_c", "userlist_a", "userlist_b"]);
+
+        db.update_user_list_position(1, &["userlist_c".to_string()])
+            .unwrap();
+        let ids: Vec<String> = db
+            .get_all_user_lists()
+            .unwrap()
+            .into_iter()
+            .map(|l| l.id)
+            .collect();
+        assert_eq!(ids, vec!["userlist_a", "userlist_c", "userlist_b"]);
+
+        db.update_user_list_position(99, &["userlist_a".to_string()])
+            .unwrap();
+        let ids: Vec<String> = db
+            .get_all_user_lists()
+            .unwrap()
+            .into_iter()
+            .map(|l| l.id)
+            .collect();
+        assert_eq!(ids, vec!["userlist_c", "userlist_b", "userlist_a"]);
+
+        db.update_user_list_position(-5, &["userlist_a".to_string()])
+            .unwrap();
+        let ids: Vec<String> = db
+            .get_all_user_lists()
+            .unwrap()
+            .into_iter()
+            .map(|l| l.id)
+            .collect();
+        assert_eq!(ids, vec!["userlist_a", "userlist_c", "userlist_b"]);
+
+        let mut upd = make_list("userlist_a", "A Renamed", None);
+        upd.cover_url = Some("https://img/a.jpg".to_string());
+        upd.created_at = None;
+        db.update_user_lists(&[upd]).unwrap();
+        let lists = db.get_all_user_lists().unwrap();
+        let a = lists.iter().find(|l| l.id == "userlist_a").unwrap();
+        assert_eq!(a.name, "A Renamed");
+        assert_eq!(a.cover_url.as_deref(), Some("https://img/a.jpg"));
+        assert!(a.created_at.is_some(), "existing created_at must be preserved");
+
+        // Re-adding an existing id replaces it without duplicating.
+        db.add_user_lists(0, &[make_list("userlist_a", "A Again", None)])
+            .unwrap();
+        let ids: Vec<String> = db
+            .get_all_user_lists()
+            .unwrap()
+            .into_iter()
+            .map(|l| l.id)
+            .collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[0], "userlist_a");
+
+        let track = json!({
+            "id": "t1",
+            "name": "Track",
+            "singer": "S",
+            "source": "wy",
+            "interval": "03:00",
+            "meta": { "x": 1 }
+        });
+        db.add_music_to_list("userlist_a", &[track], "bottom")
+            .unwrap();
+        assert!(db.check_music_exist_list("userlist_a", "t1").unwrap());
+        assert_eq!(
+            db.get_music_exist_list_ids("t1").unwrap(),
+            vec!["userlist_a".to_string()]
+        );
+
+        db.remove_user_lists(&["userlist_a".to_string()]).unwrap();
+        assert!(!db.check_music_exist_list("userlist_a", "t1").unwrap());
+        assert!(db.get_music_list("userlist_a").unwrap().is_empty());
+        assert!(db
+            .get_all_user_lists()
+            .unwrap()
+            .iter()
+            .all(|l| l.id != "userlist_a"));
+        let conn = db.conn.lock().unwrap();
+        let orphan: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM my_list_music_info_order WHERE listId = 'userlist_a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan, 0);
+    }
+
+    #[test]
+    fn music_list_ordering_mutations_and_malformed_meta() {
+        let db = SqliteDb::open_in_memory();
+        let track = |id: &str| {
+            json!({
+                "id": id,
+                "name": format!("N{id}"),
+                "singer": "S",
+                "source": "wy",
+                "interval": "03:00",
+                "meta": { "id": id },
+                "addedAt": 12345
+            })
+        };
+
+        db.add_music_to_list("default", &[track("m1"), track("m2")], "bottom")
+            .unwrap();
+        db.add_music_to_list("default", &[track("m3"), track("m1")], "top")
+            .unwrap();
+        let list = db.get_music_list("default").unwrap();
+        let ids: Vec<&str> = list.iter().map(|v| v["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["m3", "m1", "m2"]);
+        assert_eq!(list[0]["addedAt"], 12345);
+        assert_eq!(list[0]["meta"]["id"], "m3");
+
+        db.update_music_in_lists(&[json!({
+            "id": "default",
+            "musicInfo": {
+                "id": "m2",
+                "name": "New",
+                "singer": "S2",
+                "source": "tx",
+                "interval": "04:00",
+                "meta": { "k": true }
+            }
+        })])
+        .unwrap();
+        let m2 = db
+            .get_music_list("default")
+            .unwrap()
+            .into_iter()
+            .find(|v| v["id"] == "m2")
+            .unwrap();
+        assert_eq!(m2["name"], "New");
+        assert_eq!(m2["source"], "tx");
+        assert_eq!(m2["meta"]["k"], true);
+
+        db.update_music_position("default", 0, &["m2".to_string(), "m1".to_string()])
+            .unwrap();
+        let ids: Vec<String> = db
+            .get_music_list("default")
+            .unwrap()
+            .into_iter()
+            .map(|v| v["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, vec!["m2", "m1", "m3"]);
+
+        db.move_music_across_lists("default", "other", &[track("m1")], "bottom")
+            .unwrap();
+        assert_eq!(db.get_music_list("default").unwrap().len(), 2);
+        let other_ids: Vec<String> = db
+            .get_music_list("other")
+            .unwrap()
+            .into_iter()
+            .map(|v| v["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(other_ids, vec!["m1"]);
+
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE my_list_music_info SET meta = 'not-json' WHERE listId = 'other' AND id = 'm1'",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(db.get_music_list("other").unwrap()[0]["meta"], json!({}));
+
+        let overwrite = json!({
+            "defaultList": [track("d1")],
+            "loveList": [track("l1")],
+            "tempList": [track("tmp1")],
+            "userList": [{
+                "id": "userlist_x",
+                "name": "X",
+                "source": "wy",
+                "list": [track("u1")]
+            }]
+        });
+        db.overwrite_list_data(&overwrite).unwrap();
+        assert_eq!(db.get_music_list("default").unwrap().len(), 1);
+        assert_eq!(db.get_music_list("love").unwrap().len(), 1);
+        assert_eq!(db.get_music_list("temp").unwrap().len(), 1);
+        assert_eq!(db.get_music_list("userlist_x").unwrap().len(), 1);
+        assert!(db
+            .get_all_user_lists()
+            .unwrap()
+            .iter()
+            .all(|l| l.id != "other"));
+
+        // Overwrite without tempList keeps temp tracks and replaces everything else.
+        db.overwrite_list_data(&json!({ "defaultList": [track("d2")] }))
+            .unwrap();
+        assert_eq!(db.get_music_list("default").unwrap()[0]["id"], "d2");
+        assert_eq!(db.get_music_list("temp").unwrap()[0]["id"], "tmp1");
+        assert!(db.get_music_list("love").unwrap().is_empty());
+    }
+
+    #[test]
+    fn lyric_provider_priority_edited_override_and_clears() {
+        let db = SqliteDb::open_in_memory();
+        let info = |lyric: &str, tlyric: Option<&str>, ttml: Option<&str>| LyricInfo {
+            lyric: lyric.to_string(),
+            tlyric: tlyric.map(str::to_string),
+            ttml: ttml.map(str::to_string),
+            ..Default::default()
+        };
+
+        db.save_lyric("s1", "raw", None, &LyricInfo::default())
+            .unwrap();
+        let empty = db.get_lyric_by_source("s1", "raw").unwrap();
+        assert!(empty.lyric.is_empty());
+        assert!(empty.provider.is_none());
+
+        db.save_lyric(
+            "s1",
+            "raw",
+            Some("wy"),
+            &info("wy lyric", Some("wy tr"), None),
+        )
+        .unwrap();
+        db.save_lyric(
+            "s1",
+            "raw",
+            Some("apple"),
+            &info("apple lyric", None, Some("<tt/>")),
+        )
+        .unwrap();
+        let raw = db.get_lyric_by_source("s1", "raw").unwrap();
+        assert_eq!(raw.provider.as_deref(), Some("apple"));
+        assert_eq!(raw.lyric, "apple lyric");
+        assert_eq!(raw.ttml.as_deref(), Some("<tt/>"));
+        assert_eq!(raw.tlyric, None);
+        assert_eq!(db.get_lyric_count_by_source("raw").unwrap(), 1);
+
+        db.save_lyric("s1", "edited", Some("wy"), &info("edited lyric", None, None))
+            .unwrap();
+        let p = db.get_player_lyric("s1").unwrap();
+        assert!(p.is_override);
+        assert_eq!(p.lyric, "edited lyric");
+        assert_eq!(p.rawlrc_info.lyric, "apple lyric");
+        assert_eq!(p.rawlrc_info.provider.as_deref(), Some("apple"));
+
+        db.remove_lyric_edited("s1").unwrap();
+        let p2 = db.get_player_lyric("s1").unwrap();
+        assert!(!p2.is_override);
+        assert_eq!(p2.lyric, "apple lyric");
+
+        db.clear_lyric_by_source("raw").unwrap();
+        assert_eq!(db.get_lyric_count_by_source("raw").unwrap(), 0);
+        assert_eq!(db.get_player_lyric("s1").unwrap().lyric, "");
+    }
+
+    #[test]
+    fn library_migration_converts_album_and_singer_lists_idempotently() {
+        let db = SqliteDb::open_in_memory();
+        db.add_user_lists(
+            0,
+            &[
+                make_list("userlist_album", "Album List", Some("wy__album__123")),
+                make_list("userlist_singer", "Singer List", Some("tx__singer__777")),
+                make_list("userlist_created", "Created List", None),
+            ],
+        )
+        .unwrap();
+        let album_track = json!({
+            "id": "a1",
+            "name": "A1",
+            "singer": "Album Singer",
+            "source": "wy",
+            "interval": "03:00",
+            "meta": { "picUrl": "https://img/album.jpg" }
+        });
+        db.add_music_to_list("userlist_album", &[album_track], "bottom")
+            .unwrap();
+        let created_track = json!({
+            "id": "c1",
+            "name": "C1",
+            "singer": "Created Singer",
+            "source": "wy",
+            "interval": "03:00",
+            "meta": { "picUrl": "https://img/created.jpg" }
+        });
+        db.add_music_to_list("userlist_created", &[created_track], "bottom")
+            .unwrap();
+
+        let report = db.migrate_legacy_library(false).unwrap();
+        assert!(report.migrated);
+        assert_eq!(report.albums_migrated, 1);
+        assert_eq!(report.artists_migrated, 1);
+        assert!(!report.default_list_migrated);
+
+        let albums = db.get_all_library_albums().unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].id, "wy__album__123");
+        assert_eq!(albums[0].source, "wy");
+        assert_eq!(albums[0].album_id, "123");
+        assert_eq!(albums[0].name, "Album List");
+        assert_eq!(albums[0].artist, "Album Singer");
+        assert_eq!(albums[0].pic_url.as_deref(), Some("https://img/album.jpg"));
+        assert_eq!(albums[0].song_count, Some(1));
+
+        let artists = db.get_all_library_artists().unwrap();
+        assert_eq!(artists.len(), 1);
+        // `resolve_source` prefers the row's own source column ("wy") over the listId prefix.
+        assert_eq!(artists[0].id, "wy__singer__777");
+        assert_eq!(artists[0].source, "wy");
+        assert_eq!(artists[0].singer_id.as_deref(), Some("777"));
+        assert_eq!(artists[0].name, "Singer List");
+
+        let remaining = db.get_all_user_lists().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "userlist_created");
+        assert_eq!(remaining[0].kind.as_deref(), Some("created"));
+        assert_eq!(
+            remaining[0].cover_url.as_deref(),
+            Some("https://img/created.jpg")
+        );
+        assert!(db.get_music_list("userlist_album").unwrap().is_empty());
+
+        let report2 = db.migrate_legacy_library(false).unwrap();
+        assert!(!report2.migrated);
+        assert_eq!(report2.albums_migrated, 0);
+
+        let report3 = db.migrate_legacy_library(true).unwrap();
+        assert!(report3.migrated);
+        assert_eq!(db.get_all_library_albums().unwrap().len(), 1);
+        assert_eq!(db.get_all_library_artists().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn legacy_schema_init_schema_adds_missing_columns_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE my_list (
+                id TEXT NOT NULL PRIMARY KEY,
+                name TEXT NOT NULL,
+                source TEXT,
+                sourceListId TEXT,
+                position INTEGER NOT NULL,
+                locationUpdateTime INTEGER
+            );
+            CREATE TABLE my_list_music_info (
+                id TEXT NOT NULL,
+                listId TEXT NOT NULL,
+                name TEXT NOT NULL,
+                singer TEXT NOT NULL,
+                source TEXT NOT NULL,
+                interval TEXT,
+                meta TEXT NOT NULL,
+                UNIQUE(id, listId)
+            );",
+        )
+        .unwrap();
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap();
+
+        let cols = |table: &str| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let list_cols = cols("my_list");
+        for expected in [
+            "kind",
+            "cover_url",
+            "description",
+            "creator",
+            "created_at",
+            "updated_at",
+        ] {
+            assert!(
+                list_cols.iter().any(|c| c == expected),
+                "missing my_list.{expected}"
+            );
+        }
+        assert!(cols("my_list_music_info")
+            .iter()
+            .any(|c| c == "added_at"));
+
+        let version: String = conn
+            .query_row(
+                "SELECT field_value FROM db_info WHERE field_name = 'version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "3");
+
+        conn.execute(
+            "INSERT INTO my_list (id, name, position) VALUES ('userlist_old', 'Old', 0)",
+            [],
+        )
+        .unwrap();
+        let kind: String = conn
+            .query_row(
+                "SELECT kind FROM my_list WHERE id = 'userlist_old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "created");
+    }
+
+    #[test]
+    fn download_list_and_other_source_crud_roundtrips() {
+        let db = SqliteDb::open_in_memory();
+        let item = |id: &str, total: i64, downloaded: i64| {
+            json!({
+                "id": id,
+                "isComplate": false,
+                "status": "downloading",
+                "statusText": "DL",
+                "downloaded": downloaded,
+                "total": total,
+                "metadata": {
+                    "url": "https://x/a.mp3",
+                    "quality": "320k",
+                    "ext": "mp3",
+                    "fileName": "a.mp3",
+                    "filePath": "C:\\Music\\a.mp3",
+                    "musicInfo": { "id": id, "name": "Song" }
+                }
+            })
+        };
+        db.add_download_list(&[item("d1", 0, 0), item("d2", 200, 50)], "top")
+            .unwrap();
+        db.add_download_list(&[item("d3", 100, 100)], "bottom")
+            .unwrap();
+        // Duplicate id is ignored on add.
+        db.add_download_list(&[item("d2", 999, 999)], "top")
+            .unwrap();
+        let list = db.get_download_list().unwrap();
+        let ids: Vec<&str> = list.iter().map(|v| v["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["d1", "d2", "d3"]);
+        assert_eq!(list[0]["progress"].as_f64(), Some(0.0));
+        assert_eq!(list[1]["progress"].as_f64(), Some(25.0));
+        assert_eq!(list[2]["progress"].as_f64(), Some(100.0));
+        assert_eq!(list[1]["metadata"]["musicInfo"]["name"], "Song");
+        assert_eq!(list[1]["isComplate"], false);
+
+        db.update_download_list(&[json!({
+            "id": "d2",
+            "isComplate": true,
+            "status": "completed",
+            "statusText": "Done",
+            "downloaded": 200,
+            "total": 200,
+            "metadata": {
+                "url": "https://x/b.mp3",
+                "quality": "flac",
+                "ext": "flac",
+                "fileName": "b.flac",
+                "filePath": "C:\\Music\\b.flac",
+                "musicInfo": { "id": "d2", "name": "Song2" }
+            }
+        })])
+        .unwrap();
+        let updated = db.get_download_list().unwrap();
+        assert_eq!(updated[0]["id"], "d1");
+        let d2 = updated.iter().find(|v| v["id"] == "d2").unwrap();
+        assert_eq!(d2["isComplate"], true);
+        assert_eq!(d2["status"], "completed");
+        assert_eq!(d2["metadata"]["fileName"], "b.flac");
+
+        db.remove_download_list(&["d1".to_string()]).unwrap();
+        assert_eq!(db.get_download_list().unwrap().len(), 2);
+        db.clear_download_list().unwrap();
+        assert!(db.get_download_list().unwrap().is_empty());
+
+        db.save_other_source(
+            "src1",
+            &[
+                json!({"id":"o1","source":"tx","name":"N1","singer":"S1","meta":{"a":1}}),
+                json!({"id":"o2","source":"kw","name":"N2","singer":"S2"}),
+            ],
+        )
+        .unwrap();
+        db.save_other_source(
+            "src2",
+            &[json!({"id":"o3","source":"wy","name":"N3","singer":"S3","meta":{}})],
+        )
+        .unwrap();
+        assert_eq!(db.get_other_source_count().unwrap(), 2);
+        let o = db.get_other_source("src1").unwrap();
+        assert_eq!(o.len(), 2);
+        assert_eq!(o[0]["id"], "o1");
+        assert_eq!(o[0]["meta"]["a"], 1);
+        assert_eq!(o[1]["meta"], json!({}));
+
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE music_info_other_source SET meta = 'bad-json' WHERE source_id = 'src1' AND id = 'o1'",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(db.get_other_source("src1").unwrap()[0]["meta"], json!({}));
+
+        db.save_other_source(
+            "src1",
+            &[json!({"id":"o9","source":"tx","name":"N9","singer":"S9","meta":{}})],
+        )
+        .unwrap();
+        let o2 = db.get_other_source("src1").unwrap();
+        assert_eq!(o2.len(), 1);
+        assert_eq!(o2[0]["id"], "o9");
+        assert_eq!(db.get_other_source("src2").unwrap().len(), 1);
+        db.clear_other_source().unwrap();
+        assert_eq!(db.get_other_source_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn music_url_cache_and_avatar_cache_roundtrip() {
+        let db = SqliteDb::open_in_memory();
+        db.save_music_url("m1", "https://a/1.mp3").unwrap();
+        db.save_music_url("m1", "https://a/2.mp3").unwrap();
+        db.save_music_url("m2", "https://a/3.mp3").unwrap();
+        assert_eq!(db.get_music_url_count().unwrap(), 2);
+        assert_eq!(db.get_music_url("m1").unwrap(), "https://a/2.mp3");
+        assert_eq!(db.get_music_url("missing").unwrap(), "");
+        assert!(db.estimate_cache_bytes().unwrap() > 0);
+        db.clear_music_url().unwrap();
+        assert_eq!(db.get_music_url_count().unwrap(), 0);
+
+        db.upsert_artist_avatar_cache(&[
+            ArtistAvatarCacheEntry {
+                cache_key: "k1".to_string(),
+                singer_id: Some("s1".to_string()),
+                avatar_url: "https://img/1.jpg".to_string(),
+                updated_at: 10,
+            },
+            ArtistAvatarCacheEntry {
+                cache_key: "k2".to_string(),
+                singer_id: None,
+                avatar_url: "https://img/2.jpg".to_string(),
+                updated_at: 20,
+            },
+        ])
+        .unwrap();
+        db.upsert_artist_avatar_cache(&[ArtistAvatarCacheEntry {
+            cache_key: "k1".to_string(),
+            singer_id: Some("s1".to_string()),
+            avatar_url: "https://img/1b.jpg".to_string(),
+            updated_at: 30,
+        }])
+        .unwrap();
+        let entries = db.get_all_artist_avatar_cache().unwrap();
+        assert_eq!(entries.len(), 2);
+        let k1 = entries.iter().find(|e| e.cache_key == "k1").unwrap();
+        assert_eq!(k1.avatar_url, "https://img/1b.jpg");
+        assert_eq!(k1.updated_at, 30);
+    }
 }

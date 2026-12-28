@@ -1,127 +1,150 @@
-<template lang="pug">
-div.comment(ref="dom_container" :class="$style.comment")
-  div(:class="$style.commentHeader")
-    p(v-if="albumLabel" :class="$style.albumEyebrow") {{ albumLabel }}
-    h2(:class="$style.songTitle") {{ currentMusicInfo.name || musicName }}
-    p(:class="$style.artistSub") {{ currentMusicInfo.singer || singer }}
-    div(:class="$style.headerRule")
+<template>
+  <div ref="dom_container" class="comment" :class="$style.comment">
+    <div :class="$style.commentHeader">
+      <p v-if="albumLabel" :class="$style.albumEyebrow">{{ albumLabel }}</p>
+      <h2 :class="$style.songTitle">{{ currentMusicInfo.name || musicName }}</h2>
+      <p :class="$style.artistSub">{{ currentMusicInfo.singer || singer }}</p>
+      <div :class="$style.headerRule"></div>
+    </div>
 
-  div(:class="$style.commentMain")
-    template(v-if="available")
-      header(:class="$style.tab_header")
-        div(ref="tabGroupRef" :class="$style.tabGroup")
-          div(
-            v-show="tabUnderlineVisible"
-            :class="[$style.tabUnderline, { [$style.tabUnderlineAnimate]: tabUnderlineAnimate }]"
-            :style="tabUnderlineStyle"
-            aria-hidden="true"
-          )
-          button(
+    <div :class="$style.commentMain">
+      <template v-if="available">
+        <header :class="$style.tab_header">
+          <div ref="tabGroupRef" :class="$style.tabGroup">
+            <div
+              v-show="tabUnderlineVisible"
+              :class="[$style.tabUnderline, { [$style.tabUnderlineAnimate]: tabUnderlineAnimate }]"
+              :style="tabUnderlineStyle"
+              aria-hidden="true"
+            ></div>
+            <button
+              type="button"
+              data-indicator-key="hot"
+              :class="[$style.commentType, { [$style.active]: tabActiveId == 'hot' }]"
+              @click="handleToggleTab('hot')"
+            >{{ $t('comment__hot_title') }}</button>
+            <button
+              type="button"
+              data-indicator-key="new"
+              :class="[$style.commentType, { [$style.active]: tabActiveId == 'new' }]"
+              @click="handleToggleTab('new')"
+            >{{ $t('comment__new_title') }}</button>
+          </div>
+          <div :class="$style.tabRight">
+            <span :class="[$style.totalText, { [$style.totalTextHidden]: activeTotal <= 0 }]">
+              <common-odometer-number v-if="activeTotal > 0" :value="formattedTotal" :overshoot="true"></common-odometer-number>
+            </span>
+            <button
+              v-if="availableSources.length > 1 && activeSourceLabel"
+              type="button"
+              :class="$style.sourceBtn"
+              :disabled="isResolvingSource"
+              ignore-tip
+              @click="handleCycleSource"
+            >
+              <span>{{ activeSourceLabel }}</span>
+            </button>
+            <button
+              type="button"
+              :class="$style.refreshBtn"
+              :aria-label="$t('comment__refresh')"
+              ignore-tip
+              @click="handleRefreshComment"
+            >
+              <RefreshCw :size="13" :stroke-width="2" aria-hidden="true"></RefreshCw>
+              <span>{{ $t('comment__refresh') }}</span>
+            </button>
+          </div>
+        </header>
+
+        <main :class="$style.tab_main">
+          <transition
+            :enter-active-class="$style.tabPaneEnterActive"
+            :enter-from-class="$style.tabPaneEnterFrom"
+            :leave-active-class="$style.tabPaneLeaveActive"
+            :leave-to-class="$style.tabPaneLeaveTo"
+          >
+            <div v-show="tabActiveId == 'hot'" ref="dom_commentHot" class="scroll" :class="$style.tab_content_scroll">
+              <p v-if="hotComment.isLoadError" :class="$style.commentLabel" style="cursor: pointer;" @click="handleGetHotComment(resolvedTrackInfo, hotComment.nextPage, hotComment.limit)">{{ $t('comment__hot_load_error') }}</p>
+              <p v-else-if="hotComment.isLoading && !hotComment.list.length" :class="$style.commentLabel">{{ $t('comment__hot_loading') }}</p>
+              <comment-floor
+                v-if="!hotComment.isLoadError && hotComment.list.length"
+                :class="[$style.commentFloor, hotComment.isLoading ? $style.loading : null]"
+                :comments="hotComment.list"
+                @preview-image="handleOpenImagePreview"
+              ></comment-floor>
+              <p v-else-if="!hotComment.isLoadError && !hotComment.isLoading" :class="$style.commentLabel">{{ $t('comment__no_content') }}</p>
+              <div :class="$style.pagination">
+                <material-pagination :count="hotComment.total" :btn-length="5" :limit="hotComment.limit" :page="hotComment.page" @btn-click="handleToggleHotCommentPage"></material-pagination>
+              </div>
+            </div>
+          </transition>
+          <transition
+            :enter-active-class="$style.tabPaneEnterActive"
+            :enter-from-class="$style.tabPaneEnterFrom"
+            :leave-active-class="$style.tabPaneLeaveActive"
+            :leave-to-class="$style.tabPaneLeaveTo"
+          >
+            <div v-show="tabActiveId == 'new'" ref="dom_commentNew" class="scroll" :class="$style.tab_content_scroll">
+              <p v-if="newComment.isLoadError" :class="$style.commentLabel" style="cursor: pointer;" @click="handleGetNewComment(resolvedTrackInfo, newComment.nextPage, newComment.limit)">{{ $t('comment__new_load_error') }}</p>
+              <p v-else-if="newComment.isLoading && !newComment.list.length" :class="$style.commentLabel">{{ $t('comment__new_loading') }}</p>
+              <comment-floor
+                v-if="!newComment.isLoadError && newComment.list.length"
+                :class="[$style.commentFloor, newComment.isLoading ? $style.loading : null]"
+                :comments="newComment.list"
+                @preview-image="handleOpenImagePreview"
+              ></comment-floor>
+              <p v-else-if="!newComment.isLoadError && !newComment.isLoading" :class="$style.commentLabel">{{ $t('comment__no_content') }}</p>
+              <div :class="$style.pagination">
+                <material-pagination :count="newComment.total" :btn-length="5" :limit="newComment.limit" :page="newComment.page" @btn-click="handleToggleCommentPage"></material-pagination>
+              </div>
+            </div>
+          </transition>
+        </main>
+      </template>
+      <div v-else :class="$style.unavailable">
+        <p>{{ $t('comment__unavailable') }}</p>
+      </div>
+    </div>
+
+    <Teleport to="body">
+      <transition
+        :enter-active-class="$style.lightboxEnterActive"
+        :enter-from-class="$style.lightboxHidden"
+        :leave-active-class="$style.lightboxLeaveActive"
+        :leave-to-class="$style.lightboxHidden"
+      >
+        <div
+          v-if="previewImageUrl"
+          :class="$style.lightbox"
+          role="dialog"
+          aria-modal="true"
+          @click="handleCloseImagePreview"
+        >
+          <img :class="$style.lightboxAmbient" :src="previewImageUrl" alt="" aria-hidden="true">
+          <div :class="$style.lightboxScrim" aria-hidden="true"></div>
+          <button
             type="button"
-            data-indicator-key="hot"
-            :class="[$style.commentType, { [$style.active]: tabActiveId == 'hot' }]"
-            @click="handleToggleTab('hot')"
-          ) {{ $t('comment__hot_title') }}
-          button(
-            type="button"
-            data-indicator-key="new"
-            :class="[$style.commentType, { [$style.active]: tabActiveId == 'new' }]"
-            @click="handleToggleTab('new')"
-          ) {{ $t('comment__new_title') }}
-        div(:class="$style.tabRight")
-          span(:class="[$style.totalText, { [$style.totalTextHidden]: activeTotal <= 0 }]")
-            common-odometer-number(v-if="activeTotal > 0" :value="formattedTotal" :overshoot="true")
-          button(
-            v-if="availableSources.length > 1 && activeSourceLabel"
-            type="button"
-            :class="$style.sourceBtn"
-            :disabled="isResolvingSource"
+            :class="$style.lightboxClose"
+            :aria-label="$t('btn_close')"
             ignore-tip
-            @click="handleCycleSource"
-          )
-            span {{ activeSourceLabel }}
-          button(
-            type="button"
-            :class="$style.refreshBtn"
-            :aria-label="$t('comment__refresh')"
-            ignore-tip
-            @click="handleRefreshComment"
-          )
-            RefreshCw(:size="13" :stroke-width="2" aria-hidden="true")
-            span {{ $t('comment__refresh') }}
-
-      main(:class="$style.tab_main")
-        transition(
-          :enter-active-class="$style.tabPaneEnterActive"
-          :enter-from-class="$style.tabPaneEnterFrom"
-          :leave-active-class="$style.tabPaneLeaveActive"
-          :leave-to-class="$style.tabPaneLeaveTo"
-        )
-          div(v-show="tabActiveId == 'hot'" ref="dom_commentHot" class="scroll" :class="$style.tab_content_scroll")
-            p(v-if="hotComment.isLoadError" :class="$style.commentLabel" style="cursor: pointer;" @click="handleGetHotComment(resolvedTrackInfo, hotComment.nextPage, hotComment.limit)") {{ $t('comment__hot_load_error') }}
-            p(v-else-if="hotComment.isLoading && !hotComment.list.length" :class="$style.commentLabel") {{ $t('comment__hot_loading') }}
-            comment-floor(
-              v-if="!hotComment.isLoadError && hotComment.list.length"
-              :class="[$style.commentFloor, hotComment.isLoading ? $style.loading : null]"
-              :comments="hotComment.list"
-              @preview-image="handleOpenImagePreview"
-            )
-            p(v-else-if="!hotComment.isLoadError && !hotComment.isLoading" :class="$style.commentLabel") {{ $t('comment__no_content') }}
-            div(:class="$style.pagination")
-              material-pagination(:count="hotComment.total" :btn-length="5" :limit="hotComment.limit" :page="hotComment.page" @btn-click="handleToggleHotCommentPage")
-        transition(
-          :enter-active-class="$style.tabPaneEnterActive"
-          :enter-from-class="$style.tabPaneEnterFrom"
-          :leave-active-class="$style.tabPaneLeaveActive"
-          :leave-to-class="$style.tabPaneLeaveTo"
-        )
-          div(v-show="tabActiveId == 'new'" ref="dom_commentNew" class="scroll" :class="$style.tab_content_scroll")
-            p(v-if="newComment.isLoadError" :class="$style.commentLabel" style="cursor: pointer;" @click="handleGetNewComment(resolvedTrackInfo, newComment.nextPage, newComment.limit)") {{ $t('comment__new_load_error') }}
-            p(v-else-if="newComment.isLoading && !newComment.list.length" :class="$style.commentLabel") {{ $t('comment__new_loading') }}
-            comment-floor(
-              v-if="!newComment.isLoadError && newComment.list.length"
-              :class="[$style.commentFloor, newComment.isLoading ? $style.loading : null]"
-              :comments="newComment.list"
-              @preview-image="handleOpenImagePreview"
-            )
-            p(v-else-if="!newComment.isLoadError && !newComment.isLoading" :class="$style.commentLabel") {{ $t('comment__no_content') }}
-            div(:class="$style.pagination")
-              material-pagination(:count="newComment.total" :btn-length="5" :limit="newComment.limit" :page="newComment.page" @btn-click="handleToggleCommentPage")
-    div(v-else :class="$style.unavailable")
-      p {{ $t('comment__unavailable') }}
-
-  Teleport(to="body")
-    transition(
-      :enter-active-class="$style.lightboxEnterActive"
-      :enter-from-class="$style.lightboxHidden"
-      :leave-active-class="$style.lightboxLeaveActive"
-      :leave-to-class="$style.lightboxHidden"
-    )
-      div(
-        v-if="previewImageUrl"
-        :class="$style.lightbox"
-        role="dialog"
-        aria-modal="true"
-        @click="handleCloseImagePreview"
-      )
-        img(:class="$style.lightboxAmbient" :src="previewImageUrl" alt="" aria-hidden="true")
-        div(:class="$style.lightboxScrim" aria-hidden="true")
-        button(
-          type="button"
-          :class="$style.lightboxClose"
-          :aria-label="$t('btn_close')"
-          ignore-tip
-          @click.stop="handleCloseImagePreview"
-        )
-          X(:size="18" :stroke-width="2.1" aria-hidden="true")
-        div(:class="$style.lightboxStage")
-          img(
-            :class="$style.lightboxImage"
-            :src="previewImageUrl"
-            alt=""
-            decoding="async"
-            @click.stop
-          )
+            @click.stop="handleCloseImagePreview"
+          >
+            <X :size="18" :stroke-width="2.1" aria-hidden="true"></X>
+          </button>
+          <div :class="$style.lightboxStage">
+            <img
+              :class="$style.lightboxImage"
+              :src="previewImageUrl"
+              alt=""
+              decoding="async"
+              @click.stop
+            >
+          </div>
+        </div>
+      </transition>
+    </Teleport>
+  </div>
 </template>
 
 <script>
@@ -132,6 +155,7 @@ import { toOldMusicInfo } from '@renderer/utils'
 import { LruCache } from '@renderer/utils/lruCache'
 import music from '@renderer/utils/musicSdk'
 import { getCommentSourceOrder, resolveTrackCandidatesForSource } from '@renderer/core/metadataResolver'
+import { onWindowDeepSleep } from '@renderer/core/windowLifecycle'
 import { useSlidingIndicator } from '@renderer/utils/compositions/useSlidingIndicator'
 import CommentFloor from './CommentFloor.vue'
 
@@ -256,6 +280,7 @@ export default {
     })
 
     let clearCommentTimer = null
+    let removeDeepSleepListener = null
 
     const albumLabel = computed(() => {
       const name = props.album || currentMusicInfo.value.albumName || props.musicInfo?.meta?.albumName || ''
@@ -582,11 +607,18 @@ export default {
     })
 
     onMounted(() => {
+      removeDeepSleepListener = onWindowDeepSleep(() => {
+        commentCache.clear()
+      })
       if (props.show) void handleShowComment()
     })
 
     onBeforeUnmount(() => {
       window.removeEventListener('keydown', handlePreviewKeydown, true)
+      if (removeDeepSleepListener) {
+        removeDeepSleepListener()
+        removeDeepSleepListener = null
+      }
       if (clearCommentTimer) {
         clearTimeout(clearCommentTimer)
         clearCommentTimer = null

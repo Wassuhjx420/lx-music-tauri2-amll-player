@@ -3,8 +3,6 @@
     :show="isShowChangeLog"
     max-width="620px"
     min-width="360px"
-    animate-in="modalFadeIn"
-    animate-out="modalFadeOut"
     @close="handleClose"
   >
     <main :class="$style.main">

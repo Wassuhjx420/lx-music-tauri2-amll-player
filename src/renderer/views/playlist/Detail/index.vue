@@ -713,9 +713,13 @@ const handleDeletePlaylist = async() => {
   justify-content: center;
   cursor: pointer;
   outline: none;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  .mixin-motion-crisp();
   transition:
     background-color var(--motion-dur-fast-xs) var(--motion-ease-out),
-    color var(--motion-dur-fast-xs) var(--motion-ease-out);
+    color var(--motion-dur-fast-xs) var(--motion-ease-out),
+    transform var(--motion-dur-press) var(--motion-spring-30);
 
   svg {
     display: block;
@@ -724,6 +728,14 @@ const handleDeletePlaylist = async() => {
 
   &:hover:not(:disabled) {
     background-color: var(--pl-card-ghost-hover);
+  }
+
+  &:active:not([disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+    transition-timing-function:
+      var(--motion-ease-out),
+      var(--motion-ease-out),
+      var(--motion-ease-press-down);
   }
 
   &:disabled {

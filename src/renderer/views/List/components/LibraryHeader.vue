@@ -242,14 +242,27 @@ const {
   color: var(--color-font);
   opacity: 0.82;
   cursor: pointer;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  .mixin-motion-crisp();
   transition:
     background-color var(--motion-dur-fast) var(--motion-ease-out),
     color var(--motion-dur-fast) var(--motion-ease-out),
-    opacity var(--motion-dur-fast) var(--motion-ease-out);
+    opacity var(--motion-dur-fast) var(--motion-ease-out),
+    transform var(--motion-dur-press) var(--motion-spring-30);
 
   &:hover {
     opacity: 1;
     background-color: var(--color-button-background-hover);
+  }
+
+  &:active:not([disabled]) {
+    transform: translate3d(0, 0, 0) scale3d(0.92, 0.92, 1);
+    transition-timing-function:
+      var(--motion-ease-out),
+      var(--motion-ease-out),
+      var(--motion-ease-out),
+      var(--motion-ease-press-down);
   }
 
   &.coverFlowActive {

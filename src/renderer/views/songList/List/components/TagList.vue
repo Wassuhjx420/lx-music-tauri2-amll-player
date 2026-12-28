@@ -87,9 +87,16 @@ const popupStyle = reactive({
   maxHeight: '250px',
 })
 
+let tagPopupWidthTimer = null
 const setTagPopupWidth = () => {
-  window.setTimeout(() => {
+  if (tagPopupWidthTimer != null) {
+    window.clearTimeout(tagPopupWidthTimer)
+    tagPopupWidthTimer = null
+  }
+  tagPopupWidthTimer = window.setTimeout(() => {
+    tagPopupWidthTimer = null
     const dom_view = document.getElementById('view')
+    if (!dom_view) return
     popupStyle.width = dom_view.clientWidth * 0.96 + 'px'
     popupStyle.maxHeight = dom_view.clientHeight * 0.65 + 'px'
   }, 50)
@@ -113,6 +120,10 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (tagPopupWidthTimer != null) {
+    window.clearTimeout(tagPopupWidthTimer)
+    tagPopupWidthTimer = null
+  }
   document.removeEventListener('click', handleHide)
   window.removeEventListener('resize', setTagPopupWidth)
 })

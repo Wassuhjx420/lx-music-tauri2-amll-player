@@ -134,6 +134,7 @@ let justFinishedDrag = false
 let lastClientY = 0
 let autoScrollRaf = null
 let dropTimeoutId = null
+let justFinishedDragTimeoutId = null
 let keySeed = 0
 const rowKeyMap = new WeakMap()
 
@@ -455,7 +456,9 @@ const handleWindowPointerUp = () => {
 
   if (wasDragging) {
     justFinishedDrag = true
-    setTimeout(() => {
+    if (justFinishedDragTimeoutId) clearTimeout(justFinishedDragTimeoutId)
+    justFinishedDragTimeoutId = setTimeout(() => {
+      justFinishedDragTimeoutId = null
       justFinishedDrag = false
     }, 150)
 
@@ -653,6 +656,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   stopAutoScroll()
   if (dropTimeoutId) clearTimeout(dropTimeoutId)
+  if (justFinishedDragTimeoutId) clearTimeout(justFinishedDragTimeoutId)
   window.removeEventListener('pointerdown', handleWindowPointerDown, true)
   window.removeEventListener('pointermove', handleWindowPointerMove)
   window.removeEventListener('pointerup', handleWindowPointerUp)

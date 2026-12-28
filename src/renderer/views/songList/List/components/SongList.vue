@@ -141,15 +141,13 @@ defineExpose({
   contain-intrinsic-size: auto 244px;
   .mixin-motion-crisp();
   transition:
-    background-color var(--motion-dur-fast-xs) ease,
-    transform var(--motion-dur-fast) var(--motion-ease-out-cubic);
+    background-color var(--motion-dur-fast-xs) ease;
 
   &:hover {
     background-color: var(--ym-glass-surface);
-    transform: translate3d(0, -5px, 0);
 
     .img {
-      transform: scale(1.045);
+      transform: translate3d(0, 0, 0) scale3d(1.045, 1.045, 1);
     }
 
     .playBadge {
@@ -159,7 +157,7 @@ defineExpose({
   }
 
   &:active .image {
-    transform: scale(0.975);
+    transform: translate3d(0, 0, 0) scale3d(0.975, 0.975, 1);
     transition-timing-function: var(--motion-ease-press-down);
   }
 }
@@ -169,6 +167,8 @@ defineExpose({
   width: 100%;
   border-radius: @radius-md;
   overflow: hidden;
+  isolation: isolate;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
   aspect-ratio: 1 / 1;
   background-color: var(--ym-surface);
   box-shadow: 0 10px 24px -4px rgba(0, 0, 0, 0.22);
@@ -182,6 +182,7 @@ defineExpose({
   object-fit: cover;
   display: block;
   backface-visibility: hidden;
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
   transition: transform 400ms var(--motion-ease-out-quart);
 }
 
