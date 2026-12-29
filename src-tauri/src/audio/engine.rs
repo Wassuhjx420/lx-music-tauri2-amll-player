@@ -22,13 +22,15 @@ use symphonia::core::units::Time;
 use tokio::sync::{mpsc as tokio_mpsc, Notify};
 
 use crate::audio::dsp::{
-    BiquadEq, FftConvolver, ResampleStage, SpectrumAnalyser, StereoPanner, WsolaTimeScaler,
+    compute_replay_gain_linear, soft_limit_sample, BiquadEq, FftConvolver, ReplayGainMode,
+    ResampleStage, SpectrumAnalyser, StereoPanner, WsolaTimeScaler,
 };
 use crate::audio::mf_decoder::{MfAudioDecoder, MfPacketResult};
-use crate::audio::source::{open_audio_source, OpenedSource, StreamedMediaSource};
+use crate::audio::source::{open_audio_source, resolve_local_path, OpenedSource, StreamedMediaSource};
 use crate::audio::wasapi_exclusive::WasapiExclusiveStream;
 use crate::audio_proxy::AudioProxy;
 use crate::http_bridge::ProxyConfig;
+use crate::local_meta::{read_replay_gain, ReplayGainInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +90,14 @@ pub enum AudioInternalEvent {
     Playing { epoch: u64 },
     Paused { epoch: u64 },
     Ended { epoch: u64 },
+    GaplessTransition {
+        #[serde(rename = "fromEpoch")]
+        from_epoch: u64,
+        #[serde(rename = "toEpoch")]
+        to_epoch: u64,
+        #[serde(rename = "durationMs")]
+        duration_ms: u64,
+    },
     Waiting { epoch: u64 },
     Emptied { epoch: u64 },
     Error { epoch: u64, code: u32, message: String },
@@ -146,6 +156,43 @@ impl Default for DspParams {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ReplayGainConfig {
+    mode: ReplayGainMode,
+    pre_amp_db: f32,
+    prevent_clipping: bool,
+}
+
+impl Default for ReplayGainConfig {
+    fn default() -> Self {
+        Self { mode: ReplayGainMode::Off, pre_amp_db: 0.0, prevent_clipping: true }
+    }
+}
+
+impl ReplayGainConfig {
+    fn gain(&self, info: Option<&ReplayGainInfo>) -> f32 {
+        compute_replay_gain_linear(self.mode, info, self.pre_amp_db, self.prevent_clipping)
+    }
+}
+
+#[derive(Debug)]
+struct GaplessPendingHandoff {
+    from_epoch: u64,
+    to_epoch: u64,
+    remaining_frames: u64,
+    next_duration_ms: u64,
+    next_rg_gain: f32,
+    next_replay_gain: Option<ReplayGainInfo>,
+}
+
+struct StagedNextSpec {
+    for_epoch: u64,
+    next_epoch: u64,
+    src: String,
+    proxy: Option<ProxyConfig>,
+    headers: Option<HashMap<String, String>>,
+}
+
 pub struct AudioShared {
     volume_bits: AtomicU32,
     muted: AtomicBool,
@@ -160,6 +207,17 @@ pub struct AudioShared {
     status_code: AtomicU8, // maps PlaybackStatus
     error_code: AtomicU32,
     load_epoch: AtomicU64,
+    // Audible and decoding epochs differ while B is queued behind A's tail.
+    decode_epoch: AtomicU64,
+    next_epoch_counter: AtomicU64,
+    next_preload_epoch: AtomicU64,
+    gapless_enabled: AtomicBool,
+    gapless_pending: Mutex<Option<GaplessPendingHandoff>>,
+    gapless_countdown_frames: AtomicU64,
+    next_decode_eof: AtomicBool,
+    rg_gain_bits: AtomicU32,
+    rg_config: Mutex<ReplayGainConfig>,
+    current_track_rg: Mutex<Option<ReplayGainInfo>>,
     duration_ms: AtomicU64,
     position_us: AtomicU64,
     out_sample_rate: AtomicU32,
@@ -198,6 +256,58 @@ impl AudioShared {
         self.status_code.store(code, Ordering::Release);
     }
 
+    fn set_track_replay_gain(&self, epoch: u64, info: Option<ReplayGainInfo>) {
+        let _pending = self.gapless_pending.lock();
+        if self.load_epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
+        let config = self.rg_config.lock();
+        let gain = config.gain(info.as_ref());
+        *self.current_track_rg.lock() = info;
+        self.rg_gain_bits.store(gain.to_bits(), Ordering::Release);
+    }
+
+    // Serialize EOF publication with the one render callback committing a handoff.
+    fn set_decoder_eof(&self, epoch: u64, eof: bool) {
+        let pending = self.gapless_pending.lock();
+        if self.decode_epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
+        if pending.as_ref().is_some_and(|p| p.to_epoch == epoch) {
+            self.next_decode_eof.store(eof, Ordering::Release);
+        } else if self.load_epoch.load(Ordering::Acquire) == epoch {
+            self.decode_eof.store(eof, Ordering::Release);
+        }
+    }
+
+    // Caller owns gapless_pending and the PCM consumer. No decoding or device work here.
+    fn commit_gapless_handoff(
+        &self,
+        mut handoff: GaplessPendingHandoff,
+        event_tx: &tokio_mpsc::UnboundedSender<AudioInternalEvent>,
+    ) -> bool {
+        if self.load_epoch.load(Ordering::Acquire) != handoff.from_epoch
+            || self.decode_epoch.load(Ordering::Acquire) != handoff.to_epoch
+        {
+            return false;
+        }
+        handoff.remaining_frames = 0;
+        self.position_us.store(0, Ordering::Release);
+        self.duration_ms.store(handoff.next_duration_ms, Ordering::Release);
+        *self.current_track_rg.lock() = handoff.next_replay_gain;
+        self.rg_gain_bits.store(handoff.next_rg_gain.to_bits(), Ordering::Release);
+        self.decode_eof.store(self.next_decode_eof.load(Ordering::Acquire), Ordering::Release);
+        self.ended_emitted.store(false, Ordering::Release);
+        self.waiting_emitted.store(false, Ordering::Release);
+        self.load_epoch.store(handoff.to_epoch, Ordering::Release);
+        let _ = event_tx.send(AudioInternalEvent::GaplessTransition {
+            from_epoch: handoff.from_epoch,
+            to_epoch: handoff.to_epoch,
+            duration_ms: handoff.next_duration_ms,
+        });
+        true
+    }
+
     pub fn touch_activity(&self) {
         self.last_activity_ms
             .store(monotonic_ms(), Ordering::Relaxed);
@@ -219,6 +329,14 @@ enum DecodeCmd {
         cancel: Arc<AtomicBool>,
         cancel_notify: Arc<Notify>,
     },
+    PreloadNext {
+        for_epoch: u64,
+        next_epoch: u64,
+        src: String,
+        proxy: Option<ProxyConfig>,
+        headers: Option<HashMap<String, String>>,
+    },
+    ClearNext,
     Seek {
         epoch: u64,
         sec: f64,
@@ -296,6 +414,16 @@ impl AudioEngine {
             status_code: AtomicU8::new(0),
             error_code: AtomicU32::new(0),
             load_epoch: AtomicU64::new(0),
+            decode_epoch: AtomicU64::new(0),
+            next_epoch_counter: AtomicU64::new(0),
+            next_preload_epoch: AtomicU64::new(0),
+            gapless_enabled: AtomicBool::new(true),
+            gapless_pending: Mutex::new(None),
+            gapless_countdown_frames: AtomicU64::new(0),
+            next_decode_eof: AtomicBool::new(false),
+            rg_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
+            rg_config: Mutex::new(ReplayGainConfig::default()),
+            current_track_rg: Mutex::new(None),
             duration_ms: AtomicU64::new(0),
             position_us: AtomicU64::new(0),
             out_sample_rate: AtomicU32::new(48000),
@@ -364,7 +492,8 @@ impl AudioEngine {
     fn ensure_stream_prepared(&self) -> Result<(), String> {
         let mut holder = self.stream_holder.lock();
         let needs_rebuild =
-            holder.stream.is_none() || self.shared.stream_needs_rebuild.swap(false, Ordering::AcqRel);
+            self.shared.stream_needs_rebuild.swap(false, Ordering::AcqRel) || holder.stream.is_none();
+        let mut need_resync_seek = false;
         if needs_rebuild {
             // Drop old stream cleanly before allocating new one
             holder.stream = None;
@@ -388,6 +517,12 @@ impl AudioEngine {
             holder.exclusive_active = exclusive_active;
             holder.last_fallback_reason = fallback_reason;
             let prev_sr = holder.out_sr;
+            need_resync_seek = prev_sr != 0
+                && prev_sr != sr
+                && self.shared.has_source.load(Ordering::Acquire)
+                && !self.shared.loading.load(Ordering::Acquire)
+                && !self.shared.seeking.load(Ordering::Acquire)
+                && !self.shared.ended_emitted.load(Ordering::Acquire);
             holder.out_sr = sr;
             self.shared
                 .out_sample_rate
@@ -398,6 +533,13 @@ impl AudioEngine {
                 let _ = self.decode_tx.send(DecodeCmd::Wake);
             }
             holder.stream = Some(stream);
+        }
+        // Seeking can wake the decoder and re-enter stream preparation; never hold
+        // stream_holder while resynchronizing discarded, old-rate buffered PCM.
+        drop(holder);
+        if need_resync_seek {
+            let pos_sec = self.shared.position_us.load(Ordering::Acquire) as f64 / 1_000_000.0;
+            self.seek(pos_sec);
         }
         Ok(())
     }
@@ -439,7 +581,12 @@ impl AudioEngine {
         auto_play: bool,
     ) -> u64 {
         self.cancel_active_load();
-        let epoch = self.shared.load_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.loading.store(true, Ordering::Release);
+        self.clear_next();
+        let epoch = self.shared.next_epoch_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.load_epoch.store(epoch, Ordering::Release);
+        self.shared.decode_epoch.store(epoch, Ordering::Release);
+        self.shared.set_track_replay_gain(epoch, None);
         self.shared.has_source.store(!src.is_empty(), Ordering::Release);
         self.shared.loading.store(true, Ordering::Release);
         self.shared.seeking.store(false, Ordering::Release);
@@ -511,7 +658,12 @@ impl AudioEngine {
 
     pub fn stop(&self) {
         self.cancel_active_load();
-        let epoch = self.shared.load_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.playing.store(false, Ordering::Release);
+        self.clear_next();
+        let epoch = self.shared.next_epoch_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.load_epoch.store(epoch, Ordering::Release);
+        self.shared.decode_epoch.store(epoch, Ordering::Release);
+        self.shared.set_track_replay_gain(epoch, None);
         let was_has = self.shared.has_source.swap(false, Ordering::AcqRel);
         self.shared.playing.store(false, Ordering::Release);
         self.shared.loading.store(false, Ordering::Release);
@@ -541,6 +693,8 @@ impl AudioEngine {
         if !sec.is_finite() || !self.shared.has_source.load(Ordering::Acquire) {
             return;
         }
+        self.shared.seeking.store(true, Ordering::Release);
+        self.clear_next();
         let dur_sec = self.shared.duration_ms.load(Ordering::Relaxed) as f64 / 1000.0;
         let clamped = if dur_sec > 0.0 {
             sec.clamp(0.0, dur_sec)
@@ -566,6 +720,74 @@ impl AudioEngine {
             epoch,
             sec: clamped,
         });
+    }
+
+    pub fn set_gapless(&self, enabled: bool) {
+        self.shared.gapless_enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            self.clear_next();
+        }
+    }
+
+    pub fn set_replay_gain(&self, mode: String, pre_amp_db: f32, prevent_clipping: bool) {
+        // Same lock order as the boundary callback: pending -> config -> current RG.
+        let mut pending = self.shared.gapless_pending.lock();
+        let mut config = self.shared.rg_config.lock();
+        *config = ReplayGainConfig {
+            mode: ReplayGainMode::parse(&mode),
+            pre_amp_db: if pre_amp_db.is_nan() { 0.0 } else { pre_amp_db.clamp(-12.0, 12.0) },
+            prevent_clipping,
+        };
+        let current = self.shared.current_track_rg.lock();
+        self.shared.rg_gain_bits.store(config.gain(current.as_ref()).to_bits(), Ordering::Release);
+        if let Some(next) = pending.as_mut() {
+            next.next_rg_gain = config.gain(next.next_replay_gain.as_ref());
+        }
+    }
+
+    pub fn preload_next(
+        &self,
+        src: String,
+        proxy: Option<ProxyConfig>,
+        headers: Option<HashMap<String, String>>,
+    ) -> u64 {
+        // Queue edits replace even a successor that has already been decoded.
+        self.clear_next();
+        let next_epoch = self.shared.next_epoch_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.next_preload_epoch.store(next_epoch, Ordering::Release);
+        let for_epoch = self.shared.load_epoch.load(Ordering::Acquire);
+        let _ = self.decode_tx.send(DecodeCmd::PreloadNext { for_epoch, next_epoch, src, proxy, headers });
+        next_epoch
+    }
+
+    pub fn clear_next(&self) {
+        self.shared.next_preload_epoch.store(0, Ordering::Release);
+        self.clear_pending_handoff();
+        let _ = self.decode_tx.send(DecodeCmd::ClearNext);
+    }
+
+    fn clear_pending_handoff(&self) {
+        // Only the control/decode threads block here. The renderer uses try_lock on
+        // cons_pcm, and holds it until its popped frames and clock are committed.
+        let mut producer = self.prod_pcm.lock();
+        let mut consumer = self.shared.cons_pcm.lock();
+        let mut pending = self.shared.gapless_pending.lock();
+        let remaining = self.shared.gapless_countdown_frames.swap(0, Ordering::AcqRel);
+        if let Some(handoff) = pending.take() {
+            if self.shared.load_epoch.load(Ordering::Acquire) == handoff.from_epoch {
+                self.shared.decode_epoch.store(handoff.from_epoch, Ordering::Release);
+                // Remove queued B without discarding A's still-unplayed samples.
+                if let (Some(prod), Some(cons)) = (producer.as_mut(), consumer.as_mut()) {
+                    let keep_samples = (remaining.min((cons.occupied_len() / 2) as u64) as usize) * 2;
+                    let mut tail = vec![0.0; keep_samples];
+                    cons.pop_slice(&mut tail);
+                    cons.clear();
+                    prod.push_slice(&tail);
+                }
+                self.shared.decode_eof.store(true, Ordering::Release);
+            }
+        }
+        self.shared.next_decode_eof.store(false, Ordering::Release);
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -706,7 +928,10 @@ impl AudioEngine {
             device_id_or_label
         };
         let mut holder = self.stream_holder.lock();
-        if holder.device_id == next {
+        if holder.device_id == next
+            && !self.shared.stream_needs_rebuild.load(Ordering::Acquire)
+            && holder.stream.is_some()
+        {
             return Ok(());
         }
         holder.device_id = next;
@@ -956,6 +1181,7 @@ struct StereoRenderState {
     underrun_frames_acc: usize,
     waiting_hysteresis_frames: usize,
     frac_ns: f64,
+    clock_epoch: u64,
     tap_scratch: Vec<f32>,
     pop_scratch: Vec<f32>,
 }
@@ -989,8 +1215,23 @@ impl StereoRenderState {
             underrun_frames_acc: 0usize,
             waiting_hysteresis_frames: (sample_rate as usize / 10).max(512),
             frac_ns: 0.0_f64,
+            clock_epoch: u64::MAX,
             tap_scratch: Vec::with_capacity(2048),
             pop_scratch: Vec::with_capacity(4096),
+        }
+    }
+
+    fn advance_position(&mut self, shared: &AudioShared, frames: usize) {
+        let rate = f32::from_bits(shared.playback_rate_bits.load(Ordering::Relaxed)) as f64;
+        self.frac_ns += (frames as f64 / self.sample_rate as f64) * rate * 1_000_000_000.0;
+        if self.frac_ns >= 1000.0 {
+            let add_us = (self.frac_ns / 1000.0).floor() as u64;
+            self.frac_ns -= (add_us as f64) * 1000.0;
+            let dur_us = shared.duration_ms.load(Ordering::Relaxed).saturating_mul(1000);
+            let prev = shared.position_us.fetch_add(add_us, Ordering::Relaxed);
+            if dur_us > 0 && prev.saturating_add(add_us) > dur_us {
+                shared.position_us.store(dur_us, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1012,11 +1253,16 @@ impl StereoRenderState {
             && !shared.ended_emitted.load(Ordering::Acquire);
         let vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
         let muted = shared.muted.load(Ordering::Relaxed);
-        let target_gain = if is_playing && !muted {
+        let volume_gain = if is_playing && !muted {
             perceptual_volume_gain(vol)
         } else {
             0.0
         };
+        let audible_epoch = shared.load_epoch.load(Ordering::Acquire);
+        if self.clock_epoch != audible_epoch {
+            self.clock_epoch = audible_epoch;
+            self.frac_ns = 0.0;
+        }
 
         if !is_playing {
             let fade = frames_total.min(32);
@@ -1045,41 +1291,69 @@ impl StereoRenderState {
         let need_spectrum = shared.spectrum_low_freq.load(Ordering::Relaxed)
             || shared.spectrum_full_bins.load(Ordering::Relaxed);
 
-        if let Some(mut cons_guard) = shared.cons_pcm.try_lock() {
-            if let Some(cons) = cons_guard.as_mut() {
-                let avail_frames = cons.occupied_len() / 2;
-                let take_frames = avail_frames.min(frames_total);
-                if take_frames > 0 {
-                    let needed_samples = take_frames * 2;
-                    if self.pop_scratch.len() < needed_samples {
-                        self.pop_scratch.resize(needed_samples, 0.0);
-                    }
-                    let popped = cons.pop_slice(&mut self.pop_scratch[..needed_samples]);
-                    frames_popped = popped / 2;
+        // Keep this nonblocking consumer guard through rendering/clock updates.
+        // A publisher can then snapshot exactly the A frames still in the ring,
+        // without overlooking an in-flight callback's already-popped scratch data.
+        let mut cons_guard = shared.cons_pcm.try_lock();
+        if let Some(cons) = cons_guard.as_mut().and_then(|guard| guard.as_mut()) {
+            let avail_frames = cons.occupied_len() / 2;
+            let take_frames = avail_frames.min(frames_total);
+            if take_frames > 0 {
+                let needed_samples = take_frames * 2;
+                if self.pop_scratch.len() < needed_samples {
+                    self.pop_scratch.resize(needed_samples, 0.0);
                 }
-                ring_empty_after = cons.is_empty();
+                let popped = cons.pop_slice(&mut self.pop_scratch[..needed_samples]);
+                frames_popped = popped / 2;
             }
+            ring_empty_after = cons.is_empty();
         }
 
-        if frames_popped > 0 {
-            for frame_idx in 0..frames_popped {
+        let mut frame_start = 0;
+        while frame_start < frames_popped {
+            let countdown = shared.gapless_countdown_frames.load(Ordering::Acquire);
+            let segment_frames = if countdown > 0 {
+                (frames_popped - frame_start).min(countdown as usize)
+            } else {
+                frames_popped - frame_start
+            };
+            let rg_gain = f32::from_bits(shared.rg_gain_bits.load(Ordering::Acquire));
+            let target_gain = volume_gain * rg_gain;
+            for frame_idx in frame_start..frame_start + segment_frames {
                 let l = self.pop_scratch[frame_idx * 2];
                 let r = self.pop_scratch[frame_idx * 2 + 1];
-                // Smooth ~5ms gain ramp to eliminate click/pop on mute/volume/resume
+                // Smooth volume AND ReplayGain, including transitions inside a callback.
                 self.gain_cur += (target_gain - self.gain_cur) * 0.015;
                 if (target_gain - self.gain_cur).abs() < 1e-5 {
                     self.gain_cur = target_gain;
                 }
-                let out_l = (l * self.gain_cur).clamp(-1.0, 1.0);
-                let out_r = (r * self.gain_cur).clamp(-1.0, 1.0);
+                let out_l = soft_limit_sample(l * self.gain_cur);
+                let out_r = soft_limit_sample(r * self.gain_cur);
                 self.last_out_l = out_l;
                 self.last_out_r = out_r;
                 out_stereo[frame_idx * 2] = out_l;
                 out_stereo[frame_idx * 2 + 1] = out_r;
                 if need_spectrum {
-                    let vis_g = if muted { 0.0 } else { vol };
+                    let vis_g = if muted { 0.0 } else { vol * rg_gain };
                     self.tap_scratch.push(l * vis_g);
                     self.tap_scratch.push(r * vis_g);
+                }
+            }
+            self.advance_position(shared, segment_frames);
+            frame_start += segment_frames;
+            if countdown > 0 {
+                let before = shared.gapless_countdown_frames.fetch_sub(segment_frames as u64, Ordering::AcqRel);
+                if before == segment_frames as u64 {
+                    // The ONLY blocking handoff lock in the hardware callback:
+                    // exactly after A's last frame, before B's first frame.
+                    let mut pending = shared.gapless_pending.lock();
+                    if let Some(handoff) = pending.take() {
+                        debug_assert!(handoff.remaining_frames >= before);
+                        if shared.commit_gapless_handoff(handoff, event_tx) {
+                            self.frac_ns = 0.0;
+                            self.clock_epoch = shared.load_epoch.load(Ordering::Acquire);
+                        }
+                    }
                 }
             }
         }
@@ -1119,19 +1393,6 @@ impl StereoRenderState {
                 shared.set_status(PlaybackStatus::Playing);
                 let epoch = shared.load_epoch.load(Ordering::Relaxed);
                 let _ = event_tx.send(AudioInternalEvent::Playing { epoch });
-            }
-            let rate = f32::from_bits(shared.playback_rate_bits.load(Ordering::Relaxed)) as f64;
-            self.frac_ns += (frames_popped as f64 / self.sample_rate as f64)
-                * rate
-                * 1_000_000_000.0;
-            if self.frac_ns >= 1000.0 {
-                let add_us = (self.frac_ns / 1000.0).floor() as u64;
-                self.frac_ns -= (add_us as f64) * 1000.0;
-                let dur_us = shared.duration_ms.load(Ordering::Relaxed) * 1000;
-                let prev = shared.position_us.fetch_add(add_us, Ordering::Relaxed);
-                if dur_us > 0 && prev + add_us > dur_us {
-                    shared.position_us.store(dur_us, Ordering::Relaxed);
-                }
             }
         } else if shared.decode_eof.load(Ordering::Acquire) && ring_empty_after {
             if !shared.ended_emitted.swap(true, Ordering::AcqRel) {
@@ -1235,7 +1496,8 @@ fn decode_thread_main(engine_weak: std::sync::Weak<AudioEngine>, rx: std_mpsc::R
 
         match cmd {
             DecodeCmd::Shutdown => break,
-            DecodeCmd::Stop { .. } | DecodeCmd::Wake | DecodeCmd::Seek { .. } => continue,
+            DecodeCmd::Stop { .. } | DecodeCmd::Wake | DecodeCmd::Seek { .. }
+            | DecodeCmd::PreloadNext { .. } | DecodeCmd::ClearNext => continue,
             DecodeCmd::Load {
                 epoch,
                 src,
@@ -1769,11 +2031,113 @@ impl DspPipeline {
     }
 }
 
+fn open_active_decoder(
+    engine: &Arc<AudioEngine>,
+    src: &str,
+    proxy: &Option<ProxyConfig>,
+    headers: &Option<HashMap<String, String>>,
+    cancel: &Arc<AtomicBool>,
+    cancel_notify: &Arc<Notify>,
+) -> Result<OpenedDecoder, (u32, String)> {
+    let (first_source, ext_hint) = open_raw_media_source(src, proxy, headers, engine, cancel, cancel_notify)?;
+    let is_stream_io_failure = |msg: &str| {
+        cancel.load(Ordering::Acquire)
+            || ["timeout", "stream failed", "stream canceled", "connection aborted", "connect err",
+                "upstream status", "unexpected content-type", "source unavailable", "interrupted"]
+                .iter().any(|s| msg.contains(s))
+    };
+    let mut opened = try_open_symphonia_primed(first_source, ext_hint.as_deref(), cancel);
+    if opened.as_ref().is_err_and(|e| !is_stream_io_failure(e)) && ext_hint.is_some() {
+        if let Ok((source, _)) = open_raw_media_source(src, proxy, headers, engine, cancel, cancel_notify) {
+            if let Ok(decoder) = try_open_symphonia_primed(source, None, cancel) {
+                opened = Ok(decoder);
+            }
+        }
+    }
+    if opened.as_ref().is_err_and(|e| !is_stream_io_failure(e)) {
+        if let Ok((source, hint)) = open_raw_media_source(src, proxy, headers, engine, cancel, cancel_notify) {
+            match try_open_mf_primed(source, hint.as_deref(), cancel) {
+                Ok(decoder) => {
+                    eprintln!("[lx-audio] decoded via Windows Media Foundation fallback: {src}");
+                    opened = Ok(decoder);
+                }
+                Err(mf_error) => {
+                    let sym_error = opened.as_ref().err().cloned().unwrap_or_default();
+                    opened = Err(format!("{sym_error}; mf fallback: {mf_error}"));
+                }
+            }
+        }
+    }
+    opened.map_err(|e| (3, e))
+}
+
+fn source_replay_gain(src: &str) -> Option<ReplayGainInfo> {
+    resolve_local_path(src).as_deref().and_then(read_replay_gain)
+}
+
+struct PreviousTrack {
+    epoch: u64,
+    decoder: ActiveDecoder,
+    pipeline: DspPipeline,
+}
+
+/// Publish the boundary and append B's primed PCM as one short transaction.
+/// Opening/probing/metadata/DSP initialization must all happen BEFORE taking these locks.
+#[allow(clippy::too_many_arguments)]
+fn queue_gapless_handoff(
+    engine: &AudioEngine,
+    spec: &StagedNextSpec,
+    boundary_frames_before_open: u64,
+    duration_ms: u64,
+    replay_gain: Option<ReplayGainInfo>,
+    first_eof: bool,
+    first_pcm: &[f32],
+    cancel: &AtomicBool,
+) -> Option<usize> {
+    let mut producer = engine.prod_pcm.lock();
+    let _consumer = engine.shared.cons_pcm.lock();
+    let mut pending = engine.shared.gapless_pending.lock();
+    let shared = &engine.shared;
+    if cancel.load(Ordering::Acquire)
+        || shared.decode_epoch.load(Ordering::Acquire) != spec.for_epoch
+        || shared.load_epoch.load(Ordering::Acquire) != spec.for_epoch
+        || !shared.gapless_enabled.load(Ordering::Acquire)
+        || shared.seeking.load(Ordering::Acquire)
+        || shared.ended_emitted.load(Ordering::Acquire)
+        || pending.is_some()
+        || shared.next_preload_epoch.compare_exchange(spec.next_epoch, 0, Ordering::AcqRel, Ordering::Acquire).is_err()
+    {
+        return None;
+    }
+    // A keeps draining during the open. Re-snapshot with the callback excluded:
+    // the earlier EOF snapshot alone would put the transition late by the IO time.
+    let remaining_frames = (producer.as_ref()?.occupied_len() / 2) as u64;
+    debug_assert!(remaining_frames <= boundary_frames_before_open);
+    let next_rg_gain = shared.rg_config.lock().gain(replay_gain.as_ref());
+    shared.next_decode_eof.store(first_eof, Ordering::Release);
+    shared.decode_epoch.store(spec.next_epoch, Ordering::Release);
+    *pending = Some(GaplessPendingHandoff {
+        from_epoch: spec.for_epoch,
+        to_epoch: spec.next_epoch,
+        remaining_frames,
+        next_duration_ms: duration_ms,
+        next_rg_gain,
+        next_replay_gain: replay_gain,
+    });
+    shared.gapless_countdown_frames.store(remaining_frames.max(1), Ordering::Release);
+    if remaining_frames == 0 {
+        // No phantom A frame: transition before the very first B sample is queued.
+        shared.gapless_countdown_frames.store(0, Ordering::Release);
+        shared.commit_gapless_handoff(pending.take().unwrap(), &engine.event_tx);
+    }
+    Some(producer.as_mut()?.push_slice(first_pcm))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_track_session(
     engine: &Arc<AudioEngine>,
     rx: &std_mpsc::Receiver<DecodeCmd>,
-    epoch: u64,
+    mut epoch: u64,
     src: String,
     proxy: Option<ProxyConfig>,
     headers: Option<HashMap<String, String>>,
@@ -1781,326 +2145,203 @@ fn run_track_session(
     cancel: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
 ) -> Option<DecodeCmd> {
-    // Ensure output sample rate & ring buffer match actual WASAPI device BEFORE pre-buffering
+    // Negotiate the device once; gapless successors never restart hardware or clear PCM.
     let _ = engine.ensure_stream_prepared();
-
-    let (first_source, ext_hint) =
-        match open_raw_media_source(&src, &proxy, &headers, engine, &cancel, &cancel_notify) {
-            Ok(v) => v,
-            Err((code, msg)) => {
-                if engine.shared.load_epoch.load(Ordering::Acquire) != epoch
-                    || cancel.load(Ordering::Relaxed)
-                {
-                    return drain_latest_control(rx);
-                }
-                eprintln!("[lx-audio] open source failed ({src}): {msg}");
-                emit_decode_error(engine, epoch, code, msg);
-                return None;
-            }
-        };
-
-    if engine.shared.load_epoch.load(Ordering::Acquire) != epoch || cancel.load(Ordering::Relaxed) {
-        return drain_latest_control(rx);
-    }
-
-    let is_stream_io_failure = |msg: &str| {
-        msg.contains("timeout")
-            || msg.contains("stream failed")
-            || msg.contains("stream canceled")
-            || msg.contains("connection aborted")
-            || msg.contains("connect err")
-            || msg.contains("upstream status")
-            || msg.contains("unexpected content-type")
-            || msg.contains("source unavailable")
-            || msg.contains("interrupted")
-    };
-
-    let mut opened_opt = try_open_symphonia_primed(first_source, ext_hint.as_deref(), &cancel);
-    if let Err(ref sym_err) = opened_opt {
-        if !is_stream_io_failure(sym_err) {
-            if engine.shared.load_epoch.load(Ordering::Acquire) != epoch
-                || cancel.load(Ordering::Relaxed)
-            {
+    let opened = match open_active_decoder(engine, &src, &proxy, &headers, &cancel, &cancel_notify) {
+        Ok(opened) => opened,
+        Err((code, message)) => {
+            if engine.shared.decode_epoch.load(Ordering::Acquire) != epoch || cancel.load(Ordering::Relaxed) {
                 return drain_latest_control(rx);
             }
-            // Fallback 1: hint-less Symphonia magic-byte probe (recovers wrong server Content-Type/ext)
-            if ext_hint.is_some() {
-                if let Ok((fresh_src, _)) =
-                    open_raw_media_source(&src, &proxy, &headers, engine, &cancel, &cancel_notify)
-                {
-                    if let Ok(ok_dec) = try_open_symphonia_primed(fresh_src, None, &cancel) {
-                        opened_opt = Ok(ok_dec);
-                    }
-                }
-            }
-        }
-    }
-
-    if let Err(ref prev_err) = opened_opt {
-        if !is_stream_io_failure(prev_err) {
-            if engine.shared.load_epoch.load(Ordering::Acquire) != epoch
-                || cancel.load(Ordering::Relaxed)
-            {
-                return drain_latest_control(rx);
-            }
-            // Fallback 2: Windows Media Foundation (supports HE-AAC/SBR, Opus, WMA, quirky MP3/MP4)
-            if let Ok((fresh_src, fresh_ext)) =
-                open_raw_media_source(&src, &proxy, &headers, engine, &cancel, &cancel_notify)
-            {
-                match try_open_mf_primed(fresh_src, fresh_ext.as_deref(), &cancel) {
-                    Ok(ok_mf) => {
-                        eprintln!("[lx-audio] decoded via Windows Media Foundation fallback: {src}");
-                        opened_opt = Ok(ok_mf);
-                    }
-                    Err(mf_err) => {
-                        let sym_err = opened_opt.as_ref().err().cloned().unwrap_or_default();
-                        opened_opt = Err(format!("{sym_err}; mf fallback: {mf_err}"));
-                    }
-                }
-            }
-        }
-    }
-
-    let opened = match opened_opt {
-        Ok(o) => o,
-        Err(e) => {
-            if engine.shared.load_epoch.load(Ordering::Acquire) != epoch
-                || cancel.load(Ordering::Relaxed)
-            {
-                return drain_latest_control(rx);
-            }
-            eprintln!("[lx-audio] all decoders failed ({src}): {e}");
-            emit_decode_error(engine, epoch, 3, e);
+            emit_decode_error(engine, epoch, code, message);
             return None;
         }
     };
-
+    let replay_gain = source_replay_gain(&src);
+    if engine.shared.decode_epoch.load(Ordering::Acquire) != epoch || cancel.load(Ordering::Relaxed) {
+        return drain_latest_control(rx);
+    }
+    engine.shared.set_track_replay_gain(epoch, replay_gain);
     let duration_ms = opened.duration_ms;
     engine.shared.duration_ms.store(duration_ms, Ordering::Release);
-    let _ = engine
-        .event_tx
-        .send(AudioInternalEvent::LoadedData { epoch, duration_ms });
-
+    let _ = engine.event_tx.send(AudioInternalEvent::LoadedData { epoch, duration_ms });
     let out_sr = engine.shared.out_sample_rate.load(Ordering::Relaxed);
     let mut active = opened.decoder;
     let mut pipeline = DspPipeline::new(opened.in_sr, out_sr);
     pipeline.sync_params(engine);
     let mut decode_done = opened.first_eof;
+    let mut clean_eof = opened.first_eof;
     let mut stereo_buf = opened.first_pcm;
+    let mut staged_next: Option<StagedNextSpec> = None;
+    let mut previous_track: Option<PreviousTrack> = None;
+    let mut pending_cmd = None;
+    let mut startup = true;
 
-    // The outgoing decode thread has fully exited by the time this epoch starts, so clear
-    // any residual PCM it may have pushed after `load()` cleared the ring buffer on the IPC thread.
-    if let Some(ref mut cons) = *engine.shared.cons_pcm.lock() {
+    // An outgoing session may have pushed residual PCM after load() cleared it.
+    if let Some(cons) = engine.shared.cons_pcm.lock().as_mut() {
         cons.clear();
     }
-
-    // Push primed first packet and pre-buffer ~250ms before starting WASAPI playback
     if !stereo_buf.is_empty() {
-        let out_pcm = pipeline.process_chunk(&mut stereo_buf);
-        if !out_pcm.is_empty() {
-            push_pcm_blocking(engine, rx, epoch, &cancel, &out_pcm);
-        }
+        let pcm = pipeline.process_chunk(&mut stereo_buf);
+        push_pcm_blocking(engine, rx, epoch, &cancel, &pcm);
     }
     if decode_done {
-        flush_dsp_tail_pipeline(engine, rx, epoch, &cancel, &mut pipeline);
-        engine.shared.decode_eof.store(true, Ordering::Release);
+        flush_dsp_tail_pipeline(engine, rx, epoch, &cancel, &mut pipeline, true);
+        engine.shared.set_decoder_eof(epoch, true);
     }
 
-    let startup_prebuffer_samples = ((out_sr as usize) / 4) * 2;
-    let mut pending_cmd: Option<DecodeCmd> = None;
-    while !decode_done && pending_cmd.is_none() {
-        if engine.shared.load_epoch.load(Ordering::Acquire) != epoch
-            || cancel.load(Ordering::Relaxed)
-        {
-            return drain_latest_control(rx);
-        }
-        let occ = engine
-            .prod_pcm
-            .lock()
-            .as_ref()
-            .map(|p| p.occupied_len())
-            .unwrap_or(0);
-        if occ >= startup_prebuffer_samples {
-            break;
-        }
-        while let Ok(cmd) = rx.try_recv() {
-            match cmd {
-                c @ (DecodeCmd::Load { .. } | DecodeCmd::Shutdown) => return Some(c),
-                DecodeCmd::Stop { epoch: e } if e == epoch => return None,
-                c @ DecodeCmd::Seek { .. } => {
-                    pending_cmd = Some(c);
-                    break;
-                }
-                DecodeCmd::Stop { .. } | DecodeCmd::Wake => {}
-            }
-        }
-        if pending_cmd.is_some() {
-            break;
-        }
-        match active.next_stereo_chunk(&mut stereo_buf, &cancel) {
-            DecoderRead::Samples { sample_rate } => {
-                pipeline.handle_input_sample_rate(sample_rate, engine);
-                let out_pcm = pipeline.process_chunk(&mut stereo_buf);
-                if !out_pcm.is_empty() {
-                    push_pcm_blocking(engine, rx, epoch, &cancel, &out_pcm);
-                }
-            }
-            DecoderRead::Eof => {
+    'session: loop {
+        if let Some(previous) = previous_track.as_ref() {
+            if engine.shared.load_epoch.load(Ordering::Acquire) == epoch {
+                // A is no longer audible; release its decoder/DSP off the audio thread.
+                previous_track = None;
+            } else if engine.shared.decode_epoch.load(Ordering::Acquire) == previous.epoch {
+                // clear_next()/seek() cancelled a queued B. A's decoder is retained
+                // until the boundary so a pre-boundary seek still targets A.
+                let previous = previous_track.take().unwrap();
+                epoch = previous.epoch;
+                active = previous.decoder;
+                pipeline = previous.pipeline;
                 decode_done = true;
-                flush_dsp_tail_pipeline(engine, rx, epoch, &cancel, &mut pipeline);
-                engine.shared.decode_eof.store(true, Ordering::Release);
-            }
-            DecoderRead::Interrupted => return drain_latest_control(rx),
-            DecoderRead::Fatal(e) => {
-                eprintln!("[lx-audio] prebuffer decode err: {e}");
-                decode_done = true;
-                flush_dsp_tail_pipeline(engine, rx, epoch, &cancel, &mut pipeline);
-                engine.shared.decode_eof.store(true, Ordering::Release);
+                clean_eof = true;
+                stereo_buf.clear();
+                staged_next = None;
             }
         }
-    }
-
-    if engine.shared.load_epoch.load(Ordering::Acquire) != epoch || cancel.load(Ordering::Relaxed) {
-        return drain_latest_control(rx);
-    }
-
-    // Drain any control commands already queued during prebuffer before clearing `loading`
-    while let Ok(cmd) = rx.try_recv() {
-        match cmd {
-            c @ (DecodeCmd::Load { .. } | DecodeCmd::Shutdown) => return Some(c),
-            DecodeCmd::Stop { epoch: e } if e == epoch => return None,
-            c @ DecodeCmd::Seek { epoch: e, .. } if e == epoch => {
-                pending_cmd = Some(c);
-            }
-            DecodeCmd::Stop { .. } | DecodeCmd::Seek { .. } | DecodeCmd::Wake => {}
-        }
-    }
-
-    // Apply a pending seek BEFORE clearing `loading` and starting playback so audio at
-    // position 0 does not blip before the seek takes effect.
-    if let Some(DecodeCmd::Seek { epoch: e, sec }) = pending_cmd.take() {
-        if e == epoch {
-            apply_active_seek(
-                engine,
-                rx,
-                epoch,
-                &cancel,
-                &mut active,
-                sec,
-                &mut pipeline,
-                &mut stereo_buf,
-                &mut decode_done,
-            );
-        }
-    }
-
-    if engine.shared.load_epoch.load(Ordering::Acquire) != epoch || cancel.load(Ordering::Relaxed) {
-        return drain_latest_control(rx);
-    }
-
-    engine.shared.loading.store(false, Ordering::Release);
-    let _ = engine
-        .event_tx
-        .send(AudioInternalEvent::CanPlay { epoch, duration_ms });
-
-    let should_play = engine.shared.playing.load(Ordering::Acquire) && auto_play;
-    if should_play {
-        if let Err(e) = engine.ensure_stream_active() {
-            emit_decode_error(engine, epoch, 4, e);
-            return None;
-        }
-        engine.shared.set_status(PlaybackStatus::Playing);
-        let _ = engine.event_tx.send(AudioInternalEvent::Playing { epoch });
-    } else if engine.shared.status() == PlaybackStatus::Loading {
-        engine.shared.set_status(PlaybackStatus::Paused);
-    }
-
-    loop {
-        if engine.shared.load_epoch.load(Ordering::Acquire) != epoch
-            || cancel.load(Ordering::Relaxed)
-        {
+        if engine.shared.decode_epoch.load(Ordering::Acquire) != epoch || cancel.load(Ordering::Relaxed) {
             return drain_latest_control(rx);
         }
 
-        while let Ok(cmd) = rx.try_recv() {
+        while let Some(cmd) = pending_cmd.take().or_else(|| rx.try_recv().ok()) {
+            if engine.shared.decode_epoch.load(Ordering::Acquire) != epoch {
+                // A seek/clear can restore A while this loop still owns B. Keep
+                // the command until PreviousTrack has been restored above.
+                pending_cmd = Some(cmd);
+                continue 'session;
+            }
             match cmd {
                 c @ (DecodeCmd::Load { .. } | DecodeCmd::Shutdown) => return Some(c),
-                DecodeCmd::Stop { epoch: e } if e == epoch => return None,
-                DecodeCmd::Stop { .. } => {}
+                DecodeCmd::Stop { epoch: e } if e >= epoch => return None,
                 DecodeCmd::Seek { epoch: e, sec } if e == epoch => {
-                    apply_active_seek(
-                        engine,
-                        rx,
-                        epoch,
-                        &cancel,
-                        &mut active,
-                        sec,
-                        &mut pipeline,
-                        &mut stereo_buf,
-                        &mut decode_done,
-                    );
+                    staged_next = None;
+                    apply_active_seek(engine, rx, epoch, &cancel, &mut active, sec, &mut pipeline, &mut stereo_buf, &mut decode_done);
+                    clean_eof = decode_done;
                 }
-                DecodeCmd::Seek { .. } | DecodeCmd::Wake => {}
+                DecodeCmd::PreloadNext { for_epoch, next_epoch, src, proxy, headers }
+                    if for_epoch == epoch
+                        && engine.shared.gapless_enabled.load(Ordering::Acquire)
+                        && engine.shared.next_preload_epoch.load(Ordering::Acquire) == next_epoch =>
+                {
+                    staged_next = Some(StagedNextSpec { for_epoch, next_epoch, src, proxy, headers });
+                }
+                DecodeCmd::ClearNext => staged_next = None,
+                DecodeCmd::Seek { .. } | DecodeCmd::Stop { .. } | DecodeCmd::Wake | DecodeCmd::PreloadNext { .. } => {}
+            }
+        }
+        // A control call can cancel a handoff while its command is being drained.
+        if engine.shared.decode_epoch.load(Ordering::Acquire) != epoch {
+            continue;
+        }
+        pipeline.sync_params(engine);
+        let (vacant_samples, occupied_samples) = engine.prod_pcm.lock().as_ref()
+            .map(|p| (p.vacant_len(), p.occupied_len())).unwrap_or((0, 0));
+
+        if startup && (decode_done || occupied_samples >= (pipeline.out_sr as usize / 4) * 2) {
+            // Pending seeks were applied while loading, so position-zero PCM cannot blip.
+            if decode_done && staged_next.is_some() && engine.shared.gapless_enabled.load(Ordering::Acquire) {
+                engine.shared.set_decoder_eof(epoch, false);
+            }
+            if engine.shared.decode_epoch.load(Ordering::Acquire) != epoch || cancel.load(Ordering::Relaxed) {
+                return drain_latest_control(rx);
+            }
+            engine.shared.loading.store(false, Ordering::Release);
+            let _ = engine.event_tx.send(AudioInternalEvent::CanPlay { epoch, duration_ms });
+            if engine.shared.playing.load(Ordering::Acquire) && auto_play {
+                if let Err(e) = engine.ensure_stream_active() {
+                    emit_decode_error(engine, epoch, 4, e);
+                    return None;
+                }
+                engine.shared.set_status(PlaybackStatus::Playing);
+                let _ = engine.event_tx.send(AudioInternalEvent::Playing { epoch });
+            } else if engine.shared.status() == PlaybackStatus::Loading {
+                engine.shared.set_status(PlaybackStatus::Paused);
+            }
+            startup = false;
+            continue;
+        }
+
+        if !startup && decode_done && clean_eof && previous_track.is_none() {
+            if let Some(spec) = staged_next.take() {
+                if engine.shared.gapless_enabled.load(Ordering::Acquire)
+                    && engine.shared.next_preload_epoch.load(Ordering::Acquire) == spec.next_epoch
+                    && !engine.shared.ended_emitted.load(Ordering::Acquire)
+                {
+                    engine.shared.set_decoder_eof(epoch, false);
+                    // The DSP tail has already been flushed exactly once at DecoderRead::Eof.
+                    let boundary_frames = (engine.prod_pcm.lock().as_ref().map(|p| p.occupied_len()).unwrap_or(0) / 2) as u64;
+                    match open_active_decoder(engine, &spec.src, &spec.proxy, &spec.headers, &cancel, &cancel_notify) {
+                        Ok(mut next) => {
+                            let rg = source_replay_gain(&spec.src);
+                            let mut next_pipeline = DspPipeline::new(next.in_sr, pipeline.out_sr);
+                            next_pipeline.sync_params(engine);
+                            let first_pcm = next_pipeline.process_chunk(&mut next.first_pcm);
+                            if let Some(pushed) = queue_gapless_handoff(engine, &spec, boundary_frames, next.duration_ms, rg, next.first_eof, &first_pcm, &cancel) {
+                                previous_track = Some(PreviousTrack {
+                                    epoch,
+                                    decoder: std::mem::replace(&mut active, next.decoder),
+                                    pipeline: std::mem::replace(&mut pipeline, next_pipeline),
+                                });
+                                epoch = spec.next_epoch;
+                                decode_done = next.first_eof;
+                                clean_eof = next.first_eof;
+                                stereo_buf.clear();
+                                push_pcm_blocking(engine, rx, epoch, &cancel, &first_pcm[pushed..]);
+                                if decode_done {
+                                    flush_dsp_tail_pipeline(engine, rx, epoch, &cancel, &mut pipeline, true);
+                                    engine.shared.set_decoder_eof(epoch, true);
+                                }
+                                continue;
+                            }
+                        }
+                        Err((_, message)) => eprintln!("[lx-audio] gapless successor open failed: {message}"),
+                    }
+                }
+                // Failure/stale/disabled successor: let A end normally, without an Error.
+                engine.shared.set_decoder_eof(epoch, true);
             }
         }
 
-        pipeline.sync_params(engine);
-
-        let (vacant_samples, occupied_samples) = engine
-            .prod_pcm
-            .lock()
-            .as_ref()
-            .map(|p| (p.vacant_len(), p.occupied_len()))
-            .unwrap_or((0, 0));
-        let prebuffer_paused = ((pipeline.out_sr as usize) / 4) * 2;
-        let paused_and_full =
-            !engine.shared.playing.load(Ordering::Acquire) && occupied_samples >= prebuffer_paused;
-
-        if decode_done || vacant_samples < 1024 || paused_and_full {
+        let paused_and_full = !engine.shared.playing.load(Ordering::Acquire)
+            && occupied_samples >= (pipeline.out_sr as usize / 4) * 2;
+        if decode_done || vacant_samples < 1024 || (!startup && paused_and_full) {
             match rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(cmd) => match cmd {
-                    c @ (DecodeCmd::Load { .. } | DecodeCmd::Shutdown) => return Some(c),
-                    DecodeCmd::Stop { epoch: e } if e == epoch => return None,
-                    DecodeCmd::Seek { epoch: e, sec } if e == epoch => {
-                        apply_active_seek(
-                            engine,
-                            rx,
-                            epoch,
-                            &cancel,
-                            &mut active,
-                            sec,
-                            &mut pipeline,
-                            &mut stereo_buf,
-                            &mut decode_done,
-                        );
-                    }
-                    DecodeCmd::Stop { .. } | DecodeCmd::Seek { .. } | DecodeCmd::Wake => {}
-                },
+                Ok(cmd) => pending_cmd = Some(cmd),
                 Err(std_mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std_mpsc::RecvTimeoutError::Disconnected) => return Some(DecodeCmd::Shutdown),
             }
             continue;
         }
-
         match active.next_stereo_chunk(&mut stereo_buf, &cancel) {
             DecoderRead::Samples { sample_rate } => {
                 pipeline.handle_input_sample_rate(sample_rate, engine);
-                let out_pcm = pipeline.process_chunk(&mut stereo_buf);
-                if !out_pcm.is_empty() {
-                    push_pcm_blocking(engine, rx, epoch, &cancel, &out_pcm);
-                }
+                let pcm = pipeline.process_chunk(&mut stereo_buf);
+                push_pcm_blocking(engine, rx, epoch, &cancel, &pcm);
             }
             DecoderRead::Eof => {
                 decode_done = true;
-                flush_dsp_tail_pipeline(engine, rx, epoch, &cancel, &mut pipeline);
-                engine.shared.decode_eof.store(true, Ordering::Release);
+                clean_eof = true;
+                flush_dsp_tail_pipeline(engine, rx, epoch, &cancel, &mut pipeline, true);
+                let will_handoff = staged_next.as_ref().is_some_and(|s| s.next_epoch == engine.shared.next_preload_epoch.load(Ordering::Acquire))
+                    && previous_track.is_none() && engine.shared.gapless_enabled.load(Ordering::Acquire);
+                engine.shared.set_decoder_eof(epoch, !will_handoff);
             }
             DecoderRead::Interrupted => return drain_latest_control(rx),
             DecoderRead::Fatal(e) => {
                 eprintln!("[lx-audio] decode stream stopped: {e}");
                 decode_done = true;
-                flush_dsp_tail_pipeline(engine, rx, epoch, &cancel, &mut pipeline);
-                engine.shared.decode_eof.store(true, Ordering::Release);
+                clean_eof = false;
+                flush_dsp_tail_pipeline(engine, rx, epoch, &cancel, &mut pipeline, true);
+                engine.shared.set_decoder_eof(epoch, true);
             }
         }
     }
@@ -2118,8 +2359,15 @@ fn apply_active_seek(
     stereo_buf: &mut Vec<f32>,
     decode_done: &mut bool,
 ) {
+    if engine.shared.decode_epoch.load(Ordering::Acquire) != epoch || cancel.load(Ordering::Acquire) {
+        return;
+    }
     let seek_ok = active.seek(sec);
+    if engine.shared.decode_epoch.load(Ordering::Acquire) != epoch || cancel.load(Ordering::Acquire) {
+        return;
+    }
     if seek_ok {
+        pipeline.sync_params(engine);
         pipeline.reset();
         if let Some(ref mut cons) = *engine.shared.cons_pcm.lock() {
             cons.clear();
@@ -2136,7 +2384,7 @@ fn apply_active_seek(
         // Pre-buffer ~125ms post-seek before clearing `seeking` so playback resumes cleanly without clicks
         let prebuffer_seek = ((pipeline.out_sr as usize) / 8) * 2;
         while !*decode_done {
-            if engine.shared.load_epoch.load(Ordering::Acquire) != epoch
+            if engine.shared.decode_epoch.load(Ordering::Acquire) != epoch
                 || cancel.load(Ordering::Relaxed)
             {
                 break;
@@ -2155,20 +2403,25 @@ fn apply_active_seek(
                     pipeline.handle_input_sample_rate(sample_rate, engine);
                     let out_pcm = pipeline.process_chunk(stereo_buf);
                     if !out_pcm.is_empty() {
-                        // Push directly without checking `seeking` since we are inside seek pre-buffer
-                        if let Some(ref mut prod) = *engine.prod_pcm.lock() {
-                            prod.push_slice(&out_pcm);
-                        }
+                        // The seek-safe writer still checks the active decoding epoch.
+                        push_pcm_blocking_inner(engine, rx, epoch, cancel, &out_pcm, false);
                     }
                 }
                 DecoderRead::Eof => {
                     *decode_done = true;
-                    flush_dsp_tail_pipeline(engine, rx, epoch, cancel, pipeline);
+                    flush_dsp_tail_pipeline(engine, rx, epoch, cancel, pipeline, false);
                     engine.shared.decode_eof.store(true, Ordering::Release);
                     break;
                 }
-                DecoderRead::Interrupted | DecoderRead::Fatal(_) => {
+                DecoderRead::Interrupted => {
                     *decode_done = true;
+                    break;
+                }
+                DecoderRead::Fatal(e) => {
+                    eprintln!("[lx-audio] seek prebuffer decode stopped: {e}");
+                    *decode_done = true;
+                    flush_dsp_tail_pipeline(engine, rx, epoch, cancel, pipeline, false);
+                    engine.shared.decode_eof.store(true, Ordering::Release);
                     break;
                 }
             }
@@ -2179,6 +2432,9 @@ fn apply_active_seek(
         );
     }
 
+    if engine.shared.decode_epoch.load(Ordering::Acquire) != epoch || cancel.load(Ordering::Acquire) {
+        return;
+    }
     engine.shared.seeking.store(false, Ordering::Release);
     let _ = engine.event_tx.send(AudioInternalEvent::Progress {
         epoch,
@@ -2199,13 +2455,14 @@ fn flush_dsp_tail_pipeline(
     epoch: u64,
     cancel: &AtomicBool,
     pipeline: &mut DspPipeline,
+    abort_on_seeking: bool,
 ) {
     let wsola_tail = pipeline.wsola.process_interleaved(&[], true);
     let mut tail = pipeline.resampler.process_interleaved(&wsola_tail, true);
     pipeline.convolver.process_interleaved(&mut tail);
     pipeline.panner.process_interleaved(&mut tail);
     if !tail.is_empty() {
-        push_pcm_blocking(engine, rx, epoch, cancel, &tail);
+        push_pcm_blocking_inner(engine, rx, epoch, cancel, &tail, abort_on_seeking);
     }
 }
 
@@ -2216,34 +2473,43 @@ fn push_pcm_blocking(
     cancel: &AtomicBool,
     data: &[f32],
 ) {
+    push_pcm_blocking_inner(engine, rx, epoch, cancel, data, true);
+}
+
+fn push_pcm_blocking_inner(
+    engine: &Arc<AudioEngine>,
+    _rx: &std_mpsc::Receiver<DecodeCmd>,
+    epoch: u64,
+    cancel: &AtomicBool,
+    data: &[f32],
+    abort_on_seeking: bool,
+) {
     let mut offset = 0;
     while offset < data.len() {
-        if engine.shared.load_epoch.load(Ordering::Acquire) != epoch
+        if engine.shared.decode_epoch.load(Ordering::Acquire) != epoch
             || cancel.load(Ordering::Relaxed)
-            || engine.shared.seeking.load(Ordering::Acquire)
+            || (abort_on_seeking && engine.shared.seeking.load(Ordering::Acquire))
         {
             return;
         }
         let pushed = if let Some(ref mut prod) = *engine.prod_pcm.lock() {
+            // clear_next() may have rewound decode_epoch while we waited for this lock.
+            if engine.shared.decode_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
             prod.push_slice(&data[offset..])
         } else {
             0
         };
         offset += pushed;
         if offset < data.len() {
-            // Yield ~5ms cleanly until CPAL callback consumes samples or Seek/Load interrupts
-            if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(5)) {
-                match cmd {
-                    DecodeCmd::Seek { epoch: e, sec } if e == epoch => {
-                        let _ = engine.decode_tx.send(DecodeCmd::Seek { epoch: e, sec });
-                        return;
-                    }
-                    c @ (DecodeCmd::Load { .. } | DecodeCmd::Shutdown | DecodeCmd::Stop { .. }) => {
-                        let _ = engine.decode_tx.send(c);
-                        return;
-                    }
-                    _ => {}
-                }
+            // Load/Stop/Seek/ClearNext publish cancellation through atomics. Do not
+            // consume commands here: doing so used to lose preloads (or reorder seeks).
+            std::thread::sleep(Duration::from_millis(5));
+            // The renderer does not drain PCM during seeking (even when playing).
+            // A seek tail must not wait for the seek itself to finish to make room.
+            if !abort_on_seeking && pushed == 0 {
+                return;
             }
         }
     }
@@ -2270,12 +2536,26 @@ fn emit_decode_error(engine: &Arc<AudioEngine>, epoch: u64, code: u32, message: 
         .send(AudioInternalEvent::Error { epoch, code, message });
 }
 
+fn stream_rebuild_due(last_rebuild_attempt: Option<Instant>, now: Instant) -> bool {
+    last_rebuild_attempt.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(500))
+}
+
+fn should_activate_rebuilt_stream(
+    wants_active_hw: bool,
+    playing_hw_needs_restore: bool,
+    playing: bool,
+) -> bool {
+    wants_active_hw || (playing_hw_needs_restore && playing)
+}
+
 fn event_tick_loop(engine_weak: std::sync::Weak<AudioEngine>) {
     let mut analyser = SpectrumAnalyser::new();
     let mut sample_scratch = [0.0_f32; 2048];
     let mut last_progress_tick = Instant::now();
     let mut last_low_freq_tick = Instant::now();
     let mut last_low_freq_sent: f32 = -1.0;
+    let mut last_rebuild_attempt: Option<Instant> = None;
+    let mut playing_hw_needs_restore = false;
 
     loop {
         std::thread::sleep(Duration::from_millis(32));
@@ -2283,10 +2563,42 @@ fn event_tick_loop(engine_weak: std::sync::Weak<AudioEngine>) {
             break;
         };
 
-        let playing = engine.shared.playing.load(Ordering::Acquire)
+        // Hardware must keep running through a seek; only live reporting excludes it.
+        let wants_active_hw = engine.shared.playing.load(Ordering::Acquire)
             && !engine.shared.loading.load(Ordering::Acquire)
-            && !engine.shared.seeking.load(Ordering::Acquire)
             && !engine.shared.ended_emitted.load(Ordering::Acquire);
+        let playing = wants_active_hw && !engine.shared.seeking.load(Ordering::Acquire);
+
+        if engine.shared.stream_needs_rebuild.load(Ordering::Acquire)
+            && engine.shared.has_source.load(Ordering::Acquire)
+        {
+            // Remember hardware state across failures: preparation drops the old
+            // stream and clears is_playing_hw even if opening its replacement fails.
+            playing_hw_needs_restore |= engine.stream_holder.lock().is_playing_hw;
+            let now = Instant::now();
+            if (wants_active_hw || playing_hw_needs_restore)
+                && stream_rebuild_due(last_rebuild_attempt, now)
+            {
+                last_rebuild_attempt = Some(now);
+                let result = if should_activate_rebuilt_stream(
+                    wants_active_hw,
+                    playing_hw_needs_restore,
+                    engine.shared.playing.load(Ordering::Acquire),
+                ) {
+                    engine.ensure_stream_active()
+                } else {
+                    engine.ensure_stream_prepared()
+                };
+                if let Err(e) = result {
+                    eprintln!("[lx-audio] stream rebuild failed: {e}");
+                    engine.shared.stream_needs_rebuild.store(true, Ordering::Release);
+                } else {
+                    playing_hw_needs_restore = false;
+                }
+            }
+        } else {
+            playing_hw_needs_restore = false;
+        }
 
         if playing {
             engine.shared.touch_activity();
@@ -2359,7 +2671,560 @@ fn event_tick_loop(engine_weak: std::sync::Weak<AudioEngine>) {
 
 #[cfg(test)]
 mod tests {
-    use super::perceptual_volume_gain;
+    use super::*;
+
+    struct TestEngine {
+        engine: Arc<AudioEngine>,
+        rx: std_mpsc::Receiver<DecodeCmd>,
+        events: tokio_mpsc::UnboundedReceiver<AudioInternalEvent>,
+        cache_dir: std::path::PathBuf,
+    }
+
+    impl TestEngine {
+        // No background threads or audio device access in these pipeline/queue tests.
+        fn new() -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let cache_dir = std::env::temp_dir().join(format!(
+                "lx-audio-engine-test-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            let (spec_prod, spec_cons) = HeapRb::<f32>::new(16).split();
+            let shared = Arc::new(AudioShared {
+                volume_bits: AtomicU32::new(1.0_f32.to_bits()),
+                muted: AtomicBool::new(false),
+                playback_rate_bits: AtomicU32::new(1.0_f32.to_bits()),
+                playing: AtomicBool::new(false),
+                has_source: AtomicBool::new(true),
+                loading: AtomicBool::new(false),
+                seeking: AtomicBool::new(false),
+                decode_eof: AtomicBool::new(false),
+                ended_emitted: AtomicBool::new(false),
+                waiting_emitted: AtomicBool::new(false),
+                status_code: AtomicU8::new(0),
+                error_code: AtomicU32::new(0),
+                load_epoch: AtomicU64::new(0),
+                decode_epoch: AtomicU64::new(0),
+                next_epoch_counter: AtomicU64::new(0),
+                next_preload_epoch: AtomicU64::new(0),
+                gapless_enabled: AtomicBool::new(true),
+                gapless_pending: Mutex::new(None),
+                gapless_countdown_frames: AtomicU64::new(0),
+                next_decode_eof: AtomicBool::new(false),
+                rg_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
+                rg_config: Mutex::new(ReplayGainConfig::default()),
+                current_track_rg: Mutex::new(None),
+                duration_ms: AtomicU64::new(0),
+                position_us: AtomicU64::new(0),
+                out_sample_rate: AtomicU32::new(48000),
+                spectrum_low_freq: AtomicBool::new(false),
+                spectrum_full_bins: AtomicBool::new(false),
+                dsp_dirty: AtomicU64::new(0),
+                dsp: Mutex::new(DspParams::default()),
+                cons_pcm: Mutex::new(None),
+                prod_spectrum: Mutex::new(spec_prod),
+                cons_spectrum: Mutex::new(spec_cons),
+                stream_needs_rebuild: AtomicBool::new(false),
+                last_activity_ms: AtomicU64::new(0),
+            });
+            let (decode_tx, rx) = std_mpsc::channel();
+            let (event_tx, events) = tokio_mpsc::unbounded_channel();
+            let engine = Arc::new(AudioEngine {
+                shared,
+                audio_proxy: Arc::new(AudioProxy::new(cache_dir.clone())),
+                decode_tx,
+                active_cancel: Mutex::new((Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()))),
+                prod_pcm: Mutex::new(None),
+                stream_holder: Mutex::new(StreamHolder {
+                    stream: None,
+                    device_id: "default".to_string(),
+                    max_channels: false,
+                    out_sr: 48000,
+                    is_playing_hw: false,
+                    exclusive_mode: false,
+                    exclusive_active: false,
+                    last_fallback_reason: None,
+                }),
+                event_tx,
+            });
+            engine.allocate_ring_buffer(48000);
+            Self {
+                engine,
+                rx,
+                events,
+                cache_dir,
+            }
+        }
+
+        fn stage_gapless(
+            &mut self,
+            current_frames: usize,
+            next_frames: usize,
+            next_eof: bool,
+        ) -> (StagedNextSpec, ReplayGainInfo) {
+            let engine = &self.engine;
+            let from_epoch = engine.load("current.wav".into(), None, None, false);
+            let next_epoch = engine.preload_next("next.wav".into(), None, None);
+            while self.events.try_recv().is_ok() {}
+            engine.shared.loading.store(false, Ordering::Release);
+            engine.shared.playing.store(true, Ordering::Release);
+            engine.shared.set_status(PlaybackStatus::Playing);
+            engine.shared.duration_ms.store(20_000, Ordering::Release);
+            engine.shared.position_us.store(9_000_000, Ordering::Release);
+            engine.set_replay_gain("track".into(), 0.0, false);
+            let current_rg = ReplayGainInfo {
+                track_gain_db: Some(0.0),
+                ..ReplayGainInfo::default()
+            };
+            engine.shared.set_track_replay_gain(from_epoch, Some(current_rg));
+            let current_pcm = [0.25, -0.25].repeat(current_frames);
+            assert_eq!(engine.prod_pcm.lock().as_mut().unwrap().push_slice(&current_pcm), current_pcm.len());
+            let spec = StagedNextSpec {
+                for_epoch: from_epoch,
+                next_epoch,
+                src: "next.wav".into(),
+                proxy: None,
+                headers: None,
+            };
+            let next_rg = ReplayGainInfo {
+                track_gain_db: Some(-6.0),
+                album_gain_db: Some(-9.0),
+                ..ReplayGainInfo::default()
+            };
+            let next_pcm = [0.25, -0.25].repeat(next_frames);
+            assert_eq!(queue_gapless_handoff(
+                engine, &spec, current_frames as u64, 12_345,
+                Some(next_rg.clone()), next_eof, &next_pcm, &AtomicBool::new(false),
+            ), Some(next_pcm.len()));
+            (spec, next_rg)
+        }
+    }
+
+    impl Drop for TestEngine {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.cache_dir);
+        }
+    }
+
+    #[test]
+    fn load_and_preload_allocate_monotonic_non_colliding_epochs() {
+        let fixture = TestEngine::new();
+        let engine = &fixture.engine;
+        assert!(engine.shared.gapless_enabled.load(Ordering::Acquire));
+        let first = engine.load("a.wav".into(), None, None, false);
+        let next = engine.preload_next("b.wav".into(), None, None);
+        let replacement = engine.preload_next("c.wav".into(), None, None);
+        assert_eq!(engine.shared.load_epoch.load(Ordering::Acquire), first);
+        let second = engine.load("d.wav".into(), None, None, false);
+        let next_second = engine.preload_next("e.wav".into(), None, None);
+        engine.stop();
+        let stopped = engine.shared.load_epoch.load(Ordering::Acquire);
+        let third = engine.load("f.wav".into(), None, None, false);
+        let epochs = [first, next, replacement, second, next_second, stopped, third];
+        assert_eq!(epochs, [1, 2, 3, 4, 5, 6, 7]);
+        assert!(epochs.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(engine.shared.next_epoch_counter.load(Ordering::Acquire), third);
+        assert_eq!(engine.shared.decode_epoch.load(Ordering::Acquire), third);
+        let preloads: Vec<_> = fixture.rx.try_iter().filter_map(|cmd| match cmd {
+            DecodeCmd::PreloadNext { for_epoch, next_epoch, .. } => Some((for_epoch, next_epoch)),
+            _ => None,
+        }).collect();
+        assert_eq!(preloads, [(first, next), (first, replacement), (second, next_second)]);
+    }
+
+    #[test]
+    fn gapless_countdown_commits_exactly_after_the_last_current_frame() {
+        for next_eof in [false, true] {
+            let mut fixture = TestEngine::new();
+            let (spec, next_rg) = fixture.stage_gapless(3, 3, !next_eof);
+            let engine = &fixture.engine;
+            let shared = &engine.shared;
+            let next_gain = compute_replay_gain_linear(ReplayGainMode::Track, Some(&next_rg), 0.0, false);
+            // B's EOF may change after publication but before A finishes draining.
+            shared.set_decoder_eof(spec.next_epoch, next_eof);
+            shared.decode_eof.store(!next_eof, Ordering::Release);
+            let mut render = StereoRenderState::new(48000);
+            render.gain_cur = 1.0;
+            let mut first = [f32::NAN; 4];
+            render.render_stereo_f32(&mut first, shared, &engine.event_tx);
+            assert_eq!(first, [0.25, -0.25, 0.25, -0.25]);
+            assert_eq!(shared.gapless_countdown_frames.load(Ordering::Acquire), 1);
+            assert_eq!(shared.load_epoch.load(Ordering::Acquire), spec.for_epoch);
+            assert_eq!(shared.position_us.load(Ordering::Acquire), 9_000_041);
+            assert_eq!(shared.duration_ms.load(Ordering::Acquire), 20_000);
+            assert_eq!(shared.rg_gain_bits.load(Ordering::Acquire), 1.0_f32.to_bits());
+            assert!(matches!(fixture.events.try_recv(), Err(tokio_mpsc::error::TryRecvError::Empty)));
+
+            let mut last_current_frame = [f32::NAN; 2];
+            render.render_stereo_f32(&mut last_current_frame, shared, &engine.event_tx);
+            assert_eq!(last_current_frame, [0.25, -0.25]);
+            assert_eq!(render.gain_cur, 1.0, "B's gain must not affect A's last frame");
+            assert_eq!(render.frac_ns, 0.0);
+            assert_eq!(shared.gapless_countdown_frames.load(Ordering::Acquire), 0);
+            assert!(shared.gapless_pending.lock().is_none());
+            assert_eq!(shared.load_epoch.load(Ordering::Acquire), spec.next_epoch);
+            assert_eq!(shared.position_us.load(Ordering::Acquire), 0);
+            assert_eq!(shared.duration_ms.load(Ordering::Acquire), 12_345);
+            assert_eq!(shared.rg_gain_bits.load(Ordering::Acquire), next_gain.to_bits());
+            assert_eq!(*shared.current_track_rg.lock(), Some(next_rg));
+            assert_eq!(shared.decode_eof.load(Ordering::Acquire), next_eof);
+            assert!(shared.playing.load(Ordering::Acquire));
+            assert!(!shared.ended_emitted.load(Ordering::Acquire));
+            assert!(matches!(fixture.events.try_recv().unwrap(), AudioInternalEvent::GaplessTransition {
+                from_epoch, to_epoch, duration_ms: 12_345,
+            } if from_epoch == spec.for_epoch && to_epoch == spec.next_epoch));
+
+            let mut next_frames = [f32::NAN; 4];
+            render.render_stereo_f32(&mut next_frames, shared, &engine.event_tx);
+            let gain_1 = 1.0 + (next_gain - 1.0) * 0.015;
+            let gain_2 = gain_1 + (next_gain - gain_1) * 0.015;
+            assert_eq!(next_frames, [0.25 * gain_1, -0.25 * gain_1, 0.25 * gain_2, -0.25 * gain_2]);
+            assert!(next_frames[0] > 0.25 * next_gain, "gain must ramp rather than jump");
+            assert_eq!(shared.position_us.load(Ordering::Acquire), 41);
+            assert!(matches!(fixture.events.try_recv(), Err(tokio_mpsc::error::TryRecvError::Empty)), "handoff emits only once");
+        }
+    }
+
+    #[test]
+    fn gapless_handoff_splits_a_single_callback_at_the_exact_frame_boundary() {
+        let mut fixture = TestEngine::new();
+        let (spec, next_rg) = fixture.stage_gapless(2, 3, false);
+        let engine = &fixture.engine;
+        let shared = &engine.shared;
+        let mut render = StereoRenderState::new(48000);
+        render.gain_cur = 1.0;
+        let mut out = [f32::NAN; 8];
+        render.render_stereo_f32(&mut out, shared, &engine.event_tx);
+        let gain = compute_replay_gain_linear(ReplayGainMode::Track, Some(&next_rg), 0.0, false);
+        let gain_1 = 1.0 + (gain - 1.0) * 0.015;
+        let gain_2 = gain_1 + (gain - gain_1) * 0.015;
+        assert_eq!(&out[..4], &[0.25, -0.25, 0.25, -0.25]);
+        assert_eq!(&out[4..], &[0.25 * gain_1, -0.25 * gain_1, 0.25 * gain_2, -0.25 * gain_2]);
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() > 0.1));
+        assert_eq!(shared.position_us.load(Ordering::Acquire), 41, "only the two B frames advance B's clock");
+        assert_eq!(shared.load_epoch.load(Ordering::Acquire), spec.next_epoch);
+        assert_eq!(shared.duration_ms.load(Ordering::Acquire), 12_345);
+        assert_eq!(shared.rg_gain_bits.load(Ordering::Acquire), gain.to_bits());
+        assert_eq!(shared.gapless_countdown_frames.load(Ordering::Acquire), 0);
+        assert!(matches!(fixture.events.try_recv().unwrap(), AudioInternalEvent::GaplessTransition {
+            from_epoch, to_epoch, ..
+        } if from_epoch == spec.for_epoch && to_epoch == spec.next_epoch));
+        assert!(fixture.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn gapless_empty_boundary_transitions_before_queueing_the_first_next_frame() {
+        let mut fixture = TestEngine::new();
+        let (spec, next_rg) = fixture.stage_gapless(0, 2, false);
+        let engine = &fixture.engine;
+        assert_eq!(engine.shared.load_epoch.load(Ordering::Acquire), spec.next_epoch);
+        assert_eq!(engine.shared.position_us.load(Ordering::Acquire), 0);
+        assert_eq!(engine.shared.duration_ms.load(Ordering::Acquire), 12_345);
+        assert_eq!(engine.shared.gapless_countdown_frames.load(Ordering::Acquire), 0);
+        assert!(engine.shared.gapless_pending.lock().is_none());
+        let gain = compute_replay_gain_linear(ReplayGainMode::Track, Some(&next_rg), 0.0, false);
+        assert_eq!(engine.shared.rg_gain_bits.load(Ordering::Acquire), gain.to_bits());
+        assert!(matches!(fixture.events.try_recv().unwrap(), AudioInternalEvent::GaplessTransition {
+            from_epoch, to_epoch, ..
+        } if from_epoch == spec.for_epoch && to_epoch == spec.next_epoch));
+        let mut render = StereoRenderState::new(48000);
+        render.gain_cur = gain;
+        let mut out = [f32::NAN; 2];
+        render.render_stereo_f32(&mut out, &engine.shared, &engine.event_tx);
+        assert_eq!(out, [0.25 * gain, -0.25 * gain]);
+        assert_eq!(engine.shared.position_us.load(Ordering::Acquire), 20);
+        assert!(fixture.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn gapless_countdown_does_not_advance_without_consuming_pcm() {
+        let mut fixture = TestEngine::new();
+        let (spec, _) = fixture.stage_gapless(3, 2, false);
+        let engine = &fixture.engine;
+        let mut render = StereoRenderState::new(48000);
+        let mut out = [f32::NAN; 8];
+        // A busy consumer must produce silence without waiting or advancing the boundary.
+        let consumer = engine.shared.cons_pcm.lock();
+        render.render_stereo_f32(&mut out, &engine.shared, &engine.event_tx);
+        drop(consumer);
+        assert_eq!(out, [0.0; 8]);
+        assert_eq!(engine.shared.gapless_countdown_frames.load(Ordering::Acquire), 3);
+        assert_eq!(engine.shared.position_us.load(Ordering::Acquire), 9_000_000);
+        assert_eq!(engine.shared.load_epoch.load(Ordering::Acquire), spec.for_epoch);
+        engine.shared.playing.store(false, Ordering::Release);
+        render.render_stereo_f32(&mut out, &engine.shared, &engine.event_tx);
+        assert_eq!(engine.shared.gapless_countdown_frames.load(Ordering::Acquire), 3);
+        assert!(fixture.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn gapless_renderer_does_not_lock_pending_before_the_boundary() {
+        let mut fixture = TestEngine::new();
+        fixture.stage_gapless(3, 2, false);
+        let engine = &fixture.engine;
+        let pending = engine.shared.gapless_pending.lock();
+        let (done_tx, done_rx) = std_mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut render = StereoRenderState::new(48000);
+                let mut out = [0.0; 2];
+                render.render_stereo_f32(&mut out, &engine.shared, &engine.event_tx);
+                let _ = done_tx.send(out);
+            });
+            let result = done_rx.recv_timeout(Duration::from_secs(2));
+            drop(pending); // Always unlock before joining, including on regression.
+            let out = result.expect("pre-boundary callback must not wait for gapless_pending");
+            assert!(out[0] > 0.0 && out[1] < 0.0);
+        });
+        assert_eq!(engine.shared.gapless_countdown_frames.load(Ordering::Acquire), 2);
+        assert!(fixture.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn clear_next_cancels_pending_handoff_and_retains_only_unplayed_current_pcm() {
+        let mut fixture = TestEngine::new();
+        let (spec, _) = fixture.stage_gapless(5, 3, true);
+        let engine = &fixture.engine;
+        let shared = &engine.shared;
+        let mut render = StereoRenderState::new(48000);
+        render.gain_cur = 1.0;
+        render.render_stereo_f32(&mut [0.0; 4], shared, &engine.event_tx);
+        assert_eq!(shared.gapless_countdown_frames.load(Ordering::Acquire), 3);
+        let position = shared.position_us.load(Ordering::Acquire);
+        engine.clear_next();
+        assert_eq!(shared.gapless_countdown_frames.load(Ordering::Acquire), 0);
+        assert!(shared.gapless_pending.lock().is_none());
+        assert_eq!(shared.next_preload_epoch.load(Ordering::Acquire), 0);
+        assert_eq!(shared.load_epoch.load(Ordering::Acquire), spec.for_epoch);
+        assert_eq!(shared.decode_epoch.load(Ordering::Acquire), spec.for_epoch);
+        assert_eq!(shared.position_us.load(Ordering::Acquire), position);
+        assert_eq!(shared.duration_ms.load(Ordering::Acquire), 20_000);
+        assert_eq!(shared.rg_gain_bits.load(Ordering::Acquire), 1.0_f32.to_bits());
+        assert!(shared.decode_eof.load(Ordering::Acquire));
+        assert!(!shared.next_decode_eof.load(Ordering::Acquire));
+        assert_eq!(engine.prod_pcm.lock().as_ref().unwrap().occupied_len(), 6);
+        push_pcm_blocking_inner(engine, &fixture.rx, spec.next_epoch, &AtomicBool::new(false), &[0.75; 4], false);
+        assert_eq!(engine.prod_pcm.lock().as_ref().unwrap().occupied_len(), 6, "cancelled B cannot enqueue more PCM");
+        assert!(matches!(fixture.rx.try_iter().last(), Some(DecodeCmd::ClearNext)));
+        let mut remaining = [f32::NAN; 6];
+        render.render_stereo_f32(&mut remaining, shared, &engine.event_tx);
+        assert_eq!(remaining, [0.25, -0.25, 0.25, -0.25, 0.25, -0.25]);
+        assert_eq!(engine.prod_pcm.lock().as_ref().unwrap().occupied_len(), 0);
+        render.render_stereo_f32(&mut [0.0; 2], shared, &engine.event_tx);
+        assert!(matches!(fixture.events.try_recv().unwrap(), AudioInternalEvent::Ended { epoch } if epoch == spec.for_epoch));
+        assert!(fixture.events.try_recv().is_err(), "cancelled handoff must never emit GaplessTransition");
+    }
+
+    fn test_seek_decoder() -> ActiveDecoder {
+        let frames = 8192_u32;
+        let data_len = frames * 2 * 2;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&2_u16.to_le_bytes());
+        bytes.extend_from_slice(&48000_u32.to_le_bytes());
+        bytes.extend_from_slice(&(48000_u32 * 4).to_le_bytes());
+        bytes.extend_from_slice(&4_u16.to_le_bytes());
+        bytes.extend_from_slice(&16_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for _ in 0..frames * 2 {
+            bytes.extend_from_slice(&8192_i16.to_le_bytes());
+        }
+        try_open_symphonia_primed(Box::new(std::io::Cursor::new(bytes)), Some("wav"), &AtomicBool::new(false))
+            .expect("in-memory PCM WAV must decode").decoder
+    }
+
+    #[test]
+    fn active_seek_prebuffers_using_decode_epoch_not_the_audible_epoch() {
+        let fixture = TestEngine::new();
+        let engine = &fixture.engine;
+        engine.shared.decode_epoch.store(1, Ordering::Release);
+        engine.shared.seeking.store(true, Ordering::Release);
+        let mut active = test_seek_decoder();
+        let mut pipeline = DspPipeline::new(48000, 48000);
+        let mut stereo = Vec::new();
+        let mut decode_done = true;
+        apply_active_seek(engine, &fixture.rx, 1, &AtomicBool::new(false), &mut active, 0.0, &mut pipeline, &mut stereo, &mut decode_done);
+        assert!(engine.prod_pcm.lock().as_ref().unwrap().occupied_len() >= 6000 * 2);
+        assert!(!engine.shared.seeking.load(Ordering::Acquire));
+        assert_eq!(engine.shared.load_epoch.load(Ordering::Acquire), 0);
+        assert_eq!(engine.shared.decode_epoch.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn active_seek_ignores_a_stale_decoding_epoch_without_mutating_playback() {
+        let mut fixture = TestEngine::new();
+        let engine = &fixture.engine;
+        engine.shared.decode_epoch.store(1, Ordering::Release);
+        engine.shared.seeking.store(true, Ordering::Release);
+        engine.shared.position_us.store(123_456, Ordering::Release);
+        engine.prod_pcm.lock().as_mut().unwrap().push_slice(&[0.5; 8]);
+        let mut active = test_seek_decoder();
+        let mut pipeline = DspPipeline::new(48000, 48000);
+        let mut stereo = Vec::new();
+        let mut decode_done = true;
+        apply_active_seek(engine, &fixture.rx, 0, &AtomicBool::new(false), &mut active, 0.0, &mut pipeline, &mut stereo, &mut decode_done);
+        assert_eq!(engine.prod_pcm.lock().as_ref().unwrap().occupied_len(), 8);
+        assert_eq!(engine.shared.position_us.load(Ordering::Acquire), 123_456);
+        assert!(engine.shared.seeking.load(Ordering::Acquire));
+        assert!(decode_done);
+        assert!(fixture.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn rebuilt_stream_activates_during_active_seek_but_only_prepares_when_paused() {
+        // Active seek: playback intent remains true, regardless of seeking state.
+        assert!(should_activate_rebuilt_stream(true, false, true));
+        assert!(should_activate_rebuilt_stream(true, true, true));
+        assert!(!should_activate_rebuilt_stream(false, true, false));
+        assert!(!should_activate_rebuilt_stream(false, false, false));
+        assert!(should_activate_rebuilt_stream(false, true, true));
+    }
+
+    #[test]
+    fn dsp_sync_updates_hardware_rate_before_seek_prebuffering() {
+        let fixture = TestEngine::new();
+        let engine = &fixture.engine;
+        let mut pipeline = DspPipeline::new(48000, 48000);
+        pipeline.sync_params(engine);
+        assert_eq!(pipeline.out_sr, 48000);
+
+        engine.shared.out_sample_rate.store(96000, Ordering::Release);
+        engine.shared.dsp_dirty.fetch_add(1, Ordering::Release);
+        pipeline.sync_params(engine);
+        pipeline.reset();
+        assert_eq!(pipeline.out_sr, 96000);
+        assert_eq!(pipeline.last_dsp_ver, 1);
+
+        let mut input = vec![0.25; 4800 * 2];
+        let mut output = pipeline.process_chunk(&mut input);
+        output.extend(pipeline.resampler.process_interleaved(&[], true));
+        assert!(output.iter().all(|sample| sample.is_finite()));
+        assert!((9200..10000).contains(&(output.len() / 2)));
+    }
+
+    #[test]
+    fn seek_safe_tail_flush_enqueues_pcm_while_seeking() {
+        let fixture = TestEngine::new();
+        let engine = &fixture.engine;
+        engine.shared.seeking.store(true, Ordering::Release);
+        engine.shared.out_sample_rate.store(44100, Ordering::Release);
+        let cancel = AtomicBool::new(false);
+
+        for abort_on_seeking in [true, false] {
+            let mut pipeline = DspPipeline::new(48000, 44100);
+            pipeline.sync_params(engine);
+            // Less than a resampler block: all output is deferred until the tail flush.
+            assert!(pipeline.process_chunk(&mut [0.25; 64]).is_empty());
+            flush_dsp_tail_pipeline(
+                engine,
+                &fixture.rx,
+                0,
+                &cancel,
+                &mut pipeline,
+                abort_on_seeking,
+            );
+            let occupied = engine.prod_pcm.lock().as_ref().unwrap().occupied_len();
+            if abort_on_seeking {
+                assert_eq!(occupied, 0);
+            } else {
+                assert!(occupied > 0);
+                let mut pcm = vec![0.0; occupied];
+                assert_eq!(
+                    engine
+                        .shared
+                        .cons_pcm
+                        .lock()
+                        .as_mut()
+                        .unwrap()
+                        .pop_slice(&mut pcm),
+                    occupied
+                );
+                assert!(pcm.iter().all(|sample| sample.is_finite()));
+                assert!(pcm.iter().any(|sample| sample.abs() > 0.01));
+            }
+        }
+        assert!(engine.shared.seeking.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn seek_safe_enqueue_still_aborts_on_cancellation_or_epoch_change() {
+        let fixture = TestEngine::new();
+        let engine = &fixture.engine;
+        engine.shared.seeking.store(true, Ordering::Release);
+        let cancel = AtomicBool::new(true);
+        push_pcm_blocking_inner(engine, &fixture.rx, 0, &cancel, &[0.25; 8], false);
+        assert_eq!(engine.prod_pcm.lock().as_ref().unwrap().occupied_len(), 0);
+
+        cancel.store(false, Ordering::Relaxed);
+        engine.shared.decode_epoch.store(1, Ordering::Release);
+        push_pcm_blocking_inner(engine, &fixture.rx, 0, &cancel, &[0.25; 8], false);
+        assert_eq!(engine.prod_pcm.lock().as_ref().unwrap().occupied_len(), 0);
+    }
+
+    #[test]
+    fn seek_safe_enqueue_returns_when_full_and_preserves_control_commands() {
+        let fixture = TestEngine::new();
+        let engine = &fixture.engine;
+        engine.shared.seeking.store(true, Ordering::Release);
+        let cancel = AtomicBool::new(false);
+        {
+            let mut guard = engine.prod_pcm.lock();
+            let prod = guard.as_mut().unwrap();
+            let vacant = prod.vacant_len();
+            assert_eq!(prod.push_slice(&vec![0.25; vacant]), vacant);
+        }
+        for cmd in [
+            DecodeCmd::Seek { epoch: 1, sec: 2.0 },
+            DecodeCmd::Stop { epoch: 0 },
+            DecodeCmd::Load {
+                epoch: 1,
+                src: String::new(),
+                proxy: None,
+                headers: None,
+                auto_play: false,
+                cancel: Arc::new(AtomicBool::new(false)),
+                cancel_notify: Arc::new(Notify::new()),
+            },
+            DecodeCmd::Shutdown,
+        ] {
+            let expected = std::mem::discriminant(&cmd);
+            engine.decode_tx.send(cmd).unwrap();
+            push_pcm_blocking_inner(engine, &fixture.rx, 0, &cancel, &[0.5; 8], false);
+            let pending = fixture
+                .rx
+                .try_recv()
+                .expect("control command must be preserved");
+            assert_eq!(std::mem::discriminant(&pending), expected);
+        }
+        // Seeking prevents draining even with logical playback; neither state may hang.
+        for playing in [false, true] {
+            engine.shared.playing.store(playing, Ordering::Release);
+            push_pcm_blocking_inner(engine, &fixture.rx, 0, &cancel, &[0.5; 8], false);
+        }
+    }
+
+    #[test]
+    fn stream_rebuild_attempts_immediately_then_backs_off_for_500ms() {
+        let first = Instant::now();
+        assert!(stream_rebuild_due(None, first));
+        assert!(!stream_rebuild_due(Some(first), first));
+        assert!(!stream_rebuild_due(Some(first), first + Duration::from_millis(499)));
+        assert!(stream_rebuild_due(Some(first), first + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn stream_rebuild_backoff_restarts_after_each_retry() {
+        let first = Instant::now();
+        let retry = first + Duration::from_millis(512);
+        assert!(stream_rebuild_due(Some(first), retry));
+        assert!(!stream_rebuild_due(Some(retry), retry + Duration::from_millis(499)));
+        assert!(stream_rebuild_due(Some(retry), retry + Duration::from_millis(500)));
+    }
 
     #[test]
     fn perceptual_volume_curve_endpoints_and_midpoint() {

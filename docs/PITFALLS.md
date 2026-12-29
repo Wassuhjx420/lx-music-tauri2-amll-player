@@ -54,7 +54,8 @@ Read the relevant section before modifying any of these areas to avoid reintrodu
 5. **Known skipped Rust test**: Always run `cargo test --manifest-path src-tauri/Cargo.toml -- --skip rsa_spki_and_dev_user_apis_load_in_quickjs`.
 6. **Rust `serde_json` key-reordering breaks signed JSON bodies**: `serde_json = "1"` (without `preserve_order`) uses `BTreeMap` and re-sorts object keys alphabetically. Any SDK that signs `JSON.stringify(data)` (e.g., QQ Music `zzcSign` in `tx/utils/index.js`) MUST pass the exact pre-stringified `body` string with `Content-Type: application/json; charset=utf-8` to `http_bridge`, otherwise the remote API rejects with `code: 2000`.
 7. **Music SDK comment pagination traps**: QQ Music `music.globalComment.CommentRead.GetNewCommentList` (`PicEnable: 1`) requires `LastCommentSeqNo` cursor pagination (not `PageNum` alone); NetEase `/weapi/comment/resource/comments/get` rejects `offset >= 200` with `code: 400` — use `cursor: 0, orderType: 0` to jump directly to the last page (earliest comments).
-8. **Release NSIS build (only when user explicitly asks)**:
+8. **Gapless epoch separation & frontend seek guard**: In `src-tauri/src/audio/engine.rs`, `decode_epoch` advances ahead of audible `load_epoch` during gapless pre-decode; the CPAL/WASAPI render callback uses a lock-free `AtomicU64` frame countdown (`gapless_countdown_frames`) and only touches `gapless_pending` at the boundary frame. On the frontend, `applyGaplessTransition` sets `isGaplessTransitioning()` around `setPlayMusicInfo` so `usePlayProgress.ts`'s `musicToggled` handler skips `setCurrentTime`/`handlePause`, and `lib.rs` calls `audio.clear_next()` when destroying the main window to tray mode.
+9. **Release NSIS build (only when user explicitly asks)**:
    ```powershell
    $env:TEMP = "F:\DevCache\tmp"; $env:TMP = "F:\DevCache\tmp"
    $env:HTTP_PROXY = "http://127.0.0.1:7890"; $env:HTTPS_PROXY = "http://127.0.0.1:7890"

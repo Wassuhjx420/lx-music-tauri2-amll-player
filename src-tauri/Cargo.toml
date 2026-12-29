@@ -1,6 +1,6 @@
 [package]
 name = "lx-music-tauri2-amll-player"
-version = "2.1.0"
+version = "2.2.0"
 description = "LX Music Tauri 2 + Rust Backend"
 authors = ["lyswhut", "lx-music-tauri2-amll-player"]
 edition = "2021"
@@ -50,6 +50,7 @@ souvlaki = "0.9"
 cpal = "0.18"
 symphonia = { version = "0.5.5", default-features = false, features = ["all", "opt-simd"] }
 lofty = "0.22"
+notify = "8"
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"

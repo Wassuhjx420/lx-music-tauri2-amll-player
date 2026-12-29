@@ -129,12 +129,90 @@
           @update:model-value="handleUpdateWasapiExclusive"
         />
       </SettingRow>
+      <SettingRow
+        id="play_gapless"
+        label="无缝播放（Gapless Playback）"
+        description="自动预解码下一首曲目并在音轨边界零间隙无缝衔接"
+      >
+        <base-switch
+          id="setting_player_gaplessPlayback"
+          :model-value="appSetting['player.gaplessPlayback']"
+          @update:model-value="updateSetting({ 'player.gaplessPlayback': $event })"
+        />
+      </SettingRow>
+      <SettingRow
+        id="play_replay_gain"
+        label="ReplayGain 响度均衡"
+        description="读取音频 ReplayGain / R128 标签自动平衡曲目响度，内置 0.98 软限幅防削波"
+      >
+        <base-segmented
+          :model-value="appSetting['player.replayGainMode']"
+          :list="replayGainModeOptions"
+          @update:model-value="updateSetting({ 'player.replayGainMode': $event })"
+        />
+      </SettingRow>
+      <SettingRow v-if="appSetting['player.replayGainMode'] !== 'off'" label="ReplayGain 预增益">
+        <base-segmented
+          :model-value="appSetting['player.replayGainPreAmp']"
+          :list="replayGainPreAmpOptions"
+          @update:model-value="updateSetting({ 'player.replayGainPreAmp': $event })"
+        />
+      </SettingRow>
+    </SettingSection>
+
+    <SettingSection
+      v-if="hasTauri"
+      id="play_local_watch_dirs"
+      title="本地音乐监控目录"
+      description="自动同步目录中的新增、修改与删除，包含子目录"
+    >
+      <SettingRow label="目标歌单">
+        <base-selection
+          v-model="watchTargetListId"
+          :class="$style.watchListSelect"
+          :list="watchTargetOptions"
+          item-key="id"
+          item-name="name"
+          :disabled="watchBusy"
+        />
+        <base-btn min variant="primary" :disabled="watchBusy" @click="handleAddWatchDir">
+          {{ watchAction === 'add' ? '正在添加…' : '添加监控目录' }}
+        </base-btn>
+      </SettingRow>
+      <SettingRow v-if="watchLoadError" label="无法加载监控目录" description="请稍后重试，或检查本地目录监控服务是否可用">
+        <base-btn min :disabled="watchBusy" @click="refreshWatchedDirs">重试</base-btn>
+      </SettingRow>
+      <SettingRow
+        v-else-if="!watchedDirs.length"
+        :label="watchLoading ? '正在加载监控目录…' : '尚未添加监控目录'"
+        description="选择目标歌单后，添加需要自动同步的音乐文件夹"
+      />
+      <SettingRow
+        v-for="dir in watchedDirs"
+        :key="dir.dirPath"
+        :description="`${dir.trackCount} 首 · ${getWatchListName(dir.listId)}`"
+      >
+        <template #label>
+          <span :class="$style.watchPath" :title="dir.dirPath">{{ dir.dirPath }}</span>
+        </template>
+        <base-btn min :disabled="watchBusy" @click="handleRescanWatchDir(dir)">
+          {{ watchAction === 'rescan' && watchActionPath === dir.dirPath ? '扫描中…' : '立即增量扫描' }}
+        </base-btn>
+        <base-btn min variant="ghost" :disabled="watchBusy" @click="handleRemoveWatchDir(dir)">
+          {{ watchAction === 'remove' && watchActionPath === dir.dirPath ? '移除中…' : '移除' }}
+        </base-btn>
+      </SettingRow>
     </SettingSection>
   </div>
 </template>
 
 <script>
-import { ref, onBeforeUnmount, watch } from '@common/utils/vueTools'
+import { computed, ref, onBeforeUnmount, watch } from '@common/utils/vueTools'
+import { LIST_IDS } from '@common/constants'
+import { listen } from '@tauri-apps/api/event'
+import { addLocalWatchDir, listLocalWatchDirs, removeLocalWatchDir, rescanLocalWatchDir } from '@renderer/core/useApp/useLocalWatcher'
+import { userLists } from '@renderer/store/list/state'
+import { showSelectDialog } from '@renderer/utils/ipc'
 import { hasInitedAdvancedAudioFeatures, listAudioDevices, onAudioDeviceChanged, setMediaDeviceId, setWasapiExclusive } from '@renderer/plugins/player'
 import { showToast } from '@renderer/utils/toast'
 import { dialog } from '@renderer/plugins/Dialog'
@@ -155,8 +233,112 @@ export default {
   setup() {
     const t = useI18n()
     const playQualityList = [...TRY_QUALITYS_LIST, '128k'].reverse()
+    const replayGainModeOptions = [
+      { id: 'off', label: '关闭' },
+      { id: 'track', label: '单曲' },
+      { id: 'album', label: '专辑' },
+    ]
+    const replayGainPreAmpOptions = [-6, -3, 0, 3, 6].map(value => ({
+      id: value,
+      label: `${value > 0 ? '+' : ''}${value} dB`,
+    }))
 
     const hasTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+    const watchedDirs = ref([])
+    const watchTargetListId = ref(LIST_IDS.DEFAULT)
+    const watchTargetOptions = computed(() => [
+      { id: LIST_IDS.DEFAULT, name: '默认列表' },
+      ...userLists.map(list => ({ id: list.id, name: list.name })),
+    ])
+    watch(watchTargetOptions, lists => {
+      if (!lists.some(list => list.id === watchTargetListId.value)) watchTargetListId.value = LIST_IDS.DEFAULT
+    })
+    const getWatchListName = listId => {
+      if (listId === LIST_IDS.LOVE) return t('list__name_love')
+      return watchTargetOptions.value.find(list => list.id === listId)?.name ?? '歌单已删除'
+    }
+
+    const watchLoading = ref(false)
+    const watchLoadError = ref(false)
+    const watchAction = ref('')
+    const watchActionPath = ref('')
+    const watchBusy = computed(() => watchLoading.value || Boolean(watchAction.value))
+    let watchDisposed = false
+    let offWatchChanges = null
+    const refreshWatchedDirs = async() => {
+      if (!hasTauri || watchDisposed) return
+      watchLoading.value = true
+      watchLoadError.value = false
+      try {
+        const dirs = await listLocalWatchDirs()
+        if (!watchDisposed) watchedDirs.value = dirs
+      } catch (error) {
+        console.error('[SettingPlay] Failed to load watched directories:', error)
+        if (!watchDisposed) watchLoadError.value = true
+      } finally {
+        if (!watchDisposed) watchLoading.value = false
+      }
+    }
+    const runWatchAction = async(action, dirPath, task) => {
+      if (!hasTauri || watchDisposed || watchBusy.value) return
+      watchAction.value = action
+      watchActionPath.value = dirPath
+      try {
+        await task()
+      } catch (error) {
+        console.error('[SettingPlay] Local directory action failed:', error)
+        showToast({ add: '添加监控目录失败', rescan: '增量扫描失败', remove: '移除监控目录失败' }[action], 3000)
+      } finally {
+        watchAction.value = ''
+        watchActionPath.value = ''
+      }
+    }
+    const handleAddWatchDir = async() => runWatchAction('add', '', async() => {
+      const listId = watchTargetListId.value
+      const { canceled, filePaths } = await showSelectDialog({ properties: ['openDirectory'] })
+      if (canceled || !filePaths.length || watchDisposed) return
+      if (!watchTargetOptions.value.some(list => list.id === listId)) {
+        showToast('目标歌单已不存在，请重新选择', 2500)
+        return
+      }
+      const diff = await addLocalWatchDir(filePaths[0], listId)
+      if (!diff) return
+      showToast(`已添加监控目录：新增 ${diff.added.length} 首，共 ${diff.totalIndexed} 首`, 3000)
+      await refreshWatchedDirs()
+    })
+    const handleRescanWatchDir = async(dir) => runWatchAction('rescan', dir.dirPath, async() => {
+      const diff = await rescanLocalWatchDir(dir.dirPath)
+      if (!diff) return
+      showToast(`增量扫描完成：新增 ${diff.added.length} 首，更新 ${diff.updated.length} 首，移除 ${diff.removedPaths.length} 首`, 3000)
+      await refreshWatchedDirs()
+    })
+    const handleRemoveWatchDir = async(dir) => runWatchAction('remove', dir.dirPath, async() => {
+      await removeLocalWatchDir(dir.dirPath)
+      showToast('已移除监控目录')
+      await refreshWatchedDirs()
+    })
+
+    if (hasTauri) {
+      void listen('local_library_changed', ({ payload }) => {
+        if (watchDisposed) return
+        for (const dir of watchedDirs.value) {
+          if (dir.dirPath !== payload.dirPath) continue
+          dir.trackCount = payload.totalIndexed
+          break
+        }
+      }).then(off => {
+        if (watchDisposed) off()
+        else offWatchChanges = off
+      }).catch(error => {
+        console.error('[SettingPlay] Failed to listen for directory changes:', error)
+      })
+      void refreshWatchedDirs()
+    }
+    onBeforeUnmount(() => {
+      watchDisposed = true
+      if (offWatchChanges) offWatchChanges()
+    })
+
     const mediaDevices = ref([])
     const getMediaDevice = async() => {
       if (hasTauri) {
@@ -268,8 +450,38 @@ export default {
       handleUpdateMaxOutputChannelCount,
       handleUpdateWasapiExclusive,
       playQualityList,
+      replayGainModeOptions,
+      replayGainPreAmpOptions,
+      watchedDirs,
+      watchTargetListId,
+      watchTargetOptions,
+      getWatchListName,
+      watchLoading,
+      watchLoadError,
+      watchAction,
+      watchActionPath,
+      watchBusy,
+      refreshWatchedDirs,
+      handleAddWatchDir,
+      handleRescanWatchDir,
+      handleRemoveWatchDir,
       isMac,
     }
   },
 }
 </script>
+
+<style lang="less" module>
+.watchListSelect {
+  --selection-width: 180px;
+  max-width: 100%;
+}
+
+.watchPath {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+</style>

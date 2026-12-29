@@ -62,12 +62,12 @@ const handleToggleTag = (id) => {
   })
   handleHide()
 }
-watch(() => props.source, async(source) => {
-  if (!source) return
-  // const source = (await getLeaderboardSetting()).source as LX.OnlineSource
-  let tagInfo = tags[source]
-  // console.log(await getTags(source))
-  if (tagInfo == null) setTags(tagInfo = await getTags(source), source)
+watch(() => props.source, async() => {
+  const requestSource = props.source
+  if (!requestSource) return
+  let tagInfo = tags[requestSource]
+  if (tagInfo == null) setTags(tagInfo = await getTags(requestSource), requestSource)
+  if (props.source !== requestSource) return
 
   list.splice(0, list.length, ...[{ name: window.i18n.t('songlist__tag_info_hot_tag'), list: [...tagInfo.hotTag] }, ...tagInfo.tags])
 }, {
@@ -102,7 +102,7 @@ const setTagPopupWidth = () => {
   }, 50)
 }
 
-const dom_btn = ref<HTMLElement | null>(null)
+const dom_btn = ref(null)
 const popupVisible = ref(false)
 const handleShow = () => popupVisible.value = !popupVisible.value
 const handleHide = (evt) => {

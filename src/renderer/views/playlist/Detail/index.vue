@@ -322,6 +322,7 @@ const artistStats = computed<{ uniqueCount: number, top: TopArtist[] }>(() => {
 const uniqueArtistCount = computed(() => artistStats.value.uniqueCount)
 const topArtists = computed(() => artistStats.value.top)
 
+let isUnmounted = false
 let loadToken = 0
 const loadTracks = async() => {
   const id = playlistId.value
@@ -350,6 +351,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   window.app_event.off('myListUpdate', handleMyListUpdate)
 })
 
@@ -408,6 +410,7 @@ const handleSyncSource = () => {
 const handleDeletePlaylist = async() => {
   const pl = playlist.value
   if (!pl) return
+  const deletingListId = playlistId.value
   const confirmed = await dialog.confirm({
     message: isCollected.value ? `确定取消收藏歌单「${pl.name}」吗？` : `确定删除歌单「${pl.name}」及其内曲目吗？`,
     cancelButtonText: '取消',
@@ -415,7 +418,9 @@ const handleDeletePlaylist = async() => {
   })
   if (!confirmed) return
   await removeUserList([pl.id])
-  void router.replace({ path: '/list', query: { tab: 'playlists' } })
+  if (!isUnmounted && playlistId.value === deletingListId) {
+    void router.replace({ path: '/list', query: { tab: 'playlists' } })
+  }
 }
 </script>
 

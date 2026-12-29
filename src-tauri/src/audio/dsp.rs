@@ -14,6 +14,71 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayGainMode {
+    Off,
+    Track,
+    Album,
+}
+
+impl ReplayGainMode {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "track" => Self::Track,
+            "album" => Self::Album,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Computes tag-based loudness normalization without modifying the decoded PCM.
+/// Missing/invalid gain tags intentionally bypass both normalization and preamp.
+pub fn compute_replay_gain_linear(
+    mode: ReplayGainMode,
+    info: Option<&crate::local_meta::ReplayGainInfo>,
+    pre_amp_db: f32,
+    prevent_clipping: bool,
+) -> f32 {
+    let Some(info) = info else {
+        return 1.0;
+    };
+    let (gain_db, peak) = match mode {
+        ReplayGainMode::Off => return 1.0,
+        ReplayGainMode::Track => (info.track_gain_db.or(info.album_gain_db), info.track_peak.or(info.album_peak)),
+        ReplayGainMode::Album => (info.album_gain_db.or(info.track_gain_db), info.album_peak.or(info.track_peak)),
+    };
+    let Some(gain_db) = gain_db.filter(|g| g.is_finite()) else {
+        return 1.0;
+    };
+    let pre_amp_db = if pre_amp_db.is_nan() { 0.0 } else { pre_amp_db.clamp(-12.0, 12.0) };
+    let db = (gain_db + pre_amp_db).clamp(-24.0, 24.0);
+    let mut lin = 10.0_f32.powf(db / 20.0);
+    if prevent_clipping {
+        if let Some(p) = peak.filter(|p| p.is_finite() && *p > 0.0) {
+            if lin * p > 1.0 {
+                lin = (1.0 / p).min(lin);
+            }
+        }
+    }
+    lin
+}
+
+/// Unity-slope tanh knee above -0.175 dBFS; transparent below it.
+#[inline]
+pub fn soft_limit_sample(x: f32) -> f32 {
+    const KNEE: f32 = 0.98;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    if !x.is_finite() {
+        return 0.0;
+    }
+    if x.abs() <= KNEE {
+        return x;
+    }
+    let limited = KNEE + HEADROOM * ((x.abs() - KNEE) / HEADROOM).tanh();
+    // tanh rounds to 1 for large inputs; keep the f32 result below full scale.
+    limited.min(f32::from_bits(1.0_f32.to_bits() - 1)).copysign(x)
+}
+
 pub const EQ_FREQS: [f32; 10] = [
     31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
 ];
@@ -678,7 +743,7 @@ impl WsolaTimeScaler {
 
     pub fn set_speed(&mut self, speed: f64) {
         self.speed_factor = if speed.is_finite() {
-            speed.clamp(0.35, 3.0)
+            speed.clamp(0.25, 4.0)
         } else {
             1.0
         };
@@ -959,6 +1024,97 @@ impl ResampleStage {
 mod tests {
     use super::*;
 
+    fn assert_gain(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 1e-5, "actual={actual}, expected={expected}");
+    }
+
+    #[test]
+    fn replay_gain_modes_parse_case_insensitively_and_unknown_is_off() {
+        for (text, mode) in [(" track ", ReplayGainMode::Track), ("ALBUM", ReplayGainMode::Album), ("Off", ReplayGainMode::Off), ("", ReplayGainMode::Off), ("invalid", ReplayGainMode::Off)] {
+            assert_eq!(ReplayGainMode::parse(text), mode);
+        }
+    }
+
+    #[test]
+    fn replay_gain_modes_select_gains_and_peaks_with_fallback() {
+        use crate::local_meta::ReplayGainInfo;
+        let info = ReplayGainInfo { track_gain_db: Some(6.0), track_peak: Some(0.8), album_gain_db: Some(-6.0), album_peak: Some(0.9) };
+        assert_eq!(compute_replay_gain_linear(ReplayGainMode::Off, Some(&info), 12.0, true), 1.0);
+        assert_eq!(compute_replay_gain_linear(ReplayGainMode::Track, None, 12.0, true), 1.0);
+        assert_gain(compute_replay_gain_linear(ReplayGainMode::Track, Some(&info), 0.0, false), 10.0_f32.powf(6.0 / 20.0));
+        assert_gain(compute_replay_gain_linear(ReplayGainMode::Album, Some(&info), 0.0, false), 10.0_f32.powf(-6.0 / 20.0));
+        let track_only = ReplayGainInfo { album_gain_db: None, album_peak: None, ..info.clone() };
+        let album_only = ReplayGainInfo { track_gain_db: None, track_peak: None, ..info };
+        assert_gain(compute_replay_gain_linear(ReplayGainMode::Album, Some(&track_only), 0.0, true), 1.25);
+        assert_gain(compute_replay_gain_linear(ReplayGainMode::Track, Some(&album_only), 0.0, true), 10.0_f32.powf(-6.0 / 20.0));
+        let mixed = ReplayGainInfo { track_gain_db: Some(6.0), album_peak: Some(2.0), ..ReplayGainInfo::default() };
+        assert_gain(compute_replay_gain_linear(ReplayGainMode::Track, Some(&mixed), 0.0, true), 0.5);
+    }
+
+    #[test]
+    fn replay_gain_preamp_and_total_gain_are_bounded() {
+        use crate::local_meta::ReplayGainInfo;
+        for (gain, preamp, expected_db) in [(0.0, 6.0, 6.0), (-6.0, -6.0, -12.0), (0.0, 99.0, 12.0), (0.0, -99.0, -12.0), (20.0, 12.0, 24.0), (-20.0, -12.0, -24.0)] {
+            let info = ReplayGainInfo { track_gain_db: Some(gain), ..ReplayGainInfo::default() };
+            assert_gain(compute_replay_gain_linear(ReplayGainMode::Track, Some(&info), preamp, false), 10.0_f32.powf(expected_db / 20.0));
+        }
+    }
+
+    #[test]
+    fn replay_gain_clipping_prevention_never_increases_gain() {
+        use crate::local_meta::ReplayGainInfo;
+        for mode in [ReplayGainMode::Track, ReplayGainMode::Album] {
+            for (gain, peak, expected) in [(6.0, 1.0, 1.0), (0.0, 2.0, 0.5), (-6.0, 0.5, 10.0_f32.powf(-6.0 / 20.0)), (6.0, 0.25, 10.0_f32.powf(6.0 / 20.0))] {
+                let info = ReplayGainInfo { track_gain_db: Some(gain), track_peak: Some(peak), ..ReplayGainInfo::default() };
+                assert_gain(compute_replay_gain_linear(mode, Some(&info), 0.0, true), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn replay_gain_invalid_values_cannot_poison_audio() {
+        use crate::local_meta::ReplayGainInfo;
+        for gain in [None, Some(f32::NAN), Some(f32::INFINITY), Some(f32::NEG_INFINITY)] {
+            let info = ReplayGainInfo { track_gain_db: gain, ..ReplayGainInfo::default() };
+            assert_eq!(compute_replay_gain_linear(ReplayGainMode::Track, Some(&info), 6.0, true), 1.0);
+        }
+        let nonfinite_preferred = ReplayGainInfo { track_gain_db: Some(f32::NAN), album_gain_db: Some(6.0), ..ReplayGainInfo::default() };
+        assert_eq!(compute_replay_gain_linear(ReplayGainMode::Track, Some(&nonfinite_preferred), 0.0, false), 1.0);
+        for peak in [None, Some(f32::NAN), Some(f32::INFINITY), Some(f32::NEG_INFINITY), Some(0.0), Some(-1.0)] {
+            let info = ReplayGainInfo { track_gain_db: Some(6.0), track_peak: peak, ..ReplayGainInfo::default() };
+            assert_gain(compute_replay_gain_linear(ReplayGainMode::Track, Some(&info), f32::NAN, true), 10.0_f32.powf(6.0 / 20.0));
+            for preamp in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+                assert!(compute_replay_gain_linear(ReplayGainMode::Album, Some(&info), preamp, true).is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn soft_limiter_is_bit_exact_below_knee_and_rejects_non_finite() {
+        for x in [-0.98_f32, -0.5, -0.0, 0.0, f32::MIN_POSITIVE, 0.5, 0.98] {
+            assert_eq!(soft_limit_sample(x).to_bits(), x.to_bits());
+        }
+        for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(soft_limit_sample(x), 0.0);
+        }
+    }
+
+    #[test]
+    fn soft_limiter_knee_is_continuous_symmetric_monotonic_and_bounded() {
+        let epsilon = 0.00001;
+        let slope = (soft_limit_sample(0.98 + epsilon) - soft_limit_sample(0.98 - epsilon)) / (2.0 * epsilon);
+        assert!((slope - 1.0).abs() < 0.01, "slope={slope}");
+        assert!((soft_limit_sample(0.98 + epsilon) - 0.98).abs() < 2.0 * epsilon);
+        let mut prev = 0.98;
+        for x in [0.9801, 0.985, 0.99, 1.0, 1.01, 1.1, 2.0, 100.0, f32::MAX] {
+            let limited = soft_limit_sample(x);
+            assert!(limited >= prev && limited < 1.0);
+            assert!(limited <= x);
+            assert_eq!(soft_limit_sample(-x), -limited);
+            prev = limited;
+        }
+    }
+
     #[test]
     fn biquad_eq_modifies_signal_and_bypasses_when_flat() {
         let mut eq = BiquadEq::new(48000);
@@ -1002,6 +1158,51 @@ mod tests {
         let out = wsola.process_interleaved(&src, true);
         let out_frames = out.len() / 2;
         assert!(out_frames > 28000 && out_frames < 36000);
+    }
+
+    fn assert_wsola_boundary_speed(speed: f64) {
+        const SAMPLE_RATE: u32 = 8000;
+        const INPUT_FRAMES: usize = SAMPLE_RATE as usize * 4;
+        let input: Vec<f32> = (0..INPUT_FRAMES)
+            .flat_map(|i| {
+                let sample = (2.0 * PI * 220.0 * i as f32 / SAMPLE_RATE as f32).sin() * 0.3;
+                [sample, -sample]
+            })
+            .collect();
+
+        // Exercise both a single flush and packetized streaming with a final drain.
+        for chunk_frames in [INPUT_FRAMES, 257] {
+            let mut wsola = WsolaTimeScaler::new(SAMPLE_RATE);
+            wsola.set_speed(speed);
+            assert_eq!(wsola.speed_factor, speed);
+            let mut output = Vec::new();
+            for chunk in input.chunks(chunk_frames * 2) {
+                output.extend(wsola.process_interleaved(chunk, false));
+            }
+            output.extend(wsola.process_interleaved(&[], true));
+            assert_eq!(output.len() % 2, 0);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+            assert!(output.iter().any(|sample| sample.abs() > 0.01));
+
+            let output_frames = output.len() / 2;
+            let expected_frames = INPUT_FRAMES as f64 / speed;
+            let relative_error = (output_frames as f64 / expected_frames - 1.0).abs();
+            assert!(
+                relative_error < 0.05,
+                "speed={speed}, chunk_frames={chunk_frames}, output_frames={output_frames}, expected={expected_frames}"
+            );
+        }
+    }
+
+    #[test]
+    fn wsola_time_scaler_handles_maximum_rate_pitch_ratio() {
+        assert_wsola_boundary_speed(4.0);
+    }
+
+    #[test]
+    fn wsola_time_scaler_handles_minimum_rate_pitch_ratio() {
+        assert_wsola_boundary_speed(0.5 / 1.5);
+        assert_wsola_boundary_speed(0.333);
     }
 
     #[test]
@@ -1216,9 +1417,9 @@ mod tests {
         wsola.set_speed(f64::INFINITY);
         assert!(wsola.is_bypass());
         wsola.set_speed(0.0);
-        assert!((wsola.speed_factor - 0.35).abs() < 1e-9);
+        assert!((wsola.speed_factor - 0.25).abs() < 1e-9);
         wsola.set_speed(99.0);
-        assert!((wsola.speed_factor - 3.0).abs() < 1e-9);
+        assert!((wsola.speed_factor - 4.0).abs() < 1e-9);
         wsola.set_speed(f64::NAN);
         assert!(wsola.process_interleaved(&[], true).is_empty());
 

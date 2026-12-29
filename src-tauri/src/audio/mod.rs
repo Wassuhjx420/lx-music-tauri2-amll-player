@@ -27,6 +27,39 @@ pub async fn audio_load(
 }
 
 #[tauri::command]
+pub async fn audio_preload_next(
+    src: String,
+    proxy: Option<ProxyConfig>,
+    headers: Option<HashMap<String, String>>,
+    engine: State<'_, Arc<AudioEngine>>,
+    storage: State<'_, Arc<AppStorage>>,
+) -> Result<u64, String> {
+    let effective_proxy = proxy.or_else(|| storage.get_proxy_config());
+    Ok(engine.preload_next(src, effective_proxy, headers))
+}
+
+#[tauri::command]
+pub async fn audio_clear_next(engine: State<'_, Arc<AudioEngine>>) -> Result<(), String> {
+    engine.clear_next();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn audio_set_gapless(enabled: bool, engine: State<'_, Arc<AudioEngine>>) {
+    engine.set_gapless(enabled);
+}
+
+#[tauri::command]
+pub fn audio_set_replay_gain(
+    mode: String,
+    pre_amp_db: f32,
+    prevent_clipping: bool,
+    engine: State<'_, Arc<AudioEngine>>,
+) {
+    engine.set_replay_gain(mode, pre_amp_db, prevent_clipping);
+}
+
+#[tauri::command]
 pub async fn audio_play(engine: State<'_, Arc<AudioEngine>>) -> Result<(), String> {
     engine.play()
 }

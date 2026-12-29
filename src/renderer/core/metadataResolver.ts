@@ -256,9 +256,74 @@ const scoreAlbumCandidate = (
 }
 
 // --- Caches ---
-const trackResolveCache = new LruCache<string, LX.Music.MusicInfoOnline[]>(80)
-const artistResolveCache = new LruCache<string, ResolvedArtistTarget | null>(60)
-const albumResolveCache = new LruCache<string, ResolvedAlbumTarget | null>(60)
+const NEGATIVE_CACHE_TTL_MS = 3 * 60 * 1000
+
+interface CachedEntry<T> {
+  value: T
+  expiresAt: number | null
+}
+
+const trackResolveCache = new LruCache<string, CachedEntry<LX.Music.MusicInfoOnline[]>>(80)
+const artistResolveCache = new LruCache<string, CachedEntry<ResolvedArtistTarget | null>>(60)
+const albumResolveCache = new LruCache<string, CachedEntry<ResolvedAlbumTarget | null>>(60)
+
+const trackResolveInflight = new Map<string, Promise<LX.Music.MusicInfoOnline[]>>()
+const artistResolveInflight = new Map<string, Promise<ResolvedArtistTarget | null>>()
+const albumResolveInflight = new Map<string, Promise<ResolvedAlbumTarget | null>>()
+
+const getCachedValue = <T>(cache: LruCache<string, CachedEntry<T>>, key: string): T | undefined => {
+  const entry = cache.get(key)
+  if (!entry) return undefined
+  if (entry.expiresAt !== null && entry.expiresAt <= Date.now()) {
+    cache.delete(key)
+    return undefined
+  }
+  return entry.value
+}
+
+const setCachedValue = <T>(cache: LruCache<string, CachedEntry<T>>, key: string, value: T): void => {
+  const negative = value === null || (Array.isArray(value) && value.length === 0)
+  cache.set(key, { value, expiresAt: negative ? Date.now() + NEGATIVE_CACHE_TTL_MS : null })
+}
+
+const getOrStartResolution = async<T>(
+  inflight: Map<string, Promise<T>>,
+  key: string,
+  skipCache: boolean,
+  resolve: () => Promise<T>,
+): Promise<T> => {
+  if (skipCache) return resolve()
+  const existing = inflight.get(key)
+  if (existing) return existing
+  const promise = Promise.resolve().then(resolve).finally(() => {
+    inflight.delete(key)
+  })
+  inflight.set(key, promise)
+  return promise
+}
+
+const raceWithAbort = async<T>(promise: Promise<T>, signal: AbortSignal | undefined, fallbackValue: T): Promise<T> => {
+  if (!signal) return promise
+  let onAbort: (() => void) | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>(resolve => {
+        onAbort = () => { resolve(fallbackValue) }
+        if (signal.aborted) onAbort()
+        else signal.addEventListener('abort', onAbort, { once: true })
+      }),
+    ])
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  }
+}
+
+export const clearMetadataResolverCaches = (): void => {
+  trackResolveCache.clear()
+  artistResolveCache.clear()
+  albumResolveCache.clear()
+}
 
 onForegroundMemoryTrim(() => {
   trackResolveCache.trim(24)
@@ -266,11 +331,7 @@ onForegroundMemoryTrim(() => {
   albumResolveCache.trim(20)
 })
 
-onWindowDeepSleep(() => {
-  trackResolveCache.clear()
-  artistResolveCache.clear()
-  albumResolveCache.clear()
-})
+onWindowDeepSleep(clearMetadataResolverCaches)
 
 export interface ResolvedArtistTarget {
   source: LX.OnlineSource
@@ -293,68 +354,75 @@ export interface ResolvedAlbumTarget {
 export const resolveTrackCandidatesForSource = async(
   musicInfo: LX.Music.MusicInfo,
   targetSource: LX.OnlineSource,
-  options?: { skipCache?: boolean, limit?: number },
+  options?: { skipCache?: boolean, limit?: number, signal?: AbortSignal },
 ): Promise<LX.Music.MusicInfoOnline[]> => {
+  if (options?.signal?.aborted) return []
   if (!musicInfo?.name) return []
   const maxCandidates = Math.max(1, options?.limit ?? 3)
   const skipCache = options?.skipCache ?? false
 
   const cacheKey = `${targetSource}::${musicInfo.id || `${musicInfo.source}_${normalizeText(musicInfo.name)}_${normalizeText(musicInfo.singer)}`}`
-  if (!skipCache && trackResolveCache.has(cacheKey)) {
-    return (trackResolveCache.get(cacheKey) ?? []).slice(0, maxCandidates)
+  if (!skipCache) {
+    const cached = getCachedValue(trackResolveCache, cacheKey)
+    if (cached !== undefined) return cached.slice(0, maxCandidates)
   }
 
-  const results: Array<{ track: LX.Music.MusicInfoOnline, score: number }> = []
-  const seenIds = new Set<string>()
-  const addCandidate = (track: LX.Music.MusicInfoOnline, score: number) => {
-    if (!track?.id || seenIds.has(track.id)) return
-    seenIds.add(track.id)
-    results.push({ track, score })
-  }
+  // 精确原源 ID 仍可零网络返回；共享搜索不依赖首个调用者的 limit。
+  if (musicInfo.source === targetSource && maxCandidates === 1) return [musicInfo]
 
-  if (musicInfo.source === targetSource) {
-    addCandidate(musicInfo, 200)
-    if (maxCandidates === 1) return [musicInfo]
-  }
+  const promise = getOrStartResolution(trackResolveInflight, cacheKey, skipCache, async() => {
+    const results: Array<{ track: LX.Music.MusicInfoOnline, score: number }> = []
+    const seenIds = new Set<string>()
+    const addCandidate = (track: LX.Music.MusicInfoOnline, score: number) => {
+      if (!track?.id || seenIds.has(track.id)) return
+      seenIds.add(track.id)
+      results.push({ track, score })
+    }
 
-  const searchApi = musicSdk[targetSource]?.musicSearch
-  if (!searchApi?.search) return results.map(item => item.track)
+    if (musicInfo.source === targetSource) addCandidate(musicInfo, 200)
 
-  const primarySinger = splitArtists(musicInfo.singer)[0] ?? ''
-  const cleanName = sanitizeSearchQuery(musicInfo.name)
-  const cleanAlbum = sanitizeSearchQuery(musicInfo.meta?.albumName ?? '')
-  const queries = [
-    [cleanName, primarySinger].filter(Boolean).join(' ').trim(),
-    cleanAlbum && cleanAlbum.toLowerCase() !== cleanName.toLowerCase()
-      ? [cleanName, cleanAlbum].filter(Boolean).join(' ').trim()
-      : '',
-    cleanName,
-  ].filter((q, idx, arr) => Boolean(q) && arr.indexOf(q) === idx)
+    const searchApi = musicSdk[targetSource]?.musicSearch
+    if (!searchApi?.search) return results.map(item => item.track)
 
-  let hadAnySuccess = false
+    const primarySinger = splitArtists(musicInfo.singer)[0] ?? ''
+    const cleanName = sanitizeSearchQuery(musicInfo.name)
+    const cleanAlbum = sanitizeSearchQuery(musicInfo.meta?.albumName ?? '')
+    const queries = [
+      [cleanName, primarySinger].filter(Boolean).join(' ').trim(),
+      cleanAlbum && cleanAlbum.toLowerCase() !== cleanName.toLowerCase()
+        ? [cleanName, cleanAlbum].filter(Boolean).join(' ').trim()
+        : '',
+      cleanName,
+    ].filter((q, idx, arr) => Boolean(q) && arr.indexOf(q) === idx)
 
-  for (const query of queries) {
-    try {
-      const res = await searchApi.search(query, 1, 20)
-      hadAnySuccess = true
-      const rawList = Array.isArray(res?.list) ? res.list : []
-      for (const raw of rawList) {
-        const cand = toNewMusicInfo(raw) as LX.Music.MusicInfoOnline
-        const score = scoreTrackCandidate(musicInfo, cand)
-        if (score >= 60) addCandidate(cand, score)
+    let allQueriesSucceeded = true
+    let attemptedQueries = 0
+
+    for (const query of queries) {
+      attemptedQueries++
+      try {
+        const res = await searchApi.search(query, 1, 20)
+        const rawList = Array.isArray(res?.list) ? res.list : []
+        for (const raw of rawList) {
+          const cand = toNewMusicInfo(raw) as LX.Music.MusicInfoOnline
+          const score = scoreTrackCandidate(musicInfo, cand)
+          if (score >= 60) addCandidate(cand, score)
+        }
+      } catch {
+        allQueriesSucceeded = false
       }
-      if (results.length >= maxCandidates && results.some(r => r.score >= 85)) break
-    } catch {}
-  }
+    }
 
-  results.sort((a, b) => b.score - a.score)
-  const matchedList = results.map(item => item.track)
+    results.sort((a, b) => b.score - a.score)
+    const matchedList = results.map(item => item.track)
 
-  // 仅当至少有一次搜索成功或找到候选时才写入缓存，避免瞬时网络失败把空结果永久锁死。
-  if (hadAnySuccess || matchedList.length) {
-    trackResolveCache.set(cacheKey, matchedList.slice(0, 5))
-  }
-  return matchedList.slice(0, maxCandidates)
+    if (matchedList.length > 0 || (attemptedQueries > 0 && allQueriesSucceeded)) {
+      setCachedValue(trackResolveCache, cacheKey, matchedList.slice(0, 5))
+    }
+    return matchedList
+  })
+  const candidates = await raceWithAbort(promise, options?.signal, [])
+  return candidates.slice(0, maxCandidates)
 }
 
 /**
@@ -363,10 +431,11 @@ export const resolveTrackCandidatesForSource = async(
 export const resolveTrackForSource = async(
   musicInfo: LX.Music.MusicInfo,
   targetSource: LX.OnlineSource,
-  options?: { skipCache?: boolean },
+  options?: { skipCache?: boolean, signal?: AbortSignal },
 ): Promise<LX.Music.MusicInfoOnline | null> => {
   const candidates = await resolveTrackCandidatesForSource(musicInfo, targetSource, {
     skipCache: options?.skipCache,
+    signal: options?.signal,
     limit: 1,
   })
   return candidates[0] ?? null
@@ -434,8 +503,10 @@ export const resolveArtistAcrossSources = async(
     hintSource?: LX.Source | string | null
     hintId?: string | null
     skipCache?: boolean
+    signal?: AbortSignal
   },
 ): Promise<ResolvedArtistTarget | null> => {
+  if (options?.signal?.aborted) return null
   const trimmed = name.trim()
   const hintSource = options?.hintSource ?? null
   const hintId = (options?.hintId ?? '').trim()
@@ -454,29 +525,35 @@ export const resolveArtistAcrossSources = async(
   }
 
   const cacheKey = `artist::${normalizeText(trimmed)}::${hintSource ?? ''}::${hintId}`
-  if (!options?.skipCache && artistResolveCache.has(cacheKey)) {
-    return artistResolveCache.get(cacheKey) ?? null
+  if (!options?.skipCache) {
+    const cached = getCachedValue(artistResolveCache, cacheKey)
+    if (cached !== undefined) return cached
   }
 
-  const order = getMetadataSourceOrder(hintSource)
-  let hadAnySuccess = false
-  for (const source of order) {
-    // 若已走到 hintSource 且已有明确 id，无需重复搜索
-    if (source === hintSource && hintId) {
-      const target: ResolvedArtistTarget = { source, id: hintId, name: trimmed }
-      artistResolveCache.set(cacheKey, target)
-      return target
+  const promise = getOrStartResolution(artistResolveInflight, cacheKey, options?.skipCache ?? false, async() => {
+    const order = getMetadataSourceOrder(hintSource)
+    let allAttemptedSucceeded = true
+    let attemptedCount = 0
+    for (const source of order) {
+      // 若已走到 hintSource 且已有明确 id，无需重复搜索
+      if (source === hintSource && hintId) {
+        const target: ResolvedArtistTarget = { source, id: hintId, name: trimmed }
+        setCachedValue(artistResolveCache, cacheKey, target)
+        return target
+      }
+      attemptedCount++
+      const { target: found, succeeded } = await searchBestArtistInSourceDetailed(source, trimmed)
+      if (!succeeded) allAttemptedSucceeded = false
+      if (found) {
+        setCachedValue(artistResolveCache, cacheKey, found)
+        return found
+      }
     }
-    const { target: found, succeeded } = await searchBestArtistInSourceDetailed(source, trimmed)
-    if (succeeded) hadAnySuccess = true
-    if (found) {
-      artistResolveCache.set(cacheKey, found)
-      return found
-    }
-  }
 
-  if (hadAnySuccess) artistResolveCache.set(cacheKey, null)
-  return null
+    if (attemptedCount > 0 && allAttemptedSucceeded) setCachedValue(artistResolveCache, cacheKey, null)
+    return null
+  })
+  return raceWithAbort(promise, options?.signal, null)
 }
 
 const searchBestAlbumInSourceDetailed = async(
@@ -498,12 +575,13 @@ const searchBestAlbumInSourceDetailed = async(
 
   let bestItem: RawAlbumSearchItem | null = null
   let bestScore = -1
-  let succeeded = false
+  let allQueriesSucceeded = true
+  let attemptedQueries = 0
 
   for (const query of queries) {
+    attemptedQueries++
     try {
       const res = await albumSdk.search(query, 1, 20)
-      succeeded = true
       const list = (Array.isArray(res?.list) ? res.list : []) as RawAlbumSearchItem[]
       for (const item of list) {
         if (!item?.id || String(item.id) === '0') continue
@@ -514,9 +592,12 @@ const searchBestAlbumInSourceDetailed = async(
         }
       }
       if (bestScore >= 90) break
-    } catch {}
+    } catch {
+      allQueriesSucceeded = false
+    }
   }
 
+  const succeeded = attemptedQueries > 0 && allQueriesSucceeded
   if (!bestItem || bestScore < 65) return { target: null, succeeded }
   return {
     target: {
@@ -550,8 +631,10 @@ export const resolveAlbumAcrossSources = async(params: {
   hintSource?: LX.Source | string | null
   hintId?: string | null
   skipCache?: boolean
+  signal?: AbortSignal
   excludeSources?: LX.OnlineSource[]
 }): Promise<ResolvedAlbumTarget | null> => {
+  if (params.signal?.aborted) return null
   const albumName = (params.albumName ?? '').trim()
   const singer = (params.singer ?? '').trim()
   const hintSource = params.hintSource ?? null
@@ -573,26 +656,32 @@ export const resolveAlbumAcrossSources = async(params: {
 
   const excludeKey = exclude.size ? [...exclude].sort().join(',') : ''
   const cacheKey = `album::${normalizeAlbumForCompare(albumName)}::${normalizeText(singer)}::${hintSource ?? ''}::${hintId}::${excludeKey}`
-  if (!params.skipCache && albumResolveCache.has(cacheKey)) {
-    return albumResolveCache.get(cacheKey) ?? null
+  if (!params.skipCache) {
+    const cached = getCachedValue(albumResolveCache, cacheKey)
+    if (cached !== undefined) return cached
   }
 
-  const order = getMetadataSourceOrder(hintSource).filter(src => !exclude.has(src))
-  let hadAnySuccess = false
-  for (const source of order) {
-    if (source === hintSource && hintId) {
-      const target: ResolvedAlbumTarget = { source, id: hintId, name: albumName }
-      albumResolveCache.set(cacheKey, target)
-      return target
+  const promise = getOrStartResolution(albumResolveInflight, cacheKey, params.skipCache ?? false, async() => {
+    const order = getMetadataSourceOrder(hintSource).filter(src => !exclude.has(src))
+    let allAttemptedSucceeded = true
+    let attemptedCount = 0
+    for (const source of order) {
+      if (source === hintSource && hintId) {
+        const target: ResolvedAlbumTarget = { source, id: hintId, name: albumName }
+        setCachedValue(albumResolveCache, cacheKey, target)
+        return target
+      }
+      attemptedCount++
+      const { target: found, succeeded } = await searchBestAlbumInSourceDetailed(source, albumName, singer)
+      if (!succeeded) allAttemptedSucceeded = false
+      if (found) {
+        setCachedValue(albumResolveCache, cacheKey, found)
+        return found
+      }
     }
-    const { target: found, succeeded } = await searchBestAlbumInSourceDetailed(source, albumName, singer)
-    if (succeeded) hadAnySuccess = true
-    if (found) {
-      albumResolveCache.set(cacheKey, found)
-      return found
-    }
-  }
 
-  if (hadAnySuccess) albumResolveCache.set(cacheKey, null)
-  return null
+    if (attemptedCount > 0 && allAttemptedSucceeded) setCachedValue(albumResolveCache, cacheKey, null)
+    return null
+  })
+  return raceWithAbort(promise, params.signal, null)
 }

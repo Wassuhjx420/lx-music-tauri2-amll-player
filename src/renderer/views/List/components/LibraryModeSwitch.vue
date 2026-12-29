@@ -119,15 +119,20 @@ const {
   white-space: nowrap;
   cursor: pointer;
   outline: none;
-  transition: color var(--motion-dur-quick) var(--motion-ease-out),
-    transform var(--motion-dur-micro) var(--motion-ease-press);
+  transition: color var(--motion-dur-quick) var(--motion-ease-out);
+
+  svg {
+    will-change: transform;
+    transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+    transition: transform var(--motion-dur-micro) var(--motion-ease-press);
+  }
 
   &:hover {
     color: var(--ym-ink);
   }
 
-  &:active {
-    transform: scale(0.96);
+  &:active svg {
+    transform: translate3d(0, 0, 0) scale3d(0.9, 0.9, 1);
   }
 
   &.activeMode {
@@ -136,6 +141,18 @@ const {
 
   &:focus-visible {
     box-shadow: 0 0 0 2px var(--color-primary-alpha-700);
+  }
+}
+
+:global(:root.disableAnimation) .modeBtn svg {
+  transition: none !important;
+  transform: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .modeBtn svg {
+    transition: none !important;
+    transform: none !important;
   }
 }
 </style>

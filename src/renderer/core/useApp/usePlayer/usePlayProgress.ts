@@ -9,6 +9,7 @@ import { musicInfo, playMusicInfo, playInfo } from '@renderer/store/player/state
 // import { getList } from '@renderer/store/utils'
 import { appSetting } from '@renderer/store/setting'
 import { playNext } from '@renderer/core/player'
+import { isGaplessTransitioning } from '@renderer/core/player/action'
 import { updateListMusics } from '@renderer/store/list/action'
 
 const delaySavePlayInfo = throttle(savePlayInfo, 10000)
@@ -136,10 +137,18 @@ export default () => {
   }
 
   const handleSetPlayInfo = () => {
-    const savedTime = playProgress.nowPlayTime > 0 ? playProgress.nowPlayTime : 0
-    restorePlayTime = savedTime
-    setCurrentTime(savedTime)
-    handlePause()
+    if (isGaplessTransitioning()) {
+      // Rust has already advanced; discard pending seeks without touching native playback.
+      restorePlayTime = 0
+      mediaBuffer.playTime = 0
+      clearBufferTimeout()
+      setNowPlayTime(0)
+    } else {
+      const savedTime = playProgress.nowPlayTime > 0 ? playProgress.nowPlayTime : 0
+      restorePlayTime = savedTime
+      setCurrentTime(savedTime)
+      handlePause()
+    }
     if (!playMusicInfo.isTempPlay && playMusicInfo.listId) {
       delaySavePlayInfo({
         time: playProgress.nowPlayTime,

@@ -144,7 +144,9 @@ const hasContent = computed(() => (
 if (appSetting['search.isShowHotSearch']) {
   watch(() => props.visible, (visible) => {
     if (!visible) return
-    void getList(props.source).then(list => {
+    const requestSource = props.source
+    void getList(requestSource).then(list => {
+      if (props.source !== requestSource) return
       hotSearchList.value = Array.isArray(list) ? list : []
     })
   }, {

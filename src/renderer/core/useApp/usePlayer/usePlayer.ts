@@ -6,6 +6,9 @@ import {
   getCurrentTime,
   getDuration,
   setPause, setStop,
+  onGaplessTransition,
+  setGaplessPlayback,
+  setReplayGain,
 } from '@renderer/plugins/player'
 
 import useMediaSessionInfo from './useMediaSessionInfo'
@@ -35,10 +38,11 @@ import useVolume from './useVolume'
 import useWatchList from './useWatchList'
 import { HOTKEY_PLAYER } from '@common/hotKey'
 import { playNext, pause, playPrev, togglePlay, collectMusic, uncollectMusic, dislikeMusic, handleTogglePlayMethodChange, syncQueueToRust } from '@renderer/core/player'
+import { applyGaplessTransition } from '@renderer/core/player/action'
 import usePlaybackRate from './usePlaybackRate'
 import useSoundEffect from './useSoundEffect'
 import useMaxOutputChannelCount from './useMaxOutputChannelCount'
-import usePreloadNextMusic from './usePreloadNextMusic'
+import usePreloadNextMusic, { consumeStagedGaplessTarget } from './usePreloadNextMusic'
 
 
 export default () => {
@@ -54,6 +58,23 @@ export default () => {
   usePlaybackRate()
   useWatchList()
   usePreloadNextMusic()
+
+  const offGapless = onGaplessTransition((payload) => {
+    const target = consumeStagedGaplessTarget(payload.toEpoch)
+    if (target) applyGaplessTransition(target, payload.durationMs > 0 ? payload.durationMs / 1000 : undefined)
+  })
+
+  watch(() => appSetting['player.gaplessPlayback'], val => {
+    void setGaplessPlayback(val !== false)
+  }, { immediate: true })
+
+  watch(
+    [() => appSetting['player.replayGainMode'], () => appSetting['player.replayGainPreAmp']],
+    ([mode, preAmp]) => {
+      void setReplayGain(mode ?? 'off', Number(preAmp) || 0, true)
+    },
+    { immediate: true },
+  )
 
   const handlePlayNext = () => {
     void playNext()
@@ -179,7 +200,8 @@ export default () => {
 
 
   onBeforeUnmount(() => {
-  // eslint-disable-next-line @typescript-eslint/no-misused-promises
+    offGapless()
+    // eslint-disable-next-line @typescript-eslint/no-misused-promises
     window.key_event.off(HOTKEY_PLAYER.next.action, handlePlayNext)
     // eslint-disable-next-line @typescript-eslint/no-misused-promises
     window.key_event.off(HOTKEY_PLAYER.prev.action, handlePlayPrev)

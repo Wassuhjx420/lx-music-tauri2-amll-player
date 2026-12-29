@@ -13,6 +13,7 @@ import { appSetting } from '@renderer/store/setting'
 
 import useSync from './useSync'
 import useOpenAPI from './useOpenAPI'
+import useLocalWatcher from './useLocalWatcher'
 import useStatusbarLyric from './useStatusbarLyric'
 import useUpdate from './useUpdate'
 import useDataInit from './useDataInit'
@@ -69,6 +70,7 @@ export default () => {
   })
   const initSyncService = useSync()
   const initOpenAPI = useOpenAPI()
+  const initLocalWatcher = useLocalWatcher()
   const initStatusbarLyric = useStatusbarLyric()
   useEventListener()
   const initPlayer = usePlayer()
@@ -107,6 +109,7 @@ export default () => {
       syncQueueToRust(true)
       loadWakeTrackMedia()
       initPlayer()
+      void initLocalWatcher()
       handleEnvParams(envParams) // 处理传入的启动参数
       void initDeeplink(envParams)
       void initSyncService()

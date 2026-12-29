@@ -13,6 +13,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+fn append_response_chunk(raw_bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), String> {
+    if raw_bytes.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
+        return Err(format!(
+            "RESPONSE_TOO_LARGE:Response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
+        ));
+    }
+    raw_bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyConfig {
@@ -216,7 +228,7 @@ impl HttpBridge {
             send_fut.await
         };
 
-        let resp = resp.map_err(|e| {
+        let mut resp = resp.map_err(|e| {
             if e.is_timeout() {
                 format!("ETIMEDOUT:{e}")
             } else if e.is_connect() {
@@ -253,17 +265,26 @@ impl HttpBridge {
             }
         }
 
-        let bytes_fut = resp.bytes();
-        let raw_bytes = if let Some((_, ref mut rx)) = cancel_rx {
-            let res = tokio::select! {
-                _ = &mut *rx => {
-                    return Err("CANCELED:Request canceled".to_string());
+        let content_length = resp.content_length();
+        if content_length.is_some_and(|len| len > MAX_HTTP_RESPONSE_BYTES as u64) {
+            return Err(format!(
+                "RESPONSE_TOO_LARGE:Response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
+            ));
+        }
+        let mut raw_bytes =
+            Vec::with_capacity(content_length.unwrap_or(0).min(1024 * 1024) as usize);
+        while let Some(chunk) = {
+            let chunk_fut = resp.chunk();
+            if let Some((_, ref mut rx)) = cancel_rx {
+                tokio::select! {
+                    _ = &mut *rx => {
+                        return Err("CANCELED:Request canceled".to_string());
+                    }
+                    r = chunk_fut => r,
                 }
-                r = bytes_fut => r,
-            };
-            res
-        } else {
-            bytes_fut.await
+            } else {
+                chunk_fut.await
+            }
         }
         .map_err(|e| {
             if e.is_timeout() {
@@ -271,8 +292,9 @@ impl HttpBridge {
             } else {
                 format!("UNACHIEVABLE:{e}")
             }
-        })?
-        .to_vec();
+        })? {
+            append_response_chunk(&mut raw_bytes, &chunk)?;
+        }
 
         Ok(HttpResponsePayload {
             status_code,
@@ -418,6 +440,74 @@ mod tests {
     use std::io::Read;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn response_accumulator_preserves_under_limit_chunks() {
+        let mut raw_bytes = Vec::new();
+        for chunk in [b"hello".as_slice(), b" ", b"world", b""] {
+            append_response_chunk(&mut raw_bytes, chunk).unwrap();
+        }
+        assert_eq!(raw_bytes, b"hello world");
+    }
+
+    #[test]
+    fn response_accumulator_accepts_exact_limit_and_rejects_one_byte_over() {
+        let mut raw_bytes = vec![b'x'; MAX_HTTP_RESPONSE_BYTES - 1];
+        append_response_chunk(&mut raw_bytes, b"y").unwrap();
+        append_response_chunk(&mut raw_bytes, b"").unwrap();
+        assert_eq!(raw_bytes.len(), MAX_HTTP_RESPONSE_BYTES);
+
+        let err = append_response_chunk(&mut raw_bytes, b"z").unwrap_err();
+        assert_eq!(
+            err,
+            format!("RESPONSE_TOO_LARGE:Response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes")
+        );
+        assert_eq!(raw_bytes.len(), MAX_HTTP_RESPONSE_BYTES);
+        assert_eq!(raw_bytes.last(), Some(&b'y'));
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_oversized_content_length_without_reading_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                MAX_HTTP_RESPONSE_BYTES + 1
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            // Keep the body open: rejection must not wait for any body bytes.
+            let _ = done_rx.await;
+        });
+
+        let bridge = HttpBridge::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            bridge.execute(
+                None,
+                format!("http://{addr}/oversized"),
+                "GET".to_string(),
+                HashMap::new(),
+                None,
+                None,
+                None,
+                Some(10_000),
+                None,
+            ),
+        )
+        .await
+        .expect("oversized response must be rejected before reading the body");
+        assert_eq!(
+            result.unwrap_err(),
+            format!("RESPONSE_TOO_LARGE:Response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes")
+        );
+        let _ = done_tx.send(());
+        server.await.unwrap();
+    }
 
     #[test]
     fn http_bridge_client_selection_works() {

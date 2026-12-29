@@ -391,6 +391,9 @@ const displayProgress = computed(() => {
 
 const scrubberWidth = ref(0)
 const hoverRatio = ref(null)
+let dragRect = null
+let hoverRaf = 0
+let hoverClientX = 0
 
 const hoverX = computed(() => (hoverRatio.value ?? 0) * scrubberWidth.value)
 const dragX = computed(() => dragProgress.value * scrubberWidth.value)
@@ -423,30 +426,29 @@ const displayedElapsedStr = computed(() =>
     : nowPlayTimeStr.value,
 )
 
-const updateScrubberWidth = () => {
-  const el = scrubberRef.value
-  if (!el) return
-  scrubberWidth.value = el.getBoundingClientRect().width
-}
-
 const computeRatio = (clientX) => {
-  const el = scrubberRef.value
-  if (!el) return 0
-  const rect = el.getBoundingClientRect()
-  if (rect.width <= 0) return 0
-  return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
+  if (!dragRect || dragRect.width <= 0) return 0
+  return Math.min(1, Math.max(0, (clientX - dragRect.left) / dragRect.width))
 }
 
 const handleScrubPointerMove = (event) => {
-  const el = scrubberRef.value
-  if (!el || dragging.value) return
-  const rect = el.getBoundingClientRect()
-  scrubberWidth.value = rect.width
-  if (rect.width <= 0) return
-  hoverRatio.value = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width))
+  if (!scrubberRef.value || dragging.value) return
+  hoverClientX = event.clientX
+  if (hoverRaf) return
+  hoverRaf = requestAnimationFrame(() => {
+    hoverRaf = 0
+    const el = scrubberRef.value
+    if (!el || dragging.value) return
+    const rect = el.getBoundingClientRect()
+    scrubberWidth.value = rect.width
+    if (rect.width <= 0) return
+    hoverRatio.value = Math.min(1, Math.max(0, (hoverClientX - rect.left) / rect.width))
+  })
 }
 
 const handleScrubPointerLeave = () => {
+  if (hoverRaf) cancelAnimationFrame(hoverRaf)
+  hoverRaf = 0
   hoverRatio.value = null
 }
 
@@ -457,18 +459,19 @@ onMounted(() => {
     focusOnStart: false,
     enabled: () => playProgress.maxPlayTime > 0,
     start(event) {
-      updateScrubberWidth()
-      hoverRatio.value = null
+      dragRect = scrubberRef.value.getBoundingClientRect()
+      scrubberWidth.value = dragRect.width
+      handleScrubPointerLeave()
       dragging.value = true
       dragProgress.value = computeRatio(event.clientX)
     },
     move(event) {
-      updateScrubberWidth()
       dragProgress.value = computeRatio(event.clientX)
     },
     end(_, info) {
       if (!dragging.value) return
       dragging.value = false
+      dragRect = null
       if (info.released && playProgress.maxPlayTime > 0) {
         window.app_event.setProgress(dragProgress.value * playProgress.maxPlayTime)
       }
@@ -528,6 +531,8 @@ window.addEventListener('keydown', handleWindowKeyDown, true)
 window.addEventListener('lx:popup-open', handleExternalPopupOpen)
 
 onBeforeUnmount(() => {
+  handleScrubPointerLeave()
+  dragRect = null
   disposeScrubDrag?.()
   disposeScrubDrag = null
   disposeFontDrag?.()

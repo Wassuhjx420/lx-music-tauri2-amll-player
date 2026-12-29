@@ -181,16 +181,22 @@ const getExtendedLyricText = (
   textByTime: TimestampText,
   usedTimes: Set<number>,
   resolvedTimes: Map<number, string>,
+  exactMainTimes: Set<number>,
 ) => {
-  const exactText = textByTime.get(time)
-  if (exactText?.length) return exactText.join('\n')
-
   if (resolvedTimes.has(time)) return resolvedTimes.get(time) ?? ''
+
+  const exactText = textByTime.get(time)
+  if (exactText?.length && !usedTimes.has(time)) {
+    const text = exactText.join('\n')
+    usedTimes.add(time)
+    resolvedTimes.set(time, text)
+    return text
+  }
 
   let matchedTime: number | null = null
   let matchedDistance = Number.POSITIVE_INFINITY
   for (const candidateTime of textByTime.keys()) {
-    if (usedTimes.has(candidateTime)) continue
+    if (usedTimes.has(candidateTime) || exactMainTimes.has(candidateTime)) continue
     const distance = Math.abs(candidateTime - time)
     if (
       distance <= extendedLyricTimeTolerance &&
@@ -297,6 +303,7 @@ export const parseAmllLyric = (
     const usedRomanizationTimes = new Set<number>()
     const resolvedTranslationTimes = new Map<number, string>()
     const resolvedRomanizationTimes = new Map<number, string>()
+    const exactMainTimes = new Set(parsed.lines.map(line => line.startTime))
 
     const lines = parsed.lines.map(line => {
       let translation = options.showTranslation ? line.translatedLyric : ''
@@ -306,6 +313,7 @@ export const parseAmllLyric = (
           translations,
           usedTranslationTimes,
           resolvedTranslationTimes,
+          exactMainTimes,
         )
       }
       let romanization = options.showRomanization ? line.romanLyric : ''
@@ -315,11 +323,13 @@ export const parseAmllLyric = (
           romanizations,
           usedRomanizationTimes,
           resolvedRomanizationTimes,
+          exactMainTimes,
         )
       }
 
       return {
         ...line,
+        words: options.showRomanization ? line.words : line.words.map(word => ({ ...word, romanWord: '' })),
         translatedLyric: options.swapExtendedLyrics ? romanization : translation,
         romanLyric: options.swapExtendedLyrics ? translation : romanization,
       }
@@ -374,6 +384,7 @@ export const parseAmllLyric = (
   const usedRomanizationTimes = new Set<number>()
   const resolvedTranslationTimes = new Map<number, string>()
   const resolvedRomanizationTimes = new Map<number, string>()
+  const exactMainTimes = new Set(mainLines.map(line => line.time))
   const result: LyricLine[] = []
 
   for (let index = 0; index < mainLines.length; index++) {
@@ -389,6 +400,7 @@ export const parseAmllLyric = (
         translations,
         usedTranslationTimes,
         resolvedTranslationTimes,
+        exactMainTimes,
       )
       : ''
     const romanization = options.showRomanization
@@ -397,6 +409,7 @@ export const parseAmllLyric = (
         romanizations,
         usedRomanizationTimes,
         resolvedRomanizationTimes,
+        exactMainTimes,
       )
       : ''
 

@@ -89,22 +89,22 @@
                           :music-info="playMusicInfo.musicInfo"
                           :fallback-src="musicInfo.pic"
                           :cover-override="coverOverride"
-                          :is-playing="isPlay"
+                          :is-playing="isPlay && isPrimaryView && visibled"
                         ></AppleMusicCover>
                         <div v-else :class="$style.emptyArtPlaceholder">
                           <Disc3 :size="48" :stroke-width="1.5" aria-hidden="true"></Disc3>
                         </div>
-                        <button
-                          v-if="playMusicInfo.musicInfo"
-                          type="button"
-                          :class="$style.artHoverPill"
-                          @click.stop="openCoverSourceModal"
-                        >
-                          <ImageIcon :size="13" :stroke-width="2" aria-hidden="true"></ImageIcon>
-                          <span>{{ $t('play_detail__tool_cover') }}</span>
-                        </button>
                       </div>
                     </div>
+                    <button
+                      v-if="playMusicInfo.musicInfo"
+                      type="button"
+                      :class="$style.artHoverPill"
+                      @click.stop="openCoverSourceModal"
+                    >
+                      <ImageIcon :size="13" :stroke-width="2" aria-hidden="true"></ImageIcon>
+                      <span>{{ $t('play_detail__tool_cover') }}</span>
+                    </button>
                   </div>
                   <div
                     v-else
@@ -394,7 +394,6 @@ import { requestIdleCacheTrim, cancelIdleCacheTrim } from '@renderer/core/window
 import { appSetting, updateSetting } from '@renderer/store/setting'
 import { play } from '@renderer/core/player/action'
 import { closeWindow, maxWindow, minWindow, setFullScreen, saveLyricEdited } from '@renderer/utils/ipc'
-import { debounce } from '@common/utils/common'
 import { getCoverOverride } from '@renderer/utils/coverSettings'
 import { useCoverTone } from '@renderer/utils/coverTone'
 import { useLyricFontPresentation } from '@renderer/utils/lyricFont'
@@ -452,13 +451,10 @@ const parseTimestamp = value => {
   return hours * 60 * 60 * 1000 + minutes * 60 * 1000 + seconds * 1000 + fraction
 }
 
-const saveLyricDebounce = debounce((currentMusicInfo, nextOffset) => {
-  if (!currentMusicInfo) return
-  let lrc = musicInfo.lrc
-  let tlrc = musicInfo.tlrc
-  let rlrc = musicInfo.rlrc
-  let lxlrc = musicInfo.lxlrc
-  const ttml = musicInfo.ttml
+const saveLyricOffset = (targetMusicInfo, source, nextOffset) => {
+  if (!targetMusicInfo) return
+  let { lrc, tlrc, rlrc, lxlrc } = source
+  const { ttml, provider } = source
 
   if (ttml?.trim()) return
 
@@ -479,15 +475,14 @@ const saveLyricDebounce = debounce((currentMusicInfo, nextOffset) => {
     else lxlrc = `[offset:${nextOffset}]\n` + lxlrc
   }
 
-  const rawMusicInfo = 'progress' in currentMusicInfo ? currentMusicInfo.metadata.musicInfo : currentMusicInfo
-  void saveLyricEdited(rawMusicInfo, {
+  void saveLyricEdited(targetMusicInfo, {
     lyric: lrc,
     tlyric: tlrc,
     rlyric: rlrc,
     lxlyric: lxlrc,
-    provider: musicInfo.lyricProvider ?? 'legacy',
+    provider,
   })
-}, 600)
+}
 
 export default {
   name: 'CorePlayDetail',
@@ -767,6 +762,33 @@ export default {
     const offsetToastVisible = ref(false)
     const offsetToastText = ref('')
     let offsetToastTimer = null
+    let offsetSaveTimer = null
+
+    const cancelOffsetSave = () => {
+      if (offsetSaveTimer) clearTimeout(offsetSaveTimer)
+      offsetSaveTimer = null
+    }
+
+    const saveLyricDebounce = (currentMusicInfo, nextOffset) => {
+      cancelOffsetSave()
+      if (!currentMusicInfo) return
+      const rawMusicInfo = 'progress' in currentMusicInfo ? currentMusicInfo.metadata.musicInfo : currentMusicInfo
+      const targetMusicInfo = { ...rawMusicInfo }
+      const source = {
+        lrc: musicInfo.lrc,
+        tlrc: musicInfo.tlrc,
+        rlrc: musicInfo.rlrc,
+        lxlrc: musicInfo.lxlrc,
+        ttml: musicInfo.ttml,
+        provider: musicInfo.lyricProvider ?? 'legacy',
+      }
+      offsetSaveTimer = setTimeout(() => {
+        offsetSaveTimer = null
+        saveLyricOffset(targetMusicInfo, source, nextOffset)
+      }, 600)
+    }
+
+    watch(() => musicInfo.id, cancelOffsetSave, { flush: 'sync' })
 
     const formatOffsetSeconds = offsetMs => {
       const roundedSec = Math.round(offsetMs / 100) / 10
@@ -808,6 +830,8 @@ export default {
     })
 
     onBeforeUnmount(() => {
+      cancelOffsetSave()
+      unregisterAutoHideMounse()
       isPlayerDetailCovered.value = false
       window.removeEventListener('keydown', handleKeyDown)
       if (offsetToastTimer) clearTimeout(offsetToastTimer)
@@ -1583,6 +1607,10 @@ export default {
   z-index: 2;
   width: 100%;
   height: 100%;
+
+  &:hover .artHoverPill {
+    opacity: 1;
+  }
 }
 
 .coverPlayScale {
@@ -1607,10 +1635,6 @@ export default {
   box-shadow: 0 18px 44px -8px rgba(0, 0, 0, 0.4), 0 6px 16px rgba(0, 0, 0, 0.2), 0 0 0 1px rgba(255, 255, 255, 0.1);
   .mixin-motion-crisp();
   will-change: transform, opacity;
-
-  &:hover .artHoverPill {
-    opacity: 1;
-  }
 }
 
 .deckGhostCover {
@@ -1672,7 +1696,11 @@ export default {
   gap: 5px;
   cursor: pointer;
   opacity: 0;
-  transition: opacity 180ms ease, background-color 140ms ease;
+  transition: opacity var(--motion-dur-fast) var(--motion-ease-out), background-color var(--motion-dur-quick) var(--motion-ease-out);
+
+  &:focus-visible {
+    opacity: 1;
+  }
 
   &:hover {
     background: rgba(14, 14, 18, 0.9);
@@ -1928,12 +1956,12 @@ export default {
 
 .artSwitchEnterFrom {
   opacity: 0;
-  transform: scale(0.94);
+  transform: translate3d(0, 8px, 0);
 }
 
 .artSwitchLeaveTo {
   opacity: 0;
-  transform: scale(0.94);
+  transform: translate3d(0, 8px, 0);
 }
 
 .subPanelEnterActive,

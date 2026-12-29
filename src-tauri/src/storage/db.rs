@@ -13,6 +13,7 @@ const PROVIDER_PRIORITY: &[&str] = &[
     "local", "amll", "apple", "tx", "wy", "kg", "kw", "mg", "legacy",
 ];
 const LYRIC_TYPES: &[&str] = &["lyric", "tlyric", "rlyric", "lxlyric", "ttml"];
+const MAX_MUSIC_URL_CACHE_ROWS: i64 = 5000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -171,6 +172,24 @@ pub struct DislikeInfoDto {
     pub music_names: Vec<String>,
     pub singer_names: Vec<String>,
     pub rules: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalWatchDir {
+    pub dir_path: String,
+    pub list_id: String,
+    pub recursive: bool,
+    pub added_at: i64,
+    pub track_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFileIndexEntry {
+    pub file_path: String,
+    pub mtime_ms: i64,
+    pub file_size: u64,
+    pub meta_json: String,
 }
 
 pub struct SqliteDb {
@@ -706,6 +725,7 @@ impl SqliteDb {
             params![id, url],
         )
         .map_err(|e| e.to_string())?;
+        prune_music_url_rows(&tx, MAX_MUSIC_URL_CACHE_ROWS)?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -1252,6 +1272,182 @@ impl SqliteDb {
         conn.execute("DELETE FROM download_list", [])
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    // ===== Local Library Folder Watching =====
+
+    pub fn list_local_watch_dirs(&self) -> Result<Vec<LocalWatchDir>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT d.dir_path, d.list_id, d.recursive, d.added_at, \
+                 (SELECT COUNT(*) FROM local_file_index f WHERE f.dir_path = d.dir_path) \
+                 FROM local_watch_dirs d ORDER BY d.added_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(LocalWatchDir {
+                    dir_path: row.get(0)?,
+                    list_id: row.get(1)?,
+                    recursive: row.get(2)?,
+                    added_at: row.get(3)?,
+                    track_count: row.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_local_watch_dir(&self, dir_path: &str) -> Result<Option<LocalWatchDir>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT d.dir_path, d.list_id, d.recursive, d.added_at, \
+             (SELECT COUNT(*) FROM local_file_index f WHERE f.dir_path = d.dir_path) \
+             FROM local_watch_dirs d WHERE d.dir_path = ?1",
+            params![dir_path],
+            |row| {
+                Ok(LocalWatchDir {
+                    dir_path: row.get(0)?,
+                    list_id: row.get(1)?,
+                    recursive: row.get(2)?,
+                    added_at: row.get(3)?,
+                    track_count: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn upsert_local_watch_dir(
+        &self,
+        dir_path: &str,
+        list_id: &str,
+        recursive: bool,
+        added_at: i64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO local_watch_dirs (dir_path, list_id, recursive, added_at) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(dir_path) DO UPDATE SET list_id = excluded.list_id, \
+             recursive = excluded.recursive, added_at = excluded.added_at",
+            params![dir_path, list_id, recursive, added_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn remove_local_watch_dir(&self, dir_path: &str) -> Result<Vec<String>, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let removed_paths = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT file_path FROM local_file_index WHERE dir_path = ?1 ORDER BY file_path",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![dir_path], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<String>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        tx.execute(
+            "DELETE FROM local_file_index WHERE dir_path = ?1",
+            params![dir_path],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM local_watch_dirs WHERE dir_path = ?1",
+            params![dir_path],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(removed_paths)
+    }
+
+    pub fn get_local_index_entries_for_dir(
+        &self,
+        dir_path: &str,
+    ) -> Result<HashMap<String, LocalFileIndexEntry>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT file_path, mtime_ms, file_size, meta_json \
+                 FROM local_file_index WHERE dir_path = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![dir_path], |row| {
+                Ok(LocalFileIndexEntry {
+                    file_path: row.get(0)?,
+                    mtime_ms: row.get(1)?,
+                    file_size: row.get(2)?,
+                    meta_json: row.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut entries = HashMap::new();
+        for row in rows {
+            let entry = row.map_err(|e| e.to_string())?;
+            entries.insert(entry.file_path.clone(), entry);
+        }
+        Ok(entries)
+    }
+
+    pub fn apply_local_index_diff(
+        &self,
+        dir_path: &str,
+        upserts: &[LocalFileIndexEntry],
+        removals: &[String],
+        updated_at: i64,
+    ) -> Result<usize, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare("DELETE FROM local_file_index WHERE dir_path = ?1 AND file_path = ?2")
+                .map_err(|e| e.to_string())?;
+            for file_path in removals {
+                stmt.execute(params![dir_path, file_path])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO local_file_index \
+                     (file_path, dir_path, mtime_ms, file_size, meta_json, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                     ON CONFLICT(file_path) DO UPDATE SET dir_path = excluded.dir_path, \
+                     mtime_ms = excluded.mtime_ms, file_size = excluded.file_size, \
+                     meta_json = excluded.meta_json, updated_at = excluded.updated_at",
+                )
+                .map_err(|e| e.to_string())?;
+            for entry in upserts {
+                stmt.execute(params![
+                    entry.file_path,
+                    dir_path,
+                    entry.mtime_ms,
+                    entry.file_size,
+                    entry.meta_json,
+                    updated_at
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        let track_count = tx
+            .query_row(
+                "SELECT COUNT(*) FROM local_file_index WHERE dir_path = ?1",
+                params![dir_path],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(track_count)
     }
 
     // ===== Library Entities (albums / artists / avatar cache) =====
@@ -2137,6 +2333,18 @@ fn first_track_singer_and_pic(
     Ok((singer, pic_url))
 }
 
+fn prune_music_url_rows(tx: &rusqlite::Transaction<'_>, limit: i64) -> Result<(), String> {
+    // Keep the limit-th newest row itself; a missing cutoff (NULL) deletes nothing.
+    tx.execute(
+        "DELETE FROM music_url WHERE rowid < (
+            SELECT rowid FROM music_url ORDER BY rowid DESC LIMIT 1 OFFSET ?1
+        )",
+        params![limit - 1],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn init_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "
@@ -2195,6 +2403,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             \"id\" TEXT NOT NULL,
             \"url\" TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS \"index_music_url_id\" ON \"music_url\" (\"id\");
         CREATE TABLE IF NOT EXISTS \"download_list\" (
             \"id\" TEXT NOT NULL,
             \"isComplate\" INTEGER NOT NULL,
@@ -2216,6 +2425,21 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             \"content\" TEXT NOT NULL,
             \"meta\" TEXT
         );
+        CREATE TABLE IF NOT EXISTS \"local_watch_dirs\" (
+            \"dir_path\" TEXT NOT NULL PRIMARY KEY,
+            \"list_id\" TEXT NOT NULL,
+            \"recursive\" INTEGER NOT NULL DEFAULT 1,
+            \"added_at\" INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS \"local_file_index\" (
+            \"file_path\" TEXT NOT NULL PRIMARY KEY,
+            \"dir_path\" TEXT NOT NULL,
+            \"mtime_ms\" INTEGER NOT NULL,
+            \"file_size\" INTEGER NOT NULL,
+            \"meta_json\" TEXT NOT NULL,
+            \"updated_at\" INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS \"index_local_file_dir\" ON \"local_file_index\" (\"dir_path\");
         CREATE TABLE IF NOT EXISTS \"library_albums\" (
             \"id\" TEXT PRIMARY KEY,
             \"source\" TEXT NOT NULL,
@@ -2627,6 +2851,737 @@ fn parse_dislike_rules(rules: &str) -> DislikeInfoDto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local_index_entry(
+        file_path: &str,
+        mtime_ms: i64,
+        file_size: u64,
+        meta_json: &str,
+    ) -> LocalFileIndexEntry {
+        LocalFileIndexEntry {
+            file_path: file_path.to_string(),
+            mtime_ms,
+            file_size,
+            meta_json: meta_json.to_string(),
+        }
+    }
+
+    fn local_index_snapshot(db: &SqliteDb) -> Vec<(String, LocalFileIndexEntry, i64)> {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT dir_path, file_path, mtime_ms, file_size, meta_json, updated_at \
+                 FROM local_file_index ORDER BY file_path",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    LocalFileIndexEntry {
+                        file_path: row.get(1)?,
+                        mtime_ms: row.get(2)?,
+                        file_size: row.get(3)?,
+                        meta_json: row.get(4)?,
+                    },
+                    row.get(5)?,
+                ))
+            })
+            .unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    }
+
+    #[test]
+    fn local_watch_schema_is_created_idempotently_for_new_and_existing_databases() {
+        for existing_database in [false, true] {
+            let conn = Connection::open_in_memory().unwrap();
+            if existing_database {
+                conn.execute_batch(
+                    "CREATE TABLE music_url (id TEXT NOT NULL, url TEXT NOT NULL);
+                     INSERT INTO music_url VALUES ('legacy', 'legacy-url');",
+                )
+                .unwrap();
+            }
+            init_schema(&conn).unwrap();
+            for (table, columns) in [
+                (
+                    "local_watch_dirs",
+                    vec!["dir_path", "list_id", "recursive", "added_at"],
+                ),
+                (
+                    "local_file_index",
+                    vec![
+                        "file_path",
+                        "dir_path",
+                        "mtime_ms",
+                        "file_size",
+                        "meta_json",
+                        "updated_at",
+                    ],
+                ),
+            ] {
+                let mut stmt = conn
+                    .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+                    .unwrap();
+                let actual: Vec<(String, bool, bool)> = stmt
+                    .query_map([], |row| Ok((row.get(1)?, row.get(3)?, row.get(5)?)))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                let expected: Vec<_> = columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| (name.to_string(), true, i == 0))
+                    .collect();
+                assert_eq!(actual, expected, "{table}");
+            }
+            let index_column: String = conn
+                .query_row("PRAGMA index_info('index_local_file_dir')", [], |row| {
+                    row.get(2)
+                })
+                .unwrap();
+            assert_eq!(index_column, "dir_path");
+            conn.execute(
+                "INSERT INTO local_watch_dirs (dir_path, list_id) VALUES ('music', 'local')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO local_file_index (file_path, dir_path, mtime_ms, file_size, meta_json) \
+                 VALUES ('music/a.flac', 'music', 12, 34, '{}')",
+                [],
+            )
+            .unwrap();
+            init_schema(&conn).unwrap();
+            init_schema(&conn).unwrap();
+            let defaults: (bool, i64, i64) = conn
+                .query_row(
+                    "SELECT d.recursive, d.added_at, f.updated_at FROM local_watch_dirs d \
+                     JOIN local_file_index f ON f.dir_path = d.dir_path",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(defaults, (true, 0, 0));
+            assert!(conn
+                .execute(
+                    "INSERT INTO local_watch_dirs VALUES ('music', 'duplicate', 0, 1)",
+                    []
+                )
+                .is_err());
+            assert!(conn
+                .execute(
+                    "INSERT INTO local_file_index VALUES ('music/a.flac', 'other', 1, 2, '{}', 3)",
+                    [],
+                )
+                .is_err());
+            if existing_database {
+                let url: String = conn
+                    .query_row("SELECT url FROM music_url WHERE id = 'legacy'", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(url, "legacy-url");
+            }
+        }
+    }
+
+    #[test]
+    fn local_watch_dir_serialization_uses_camel_case() {
+        let dir = LocalWatchDir {
+            dir_path: "F:/Music".to_string(),
+            list_id: "local-list".to_string(),
+            recursive: true,
+            added_at: 123,
+            track_count: 2,
+        };
+        let value = json!({
+            "dirPath": "F:/Music",
+            "listId": "local-list",
+            "recursive": true,
+            "addedAt": 123,
+            "trackCount": 2,
+        });
+        assert_eq!(serde_json::to_value(&dir).unwrap(), value);
+        assert_eq!(serde_json::from_value::<LocalWatchDir>(value).unwrap(), dir);
+    }
+
+    #[test]
+    fn local_watch_dir_upsert_roundtrips_and_updates_without_losing_indexed_tracks() {
+        let db = SqliteDb::open_in_memory();
+        let dir_path = r"F:\音乐\Artist's Music";
+        assert!(db.list_local_watch_dirs().unwrap().is_empty());
+        assert_eq!(db.get_local_watch_dir(dir_path).unwrap(), None);
+        assert!(db
+            .get_local_index_entries_for_dir(dir_path)
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.apply_local_index_diff(dir_path, &[], &[], 0).unwrap(), 0);
+
+        db.upsert_local_watch_dir(dir_path, "local'list", true, 100)
+            .unwrap();
+        let mut expected = LocalWatchDir {
+            dir_path: dir_path.to_string(),
+            list_id: "local'list".to_string(),
+            recursive: true,
+            added_at: 100,
+            track_count: 0,
+        };
+        assert_eq!(
+            db.get_local_watch_dir(dir_path).unwrap(),
+            Some(expected.clone())
+        );
+        let entry = local_index_entry(
+            &format!(r"{dir_path}\track.flac"),
+            1234,
+            5678,
+            r#"{"title":"Artist's song"}"#,
+        );
+        db.apply_local_index_diff(dir_path, std::slice::from_ref(&entry), &[], 200)
+            .unwrap();
+        let before = local_index_snapshot(&db);
+        db.upsert_local_watch_dir(dir_path, "replacement", false, 300)
+            .unwrap();
+        db.upsert_local_watch_dir(dir_path, "replacement", false, 300)
+            .unwrap();
+        expected.list_id = "replacement".to_string();
+        expected.recursive = false;
+        expected.added_at = 300;
+        expected.track_count = 1;
+        assert_eq!(
+            db.get_local_watch_dir(dir_path).unwrap(),
+            Some(expected.clone())
+        );
+        assert_eq!(db.list_local_watch_dirs().unwrap(), vec![expected]);
+        assert_eq!(local_index_snapshot(&db), before);
+    }
+
+    #[test]
+    fn local_watch_dirs_are_ordered_by_added_at_with_exact_per_directory_counts() {
+        let db = SqliteDb::open_in_memory();
+        for (dir_path, list_id, recursive, added_at) in [
+            ("music", "parent", true, 300),
+            ("music/live", "nested", false, 100),
+            ("empty", "empty-list", true, 200),
+        ] {
+            db.upsert_local_watch_dir(dir_path, list_id, recursive, added_at)
+                .unwrap();
+        }
+        db.apply_local_index_diff(
+            "music",
+            &[
+                local_index_entry("music/a.flac", 1, 10, "{}"),
+                local_index_entry("music/b.flac", 2, 20, "{}"),
+            ],
+            &[],
+            10,
+        )
+        .unwrap();
+        for dir_path in ["music/live", "unwatched"] {
+            db.apply_local_index_diff(
+                dir_path,
+                &[local_index_entry(
+                    &format!("{dir_path}/c.flac"),
+                    3,
+                    30,
+                    "{}",
+                )],
+                &[],
+                10,
+            )
+            .unwrap();
+        }
+        let dirs = db.list_local_watch_dirs().unwrap();
+        let summary: Vec<_> = dirs
+            .iter()
+            .map(|dir| (dir.dir_path.as_str(), dir.track_count))
+            .collect();
+        assert_eq!(summary, vec![("music/live", 1), ("empty", 0), ("music", 2)]);
+        for dir in dirs {
+            assert_eq!(db.get_local_watch_dir(&dir.dir_path).unwrap(), Some(dir));
+        }
+        assert_eq!(db.get_local_watch_dir("unwatched").unwrap(), None);
+    }
+
+    #[test]
+    fn local_index_diff_adds_updates_and_removes_only_requested_directory_entries() {
+        let db = SqliteDb::open_in_memory();
+        db.upsert_local_watch_dir("music", "local", true, 1)
+            .unwrap();
+        let original = local_index_entry("music/a.flac", 1, 10, r#"{"title":"old"}"#);
+        let removed = local_index_entry("music/b.flac", 2, 20, "{}");
+        let unchanged = local_index_entry("music/c.flac", 3, 30, "raw metadata");
+        let other = local_index_entry("other/a.flac", 4, 40, "{}");
+        assert_eq!(
+            db.apply_local_index_diff(
+                "music",
+                &[original.clone(), removed.clone(), unchanged.clone()],
+                &[],
+                10,
+            )
+            .unwrap(),
+            3
+        );
+        db.apply_local_index_diff("other", std::slice::from_ref(&other), &[], 11)
+            .unwrap();
+        let updated = local_index_entry("music/a.flac", 100, 1000, r#"{"title":"new"}"#);
+        let added = local_index_entry("music/d.flac", 5, 0, "{}");
+        let removals = vec![
+            removed.file_path.clone(),
+            other.file_path.clone(),
+            "missing.flac".to_string(),
+            removed.file_path.clone(),
+        ];
+        for _ in 0..2 {
+            assert_eq!(
+                db.apply_local_index_diff(
+                    "music",
+                    &[updated.clone(), added.clone()],
+                    &removals,
+                    20
+                )
+                .unwrap(),
+                3
+            );
+        }
+        let expected = HashMap::from([
+            (updated.file_path.clone(), updated.clone()),
+            (unchanged.file_path.clone(), unchanged.clone()),
+            (added.file_path.clone(), added.clone()),
+        ]);
+        assert_eq!(
+            db.get_local_index_entries_for_dir("music").unwrap(),
+            expected
+        );
+        assert_eq!(
+            db.get_local_index_entries_for_dir("other").unwrap(),
+            HashMap::from([(other.file_path.clone(), other.clone())])
+        );
+        assert_eq!(
+            db.get_local_watch_dir("music")
+                .unwrap()
+                .unwrap()
+                .track_count,
+            3
+        );
+        assert_eq!(
+            local_index_snapshot(&db),
+            vec![
+                ("music".to_string(), updated.clone(), 20),
+                ("music".to_string(), unchanged, 10),
+                ("music".to_string(), added, 20),
+                ("other".to_string(), other, 11),
+            ]
+        );
+        let before = local_index_snapshot(&db);
+        assert_eq!(db.apply_local_index_diff("music", &[], &[], 99).unwrap(), 3);
+        assert_eq!(local_index_snapshot(&db), before);
+        // Removal happens before upsert, so a path in both inputs is retained.
+        assert_eq!(
+            db.apply_local_index_diff(
+                "music",
+                std::slice::from_ref(&updated),
+                std::slice::from_ref(&updated.file_path),
+                30,
+            )
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            db.get_local_index_entries_for_dir("music").unwrap(),
+            expected
+        );
+        let all_paths: Vec<_> = expected.into_keys().collect();
+        assert_eq!(
+            db.apply_local_index_diff("music", &[], &all_paths, 40)
+                .unwrap(),
+            0
+        );
+        assert!(db
+            .get_local_index_entries_for_dir("music")
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.list_local_watch_dirs().unwrap()[0].track_count, 0);
+    }
+
+    #[test]
+    fn local_index_diff_reassigns_conflicting_paths_and_last_upsert_wins() {
+        let db = SqliteDb::open_in_memory();
+        for dir_path in ["music", "music/live"] {
+            db.upsert_local_watch_dir(dir_path, dir_path, true, 1)
+                .unwrap();
+        }
+        let original = local_index_entry("music/live/a.flac", 1, 10, "{}");
+        let updated = local_index_entry(&original.file_path, 2, 20, "changed");
+        db.apply_local_index_diff("music", std::slice::from_ref(&original), &[], 10)
+            .unwrap();
+        assert_eq!(
+            db.apply_local_index_diff("music/live", &[original, updated.clone()], &[], 20)
+                .unwrap(),
+            1
+        );
+        assert!(db
+            .get_local_index_entries_for_dir("music")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.get_local_index_entries_for_dir("music/live").unwrap(),
+            HashMap::from([(updated.file_path.clone(), updated.clone())])
+        );
+        assert_eq!(
+            db.get_local_watch_dir("music")
+                .unwrap()
+                .unwrap()
+                .track_count,
+            0
+        );
+        assert_eq!(
+            db.get_local_watch_dir("music/live")
+                .unwrap()
+                .unwrap()
+                .track_count,
+            1
+        );
+        assert_eq!(
+            db.apply_local_index_diff("music", &[], &[updated.file_path], 30)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.get_local_index_entries_for_dir("music/live")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn local_index_diff_rolls_back_deletes_inserts_updates_and_timestamps_on_sql_errors() {
+        for (event, blocked_path) in [
+            ("DELETE", "music/b.flac"),
+            ("INSERT", "music/blocked.flac"),
+            ("UPDATE", "music/c.flac"),
+        ] {
+            let db = SqliteDb::open_in_memory();
+            db.upsert_local_watch_dir("music", "local", true, 1)
+                .unwrap();
+            let a = local_index_entry("music/a.flac", 1, 10, "a");
+            let b = local_index_entry("music/b.flac", 2, 20, "b");
+            let c = local_index_entry("music/c.flac", 3, 30, "c");
+            db.apply_local_index_diff("music", &[a.clone(), b.clone(), c], &[], 10)
+                .unwrap();
+            db.apply_local_index_diff(
+                "other",
+                &[local_index_entry("other/a.flac", 4, 40, "d")],
+                &[],
+                11,
+            )
+            .unwrap();
+            let before = local_index_snapshot(&db);
+            let watch_before = db.list_local_watch_dirs().unwrap();
+            let path_column = if event == "DELETE" { "OLD" } else { "NEW" };
+            db.conn
+                .lock()
+                .unwrap()
+                .execute_batch(&format!(
+                    "CREATE TRIGGER fail_local_index BEFORE {event} ON local_file_index \
+                     WHEN {path_column}.file_path = '{blocked_path}' \
+                     BEGIN SELECT RAISE(ABORT, 'forced local index failure'); END;"
+                ))
+                .unwrap();
+            let result = db.apply_local_index_diff(
+                "music",
+                &[
+                    local_index_entry("music/new.flac", 100, 1000, "new"),
+                    local_index_entry("music/c.flac", 300, 3000, "updated"),
+                    local_index_entry("music/blocked.flac", 400, 4000, "blocked"),
+                ],
+                &[a.file_path, b.file_path],
+                20,
+            );
+            assert!(
+                result.unwrap_err().contains("forced local index failure"),
+                "{event}"
+            );
+            assert_eq!(local_index_snapshot(&db), before, "{event}");
+            assert_eq!(db.list_local_watch_dirs().unwrap(), watch_before, "{event}");
+            assert!(db.conn.lock().unwrap().is_autocommit(), "{event}");
+        }
+    }
+
+    #[test]
+    fn local_index_diff_checks_file_size_range_and_rolls_back_overflow() {
+        let db = SqliteDb::open_in_memory();
+        let original = local_index_entry("music/a.flac", i64::MIN, i64::MAX as u64, "{}");
+        db.apply_local_index_diff("music", std::slice::from_ref(&original), &[], 10)
+            .unwrap();
+        assert_eq!(
+            db.get_local_index_entries_for_dir("music").unwrap()[&original.file_path],
+            original
+        );
+        let before = local_index_snapshot(&db);
+        let result = db.apply_local_index_diff(
+            "music",
+            &[
+                local_index_entry("music/new.flac", i64::MAX, 0, ""),
+                local_index_entry("music/overflow.flac", 0, u64::MAX, "{}"),
+            ],
+            &[original.file_path],
+            20,
+        );
+        assert!(result.is_err());
+        assert_eq!(local_index_snapshot(&db), before);
+        assert!(db.conn.lock().unwrap().is_autocommit());
+    }
+
+    #[test]
+    fn local_watch_dir_removal_cleans_index_without_affecting_other_directories() {
+        let db = SqliteDb::open_in_memory();
+        for dir_path in ["music", "music/live", "empty"] {
+            db.upsert_local_watch_dir(dir_path, dir_path, true, 1)
+                .unwrap();
+        }
+        let a = local_index_entry("music/a.flac", 1, 10, "{}");
+        let b = local_index_entry("music/b.flac", 2, 20, "{}");
+        let nested = local_index_entry("music/live/c.flac", 3, 30, "{}");
+        db.apply_local_index_diff("music", &[b.clone(), a.clone()], &[], 10)
+            .unwrap();
+        db.apply_local_index_diff("music/live", std::slice::from_ref(&nested), &[], 11)
+            .unwrap();
+        assert_eq!(
+            db.remove_local_watch_dir("music").unwrap(),
+            vec![a.file_path, b.file_path]
+        );
+        assert_eq!(db.get_local_watch_dir("music").unwrap(), None);
+        assert!(db
+            .get_local_index_entries_for_dir("music")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            local_index_snapshot(&db),
+            vec![("music/live".to_string(), nested, 11)]
+        );
+        assert_eq!(
+            db.get_local_watch_dir("music/live")
+                .unwrap()
+                .unwrap()
+                .track_count,
+            1
+        );
+        assert!(db.remove_local_watch_dir("music").unwrap().is_empty());
+        assert!(db.remove_local_watch_dir("missing").unwrap().is_empty());
+        assert!(db.remove_local_watch_dir("empty").unwrap().is_empty());
+        assert_eq!(db.get_local_watch_dir("empty").unwrap(), None);
+        assert_eq!(db.list_local_watch_dirs().unwrap().len(), 1);
+        // Orphaned index entries are cleaned even if the watch row is absent.
+        db.apply_local_index_diff(
+            "orphan",
+            &[local_index_entry("orphan/a.flac", 0, 0, "{}")],
+            &[],
+            12,
+        )
+        .unwrap();
+        assert_eq!(
+            db.remove_local_watch_dir("orphan").unwrap(),
+            vec!["orphan/a.flac"]
+        );
+        assert!(db
+            .get_local_index_entries_for_dir("orphan")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn local_watch_dir_removal_rolls_back_index_cleanup_if_either_delete_fails() {
+        for table in ["local_file_index", "local_watch_dirs"] {
+            let db = SqliteDb::open_in_memory();
+            db.upsert_local_watch_dir("music", "local", true, 1)
+                .unwrap();
+            db.apply_local_index_diff(
+                "music",
+                &[local_index_entry("music/a.flac", 1, 10, "{}")],
+                &[],
+                10,
+            )
+            .unwrap();
+            let before = local_index_snapshot(&db);
+            let watch_before = db.list_local_watch_dirs().unwrap();
+            db.conn
+                .lock()
+                .unwrap()
+                .execute_batch(&format!(
+                    "CREATE TRIGGER fail_local_watch_removal BEFORE DELETE ON {table} \
+                     BEGIN SELECT RAISE(ABORT, 'forced watch removal failure'); END;"
+                ))
+                .unwrap();
+            assert!(db
+                .remove_local_watch_dir("music")
+                .unwrap_err()
+                .contains("forced watch removal failure"));
+            assert_eq!(local_index_snapshot(&db), before, "{table}");
+            assert_eq!(db.list_local_watch_dirs().unwrap(), watch_before, "{table}");
+            assert!(db.conn.lock().unwrap().is_autocommit(), "{table}");
+        }
+    }
+
+    #[test]
+    fn local_watch_directories_and_index_entries_persist_across_reopening() {
+        let dir = std::env::temp_dir().join(format!(
+            "lx_db_local_watch_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let db_path = dir.join("lx.data.db");
+        let entry = local_index_entry("music/a.flac", 123, 456, r#"{"title":"persisted"}"#);
+        let expected;
+        {
+            let db = SqliteDb::open(&db_path).unwrap();
+            db.upsert_local_watch_dir("music", "local", false, 100)
+                .unwrap();
+            db.apply_local_index_diff("music", std::slice::from_ref(&entry), &[], 200)
+                .unwrap();
+            expected = db.list_local_watch_dirs().unwrap();
+        }
+        {
+            let db = SqliteDb::open(&db_path).unwrap();
+            assert_eq!(db.list_local_watch_dirs().unwrap(), expected);
+            assert_eq!(
+                local_index_snapshot(&db),
+                vec![("music".to_string(), entry, 200)]
+            );
+            assert_eq!(
+                db.remove_local_watch_dir("music").unwrap(),
+                vec!["music/a.flac"]
+            );
+        }
+        {
+            let db = SqliteDb::open(&db_path).unwrap();
+            assert!(db.list_local_watch_dirs().unwrap().is_empty());
+            assert!(local_index_snapshot(&db).is_empty());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn music_url_index_is_created_for_new_and_existing_databases() {
+        for existing_table in [false, true] {
+            let conn = Connection::open_in_memory().unwrap();
+            if existing_table {
+                conn.execute_batch(
+                    "CREATE TABLE music_url (id TEXT NOT NULL, url TEXT NOT NULL);
+                     INSERT INTO music_url VALUES ('legacy', 'legacy-url');",
+                )
+                .unwrap();
+            }
+            // Reinitialization must be idempotent too.
+            init_schema(&conn).unwrap();
+            init_schema(&conn).unwrap();
+            let index_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'index' AND name = 'index_music_url_id'
+                     AND tbl_name = 'music_url'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(index_count, 1);
+            let column: String = conn
+                .query_row("PRAGMA index_info('index_music_url_id')", [], |r| r.get(2))
+                .unwrap();
+            assert_eq!(column, "id");
+            if existing_table {
+                let url: String = conn
+                    .query_row("SELECT url FROM music_url WHERE id = 'legacy'", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(url, "legacy-url");
+            }
+        }
+    }
+
+    #[test]
+    fn music_url_pruning_keeps_exact_newest_rows_at_small_limits() {
+        for limit in [1, 3] {
+            for total in 0..=5 {
+                let mut conn = Connection::open_in_memory().unwrap();
+                init_schema(&conn).unwrap();
+                let tx = conn.transaction().unwrap();
+                for id in 1..=total {
+                    tx.execute(
+                        "INSERT INTO music_url (id, url) VALUES (?1, ?2)",
+                        params![id.to_string(), format!("url-{id}")],
+                    )
+                    .unwrap();
+                }
+                prune_music_url_rows(&tx, limit).unwrap();
+                tx.commit().unwrap();
+                let mut stmt = conn
+                    .prepare("SELECT id FROM music_url ORDER BY rowid")
+                    .unwrap();
+                let ids: Vec<String> = stmt
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                let expected: Vec<String> = ((total - limit).max(0) + 1..=total)
+                    .map(|id| id.to_string())
+                    .collect();
+                assert_eq!(ids, expected, "limit={limit}, total={total}");
+            }
+        }
+    }
+
+    #[test]
+    fn music_url_pruning_preserves_refreshed_duplicate_as_newest() {
+        let db = SqliteDb::open_in_memory();
+        for id in ["1", "2", "3", "4", "5"] {
+            db.save_music_url(id, &format!("url-{id}")).unwrap();
+        }
+        // Simulate duplicate IDs left in an existing cache.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO music_url VALUES ('2', 'stale-duplicate')", [])
+            .unwrap();
+        db.save_music_url("2", "refreshed-url").unwrap();
+        assert_eq!(db.get_music_url_count().unwrap(), 5);
+        {
+            let mut conn = db.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            prune_music_url_rows(&tx, 3).unwrap();
+            tx.commit().unwrap();
+            let ids = collect_ordered_ids(&conn, "SELECT id FROM music_url ORDER BY rowid").unwrap();
+            assert_eq!(ids, vec!["4", "5", "2"]);
+        }
+        assert_eq!(db.get_music_url("2").unwrap(), "refreshed-url");
+        assert_eq!(db.get_music_url_count().unwrap(), 3);
+    }
+
+    #[test]
+    fn save_music_url_enforces_production_row_limit() {
+        let db = SqliteDb::open_in_memory();
+        {
+            let mut conn = db.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for id in 0..MAX_MUSIC_URL_CACHE_ROWS {
+                tx.execute(
+                    "INSERT INTO music_url (id, url) VALUES (?1, 'cached-url')",
+                    params![id.to_string()],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        db.save_music_url("0", "refreshed-url").unwrap();
+        assert_eq!(db.get_music_url_count().unwrap(), MAX_MUSIC_URL_CACHE_ROWS);
+        db.save_music_url("new", "new-url").unwrap();
+        assert_eq!(db.get_music_url_count().unwrap(), MAX_MUSIC_URL_CACHE_ROWS);
+        assert_eq!(db.get_music_url("1").unwrap(), "");
+        assert_eq!(db.get_music_url("0").unwrap(), "refreshed-url");
+        assert_eq!(db.get_music_url("new").unwrap(), "new-url");
+    }
 
     #[test]
     fn sqlite_crud_and_lyric_priority_work() {

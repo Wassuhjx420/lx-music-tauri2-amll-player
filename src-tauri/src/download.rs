@@ -182,12 +182,12 @@ impl DownloadManager {
             let _ = cancel_tx.send(true);
             let _ = tokio::time::timeout(CANCEL_WAIT_TIMEOUT, done.notified()).await;
             if remove_part {
-                let _ = tokio::fs::remove_file(&part_path).await;
+                let _ = remove_part_and_owner(&part_path).await;
                 self.part_paths.remove(id);
             }
         } else if remove_part {
             if let Some((_, part_path)) = self.part_paths.remove(id) {
-                let _ = tokio::fs::remove_file(&part_path).await;
+                let _ = remove_part_and_owner(&part_path).await;
             }
         }
     }
@@ -206,6 +206,44 @@ fn part_path_for(file_path: &Path) -> PathBuf {
     let mut os = file_path.as_os_str().to_os_string();
     os.push(".part");
     PathBuf::from(os)
+}
+
+fn part_owner_path_for(file_path: &Path) -> PathBuf {
+    part_path_for(file_path).with_extension("part.owner")
+}
+
+async fn remove_part_and_owner(part_path: &Path) -> std::io::Result<()> {
+    for path in [part_path.to_path_buf(), part_path.with_extension("part.owner")] {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn prepare_part_resume(file_path: &Path, id: &str) -> std::io::Result<u64> {
+    let part_path = part_path_for(file_path);
+    let owner_path = part_owner_path_for(file_path);
+    let offset = match tokio::fs::metadata(&part_path).await {
+        Ok(meta) => match tokio::fs::read(&owner_path).await {
+            Ok(owner) if owner != id.as_bytes() => {
+                // Different qualities can share a target path, but never a partial body.
+                remove_part_and_owner(&part_path).await?;
+                0
+            }
+            Ok(_) => meta.len(),
+            // Adopt legacy partials that predate owner markers.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => meta.len(),
+            Err(e) => return Err(e),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    // Claim ownership before the request, including cancellation / URL-refresh waits.
+    tokio::fs::write(&owner_path, id.as_bytes()).await?;
+    Ok(offset)
 }
 
 fn parse_content_range_total(value: &str) -> Option<u64> {
@@ -330,10 +368,14 @@ where
             return Ok(DownloadOutcome::Cancelled);
         }
 
-        let resume_offset: u64 = tokio::fs::metadata(&part_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let resume_offset = match prepare_part_resume(&target, id).await {
+            Ok(offset) => offset,
+            Err(e) => {
+                let msg = format!("准备临时下载文件失败: {e}");
+                emit_error(&emit_cb, id, &msg);
+                return Err(msg);
+            }
+        };
 
         let mut request = client
             .get(&current_url)
@@ -375,7 +417,11 @@ where
             416 => {
                 if !range_retry_used {
                     range_retry_used = true;
-                    let _ = tokio::fs::remove_file(&part_path).await;
+                    if let Err(e) = remove_part_and_owner(&part_path).await {
+                        let msg = format!("重置临时下载文件失败: {e}");
+                        emit_error(&emit_cb, id, &msg);
+                        return Err(msg);
+                    }
                     continue 'outer;
                 }
                 let msg = "下载失败：服务器拒绝范围请求 (HTTP 416)".to_string();
@@ -522,6 +568,7 @@ where
             emit_error(&emit_cb, id, &msg);
             return Err(msg);
         }
+        let _ = tokio::fs::remove_file(part_owner_path_for(&target)).await;
         emit_null_action(&emit_cb, id, "complete");
         return Ok(DownloadOutcome::Completed);
     }
@@ -530,7 +577,7 @@ where
 async fn fetch_cover_bytes(
     client: &Client,
     url: &str,
-) -> Result<(Vec<u8>, String), String> {
+) -> Result<(Vec<u8>, Option<String>), String> {
     let resp = client
         .get(url)
         .timeout(COVER_TIMEOUT)
@@ -551,8 +598,7 @@ async fn fetch_cover_bytes(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.split(';').next().unwrap_or("").trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "image/jpeg".to_string());
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("application/octet-stream"));
 
     let mut resp = resp;
     let mut bytes: Vec<u8> = Vec::new();
@@ -630,7 +676,7 @@ pub async fn download_write_meta(
                 // 封面下载失败仅忽略封面，不影响标题 / 歌手 / 专辑 / 歌词写入。
                 if let Ok((bytes, mime)) = fetch_cover_bytes(&client, apic_url).await {
                     cover_bytes = Some(bytes);
-                    cover_mime = Some(mime);
+                    cover_mime = mime;
                 }
             }
         }
@@ -865,6 +911,7 @@ mod tests {
         assert_eq!(outcome, DownloadOutcome::Completed);
         assert_eq!(std::fs::read(&file_path).unwrap(), body);
         assert!(!dir.join("song.flac.part").exists());
+        assert!(!part_owner_path_for(&file_path).exists());
 
         let evts = events.lock().unwrap();
         assert_eq!(evts.first().map(|e| e.action.as_str()), Some("start"));
@@ -984,6 +1031,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_download_resumes_only_for_the_same_quality_owner() {
+        let low_quality = pattern_bytes(16 * 1024);
+        let high_quality: Vec<u8> = low_quality.iter().map(|byte| byte ^ 0xFF).collect();
+        let half = low_quality.len() / 2;
+        let low_srv = low_quality.clone();
+        let high_srv = high_quality.clone();
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let ranges_srv = Arc::clone(&ranges);
+        let base = spawn_test_server(move |req, _| {
+            let body = if req.path == "/song_128k" { &low_srv } else { &high_srv };
+            let range = req.headers.get("range").cloned();
+            ranges_srv.lock().unwrap().push(range.clone());
+            if let Some(range) = range {
+                let offset: usize = range
+                    .strip_prefix("bytes=")
+                    .unwrap()
+                    .trim_end_matches('-')
+                    .parse()
+                    .unwrap();
+                TestResponse {
+                    status: 206,
+                    reason: "Partial Content",
+                    headers: vec![(
+                        "Content-Range".into(),
+                        format!("bytes {offset}-{}/{}", body.len() - 1, body.len()),
+                    )],
+                    body: body[offset..].to_vec(),
+                }
+            } else {
+                TestResponse::ok(body.clone())
+            }
+        })
+        .await;
+
+        let dir = unique_temp_dir("quality-owner");
+        let client = test_client();
+        for (id, expected) in [("song_128k", &low_quality), ("song_320k", &high_quality)] {
+            let file_path = dir.join(format!("{id}.flac"));
+            let part_path = part_path_for(&file_path);
+            let owner_path = part_owner_path_for(&file_path);
+            std::fs::write(&part_path, &low_quality[..half]).unwrap();
+            std::fs::write(&owner_path, "song_128k").unwrap();
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let (_url_tx, url_rx) = mpsc::unbounded_channel();
+            let owner_for_cb = owner_path.clone();
+            let outcome = download_file_stream(
+                &client,
+                id,
+                &format!("{base}/{id}"),
+                &file_path,
+                false,
+                cancel_rx,
+                url_rx,
+                move |evt| {
+                    if evt.action == "progress" {
+                        assert_eq!(std::fs::read_to_string(&owner_for_cb).unwrap(), id);
+                    }
+                },
+            )
+            .await
+            .expect("quality-owned download should complete");
+            assert_eq!(outcome, DownloadOutcome::Completed);
+            assert_eq!(&std::fs::read(&file_path).unwrap(), expected);
+            assert!(!part_path.exists());
+            assert!(!owner_path.exists());
+        }
+        assert_eq!(
+            *ranges.lock().unwrap(),
+            vec![Some(format!("bytes={half}-")), None],
+            "same owner resumes; a different quality must request the complete body"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn stream_download_refreshes_url_on_403() {
         let body = pattern_bytes(64 * 1024);
         let body_srv = body.clone();
@@ -1079,6 +1201,10 @@ mod tests {
             part_path_for(Path::new("C:\\Music\\song.flac")),
             PathBuf::from("C:\\Music\\song.flac.part")
         );
+        assert_eq!(
+            part_owner_path_for(Path::new("C:\\Music\\song.flac")),
+            PathBuf::from("C:\\Music\\song.flac.part.owner")
+        );
     }
 
     #[tokio::test]
@@ -1140,6 +1266,7 @@ mod tests {
         assert_eq!(outcome, DownloadOutcome::Completed);
         assert_eq!(std::fs::read(&file_path).unwrap(), body);
         assert!(!part_path.exists());
+        assert!(!part_owner_path_for(&file_path).exists());
         assert_eq!(saw_range.load(Ordering::SeqCst), 1);
         assert_eq!(saw_plain.load(Ordering::SeqCst), 1);
         assert!(!events.lock().unwrap().iter().any(|e| e.action == "error"));
@@ -1256,6 +1383,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remove_paused_download_deletes_both_part_and_owner() {
+        let dir = unique_temp_dir("remove-owner");
+        let target = dir.join("song.flac");
+        let part_path = part_path_for(&target);
+        let owner_path = part_owner_path_for(&target);
+        std::fs::write(&part_path, b"partial").unwrap();
+        std::fs::write(&owner_path, "task-remove").unwrap();
+        let manager = DownloadManager::new();
+        manager.part_paths.insert("task-remove".into(), part_path.clone());
+
+        manager.remove_task("task-remove", false).await;
+        assert!(part_path.exists());
+        assert!(owner_path.exists());
+        manager.remove_task("task-remove", true).await;
+        assert!(!part_path.exists());
+        assert!(!owner_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_cover_preserves_missing_or_generic_mime_for_sniffing() {
+        let body = b"\x89PNG\r\n\x1a\ncover".to_vec();
+        let body_srv = body.clone();
+        let base = spawn_test_server(move |req, _| {
+            let mut resp = TestResponse::ok(body_srv.clone());
+            let content_type = match req.path.as_str() {
+                "/empty" => Some(""),
+                "/generic" => Some("application/octet-stream; charset=binary"),
+                "/png" => Some("image/png; charset=binary"),
+                _ => None,
+            };
+            if let Some(content_type) = content_type {
+                resp.headers.push(("Content-Type".into(), content_type.into()));
+            }
+            resp
+        })
+        .await;
+        let client = test_client();
+        for (path, expected_mime) in [
+            ("missing", None),
+            ("empty", None),
+            ("generic", None),
+            ("png", Some("image/png")),
+        ] {
+            let (bytes, mime) = fetch_cover_bytes(&client, &format!("{base}/{path}"))
+                .await
+                .expect("cover fetch");
+            assert_eq!(bytes, body);
+            assert_eq!(mime.as_deref(), expected_mime);
+        }
+    }
+
+    #[tokio::test]
     async fn stream_download_cancel_during_body_preserves_part() {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -1333,6 +1513,10 @@ mod tests {
             .expect("cancel is Ok(Cancelled)");
         assert_eq!(outcome, DownloadOutcome::Cancelled);
         assert!(part_path.exists(), "partial file must be preserved for resume");
+        assert_eq!(
+            std::fs::read_to_string(part_owner_path_for(&file_path)).unwrap(),
+            "task-cancel"
+        );
         assert!(!file_path.exists());
         assert!(!events.lock().unwrap().iter().any(|e| e.action == "complete"));
 

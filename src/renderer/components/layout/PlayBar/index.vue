@@ -315,6 +315,9 @@ export default {
     const hoverRatio = ref(null)
     const scrubberWidth = ref(0)
     let disposeScrubDrag = null
+    let dragRect = null
+    let hoverRaf = 0
+    let hoverClientX = 0
 
     const {
       nowPlayTimeStr,
@@ -390,27 +393,30 @@ export default {
     ))
 
     const handleScrubPointerMove = (e) => {
-      if (e.pointerType === 'touch') return
-      const el = scrubberRef.value
-      if (!el) return
-      const rect = el.getBoundingClientRect()
-      scrubberWidth.value = rect.width
-      const x = Math.min(rect.width, Math.max(0, e.clientX - rect.left))
-      hoverX.value = x
-      hoverRatio.value = rect.width > 0 ? x / rect.width : null
+      if (e.pointerType === 'touch' || !scrubberRef.value) return
+      hoverClientX = e.clientX
+      if (hoverRaf) return
+      hoverRaf = requestAnimationFrame(() => {
+        hoverRaf = 0
+        const el = scrubberRef.value
+        if (!el) return
+        const rect = dragRect ?? el.getBoundingClientRect()
+        scrubberWidth.value = rect.width
+        const x = Math.min(rect.width, Math.max(0, hoverClientX - rect.left))
+        hoverX.value = x
+        hoverRatio.value = rect.width > 0 ? x / rect.width : null
+      })
     }
 
     const handleScrubPointerLeave = () => {
+      if (hoverRaf) cancelAnimationFrame(hoverRaf)
+      hoverRaf = 0
       hoverRatio.value = null
     }
 
     const computeRatio = (clientX) => {
-      const el = scrubberRef.value
-      if (!el) return 0
-      const rect = el.getBoundingClientRect()
-      scrubberWidth.value = rect.width
-      if (rect.width <= 0) return 0
-      return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
+      if (!dragRect || dragRect.width <= 0) return 0
+      return Math.min(1, Math.max(0, (clientX - dragRect.left) / dragRect.width))
     }
 
     const setupScrubberDrag = () => {
@@ -422,6 +428,8 @@ export default {
         focusOnStart: false,
         enabled: () => playProgress.maxPlayTime > 0,
         start(event) {
+          dragRect = scrubberRef.value.getBoundingClientRect()
+          scrubberWidth.value = dragRect.width
           dragging.value = true
           dragProgress.value = computeRatio(event.clientX)
         },
@@ -431,6 +439,7 @@ export default {
         end(_, info) {
           if (!dragging.value) return
           dragging.value = false
+          dragRect = null
           if (info.released && playProgress.maxPlayTime > 0) {
             window.app_event.setProgress(dragProgress.value * playProgress.maxPlayTime)
           }
@@ -471,6 +480,8 @@ export default {
     window.app_event.on('myListUpdate', handleListUpdate)
 
     onBeforeUnmount(() => {
+      handleScrubPointerLeave()
+      dragRect = null
       disposeScrubDrag?.()
       disposeScrubDrag = null
       window.app_event.off('myListUpdate', handleListUpdate)

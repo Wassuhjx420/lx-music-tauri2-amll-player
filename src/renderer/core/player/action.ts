@@ -11,13 +11,14 @@ import {
   setMusicInfo,
   setPlay,
   setAllStatus,
+  addPlayedList,
   removeTempPlayList,
   setPlayListId,
   removePlayedList,
   updatePlayIndex,
   setLyricLoading,
 } from '@renderer/store/player/action'
-import { setProgress } from '@renderer/store/player/playProgress'
+import { setProgress, setMaxplayTime } from '@renderer/store/player/playProgress'
 import { appSetting } from '@renderer/store/setting'
 import { getMusicUrl, getPicPath, getLyricInfo } from '../music/index'
 import { resolveAudioProxyUrl } from '@renderer/utils/audioProxy'
@@ -27,7 +28,7 @@ import { onWindowWake, recordForegroundActivity } from '@renderer/core/windowLif
 import { filterList } from './utils'
 import { requestMsg } from '@renderer/utils/message'
 import { getRandom } from '@renderer/utils/index'
-import { arrShuffle } from '@common/utils/common'
+import { arrShuffle, parsePlayTimeInterval } from '@common/utils/common'
 import { addListMusics, getListMusics } from '@renderer/store/list/action'
 import { cancelPendingUnlike, markPendingUnlike } from '@renderer/store/library/pendingUnlike'
 import { loveList } from '@renderer/store/list/state'
@@ -615,6 +616,55 @@ const handlePlay = () => {
 
   loadTrackLyric(musicInfo)
   scheduleNextTrackPrefetch(musicInfo.id)
+}
+
+let gaplessTransitioning = false
+export const isGaplessTransitioning = () => gaplessTransitioning
+
+export const applyGaplessTransition = (targetInfo: LX.Player.PlayMusicInfo, durationSec?: number): void => {
+  const { listId, musicInfo, isTempPlay } = targetInfo
+  lastTrackSwitchDir.value = 'next'
+  window.lx.isPlayedStop = false
+  resetRandomNextMusicInfo()
+  clearDelayNextTimeout()
+  clearLoadTimeout()
+  if (cancelDelayRetry) cancelDelayRetry()
+  gettingUrlId = ''
+
+  if (isTempPlay) {
+    const head = tempPlayList[0]
+    if (head?.musicInfo.id === musicInfo.id && head.listId === listId) removeTempPlayList(0)
+  } else if (appSetting['player.togglePlayMethod'] === 'random') {
+    addPlayedList(targetInfo)
+  }
+
+  // This updates display metadata, resets progress/lyrics, and emits musicToggled once.
+  // Unlike handlePlay, it does not stop or reload Rust's already-playing resource.
+  gaplessTransitioning = true
+  try {
+    setPlayMusicInfo(listId, musicInfo, isTempPlay)
+  } finally {
+    gaplessTransitioning = false
+  }
+  setPlay(true)
+  setAllStatus('')
+  const track = 'progress' in musicInfo ? musicInfo.metadata.musicInfo : musicInfo
+  setMaxplayTime(durationSec != null && Number.isFinite(durationSec) && durationSec > 0
+    ? durationSec
+    : parsePlayTimeInterval(track.interval))
+  recordForegroundActivity('track')
+  warmUpLyricConnections()
+
+  void getPicPath({ musicInfo, listId }).then((url: string) => {
+    if (musicInfo.id !== playMusicInfo.musicInfo?.id || url === _musicInfo.pic) return
+    setMusicInfo({ pic: url })
+    window.app_event.picUpdated()
+  }).catch(_ => _)
+
+  loadTrackLyric(musicInfo)
+  scheduleNextTrackPrefetch(musicInfo.id)
+  syncQueueToRust(true)
+  window.app_event.play()
 }
 
 /**

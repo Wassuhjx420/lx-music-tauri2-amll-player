@@ -2,7 +2,7 @@ const isMac = false
 const isWin = true
 
 const defaultSetting: LX.AppSetting = {
-  version: '2.1.0',
+  version: '2.2.0',
 
   'common.windowSizeId': 3,
   'common.windowWidth': 0,
@@ -43,6 +43,9 @@ const defaultSetting: LX.AppSetting = {
   'player.isMaxOutputChannelCount': false,
   'player.mediaDeviceId': 'default',
   'player.wasapiExclusive': false,
+  'player.gaplessPlayback': true,
+  'player.replayGainMode': 'off',
+  'player.replayGainPreAmp': 0,
   'player.isMediaDeviceRemovedStopPlay': false,
   'player.isShowLyricTranslation': false,
   'player.isShowLyricRoma': false,

@@ -54,9 +54,16 @@ export interface RustAudioSnapshot {
   errorCode?: number | null
 }
 
+export interface GaplessTransitionPayload {
+  fromEpoch: number
+  toEpoch: number
+  durationMs: number
+}
+
 type Noop = () => void
 type LowFreqListener = (value: number) => void
 type SpectrumListener = (bins: Uint8Array) => void
+type GaplessTransitionListener = (payload: GaplessTransitionPayload) => void
 
 let created = false
 let tauriUnlistens: UnlistenFn[] = []
@@ -146,6 +153,7 @@ const eqListeners: Record<string, Set<Noop>> = {
 const lowFreqListeners = new Set<LowFreqListener>()
 const spectrumListeners = new Set<SpectrumListener>()
 const deviceChangeListeners = new Set<Noop>()
+const gaplessTransitionListeners = new Set<GaplessTransitionListener>()
 
 const lowFreqSubKeys = new Set<string>()
 const fullBinsSubKeys = new Set<string>()
@@ -235,6 +243,13 @@ export const onAudioDeviceChanged = (listener: Noop): Noop => {
   deviceChangeListeners.add(listener)
   return () => {
     deviceChangeListeners.delete(listener)
+  }
+}
+
+export const onGaplessTransition = (cb: GaplessTransitionListener): Noop => {
+  gaplessTransitionListeners.add(cb)
+  return () => {
+    gaplessTransitionListeners.delete(cb)
   }
 }
 
@@ -554,6 +569,24 @@ export const createAudio = () => {
   onWindowFocus(() => {
     void syncAudioClockFromSnapshot()
   })
+  void listen<GaplessTransitionPayload>('audio_gapless_transition', (evt) => {
+    const payload = evt.payload
+    if (payload.toEpoch <= activeEpoch) return
+    activeEpoch = payload.toEpoch
+    hasLoaded = true
+    playing = true
+    paused = false
+    durationSec = payload.durationMs > 0 ? payload.durationMs / 1000 : 0
+    resumeClock(0)
+    for (const cb of [...gaplessTransitionListeners]) {
+      try {
+        cb(payload)
+      } catch {}
+    }
+    emitCallbacks('timeupdate')
+  }).then((unlisten) => {
+    tauriUnlistens.push(unlisten)
+  })
   void listen<Record<string, any>>('audio_progress', (evt) => {
     handleAudioProgressPayload(evt.payload)
   }).then((unlisten) => {
@@ -644,6 +677,20 @@ export interface ExclusiveModeResult {
 export const setWasapiExclusive = async(enabled: boolean): Promise<ExclusiveModeResult | null> => {
   if (!hasTauri()) return null
   return invoke<ExclusiveModeResult>('audio_set_exclusive_mode', { enabled })
+}
+
+export const setGaplessPlayback = async(enabled: boolean): Promise<void> => {
+  if (!hasTauri()) return
+  await invoke('audio_set_gapless', { enabled })
+}
+
+export const setReplayGain = async(
+  mode: 'off' | 'track' | 'album',
+  preAmpDb: number,
+  preventClipping = true,
+): Promise<void> => {
+  if (!hasTauri()) return
+  await invoke('audio_set_replay_gain', { mode, preAmpDb, preventClipping })
 }
 
 export const getAnalyser = (): AnalyserNode | null => {
@@ -792,6 +839,21 @@ export const setPitchShifter = (val: number) => {
 
 // Rust WASAPI output supports changing output devices dynamically without blocking DSP/visualizer
 export const hasInitedAdvancedAudioFeatures = (): boolean => false
+
+export const preloadNextAudio = async(src: string): Promise<number | null> => {
+  if (!hasTauri() || !src) return null
+  try {
+    return await invoke<number>('audio_preload_next', { src })
+  } catch (err) {
+    console.error('[player] audio_preload_next failed:', err)
+    return null
+  }
+}
+
+export const clearPreloadNextAudio = async(): Promise<void> => {
+  if (!hasTauri()) return
+  await invoke('audio_clear_next').catch(() => {})
+}
 
 export const setResource = (src: string) => {
   currentSrc = src

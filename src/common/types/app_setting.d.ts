@@ -200,6 +200,21 @@ declare global {
       'player.wasapiExclusive': boolean
 
       /**
+       * 是否启用无缝播放
+       */
+      'player.gaplessPlayback': boolean
+
+      /**
+       * ReplayGain 音量归一化模式
+       */
+      'player.replayGainMode': 'off' | 'track' | 'album'
+
+      /**
+       * ReplayGain 前置增益（dB）
+       */
+      'player.replayGainPreAmp': number
+
+      /**
        * 是否在音频输出设备更改时暂停播放
        */
       'player.isMediaDeviceRemovedStopPlay': boolean

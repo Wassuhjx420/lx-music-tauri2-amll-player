@@ -1,7 +1,7 @@
 import { onBeforeUnmount, watch } from '@common/utils/vueTools'
-import { onTimeupdate, getCurrentTime } from '@renderer/plugins/player'
+import { onTimeupdate, getCurrentTime, preloadNextAudio, clearPreloadNextAudio } from '@renderer/plugins/player'
 import { playProgress } from '@renderer/store/player/playProgress'
-import { isPlay, musicInfo } from '@renderer/store/player/state'
+import { isPlay, musicInfo, playMusicInfo, playerListRevision, tempPlayList, playInfo } from '@renderer/store/player/state'
 import { onWindowDeepSleep } from '@renderer/core/windowLifecycle'
 // import { getList } from '@renderer/store/utils'
 import { getNextPlayMusicInfo, resetRandomNextMusicInfo } from '@renderer/core/player'
@@ -78,12 +78,29 @@ const checkMusicUrl = async(url: string): Promise<boolean> => {
   })
 }
 
+let stagedGapless: { nextEpoch: number, info: LX.Player.PlayMusicInfo, url: string } | null = null
+let preloadGeneration = 0
+
+export const consumeStagedGaplessTarget = (toEpoch: number): LX.Player.PlayMusicInfo | null => {
+  if (stagedGapless?.nextEpoch !== toEpoch) return null
+  const { info } = stagedGapless
+  stagedGapless = null
+  return info
+}
+
+export const clearStagedGaplessTarget = () => {
+  stagedGapless = null
+  void clearPreloadNextAudio()
+}
+
 const preloadMusicInfo = {
   isLoading: false,
   preProgress: 0,
   info: null as LX.Player.PlayMusicInfo | null,
 }
 const resetPreloadInfo = () => {
+  preloadGeneration++
+  clearStagedGaplessTarget()
   preloadMusicInfo.preProgress = 0
   preloadMusicInfo.info = null
   preloadMusicInfo.isLoading = false
@@ -91,28 +108,44 @@ const resetPreloadInfo = () => {
 }
 const preloadNextMusicUrl = async(curTime: number) => {
   if (preloadMusicInfo.isLoading || curTime - preloadMusicInfo.preProgress < 3) return
+  const generation = preloadGeneration
+  const activeTrack = playMusicInfo.musicInfo
+  const isCurrent = () => generation === preloadGeneration && activeTrack === playMusicInfo.musicInfo
+  const canStageGapless = () => isCurrent() && appSetting['player.gaplessPlayback'] !== false && hasTauri()
   preloadMusicInfo.isLoading = true
   console.log('preload next music url')
-  const info = await getNextPlayMusicInfo()
-  if (info) {
+  try {
+    const info = await getNextPlayMusicInfo()
+    if (!info || !isCurrent()) return
     preloadMusicInfo.info = info
-    const url = await getMusicUrl({ musicInfo: info.musicInfo }).catch(() => '')
-    if (url) {
-      console.log('preload url', url)
-      const result = await checkMusicUrl(url)
-      if (!result) {
-        const url = await getMusicUrl({ musicInfo: info.musicInfo, isRefresh: true }).catch(() => '')
-        void checkMusicUrl(url)
-        console.log('preload url refresh', url)
-      }
+    let url = await getMusicUrl({ musicInfo: info.musicInfo }).catch(() => '')
+    if (!url || !isCurrent()) return
+    console.log('preload url', url)
+    if (!await checkMusicUrl(url)) {
+      if (!isCurrent()) return
+      url = await getMusicUrl({ musicInfo: info.musicInfo, isRefresh: true }).catch(() => '')
+      if (!url || !isCurrent()) return
+      console.log('preload url refresh', url)
+      if (!await checkMusicUrl(url)) return
     }
+    if (!canStageGapless()) return
+    const nextEpoch = await preloadNextAudio(url)
+    if (!canStageGapless()) {
+      void clearPreloadNextAudio()
+      return
+    }
+    if (nextEpoch != null) stagedGapless = { nextEpoch, info, url }
+  } catch (err) {
+    console.warn('[player] preload next music failed:', err)
+  } finally {
+    if (generation === preloadGeneration) preloadMusicInfo.isLoading = false
   }
-  preloadMusicInfo.isLoading = false
 }
 
 export default () => {
   const setProgress = (time: number) => {
     if (!musicInfo.id) return
+    resetPreloadInfo()
     preloadMusicInfo.preProgress = time
   }
 
@@ -121,11 +154,20 @@ export default () => {
   }
 
   watch(() => appSetting['player.togglePlayMethod'], () => {
-    if (!preloadMusicInfo.info || preloadMusicInfo.info.isTempPlay) return
     resetRandomNextMusicInfo()
-    preloadMusicInfo.info = null
+    resetPreloadInfo()
     preloadMusicInfo.preProgress = playProgress.nowPlayTime
-  })
+  }, { flush: 'sync' })
+
+  watch(() => appSetting['player.gaplessPlayback'], resetPreloadInfo, { flush: 'sync' })
+
+  watch(
+    [() => playerListRevision.value, () => tempPlayList.length, () => playInfo.playIndex],
+    () => {
+      if (preloadMusicInfo.info != null || preloadMusicInfo.isLoading || stagedGapless != null) resetPreloadInfo()
+    },
+    { flush: 'sync' },
+  )
 
   window.app_event.on('setProgress', setProgress)
   window.app_event.on('musicToggled', handleSetPlayInfo)
@@ -146,6 +188,7 @@ export default () => {
   onBeforeUnmount(() => {
     rOnDeepSleep()
     rOnTimeupdate()
+    resetPreloadInfo()
     window.app_event.off('setProgress', setProgress)
     window.app_event.off('musicToggled', handleSetPlayInfo)
   })

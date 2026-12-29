@@ -1161,13 +1161,14 @@ export const extractTranslationsFromLocalTtml = (localTtml: string): {
     const pElements = Array.from(doc.getElementsByTagName('p'))
 
     // 2. Map <text for="key"> onto timestamps via <p> if present, or extract inline x-translation
+    const hasHeaderTransMap = map.size > 0
     const hasInlineTrans = pElements.some(p => Boolean(extractInlineTtmlTranslation(p)))
     for (let i = 0; i < pElements.length; i++) {
       const p = pElements[i]
       const key = p.getAttribute('itunes:key') ?? p.getAttributeNS(ITUNES_NAMESPACE, 'key') ?? p.getAttribute('key')
       const begin = p.getAttribute('begin')
       let text = ''
-      if (map.size) {
+      if (hasHeaderTransMap) {
         text = (key ? map.get(key) : undefined) ?? map.get(`L${i + 1}`) ?? map.get(`line_${i + 1}`) ?? ''
       } else if (hasInlineTrans) {
         text = extractInlineTtmlTranslation(p)

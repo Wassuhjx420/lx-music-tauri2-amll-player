@@ -19,6 +19,15 @@ const SUPPORTED_EXTS: &[&str] = &[
     "mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma", "ape", "aiff", "aif",
 ];
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayGainInfo {
+    pub track_gain_db: Option<f32>,
+    pub track_peak: Option<f32>,
+    pub album_gain_db: Option<f32>,
+    pub album_peak: Option<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalAudioMeta {
@@ -30,6 +39,10 @@ pub struct LocalAudioMeta {
     pub interval: String, // "mm:ss" 或空串
     pub ext: String,      // 不含前导点，小写，如 "flac" / "mp3"
     pub file_size: u64,
+    #[serde(default)]
+    pub mtime_ms: i64,
+    #[serde(default)]
+    pub replay_gain: Option<ReplayGainInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,18 +90,112 @@ fn pick_tag(tagged_file: &lofty::file::TaggedFile) -> Option<&Tag> {
     tagged_file.primary_tag().or_else(|| tagged_file.first_tag())
 }
 
+fn parse_replay_gain_db(value: &str) -> Option<f32> {
+    let value = value.trim().to_ascii_lowercase();
+    let number = value.strip_suffix("db").unwrap_or(&value).trim();
+    number.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_replay_gain_peak(value: &str) -> Option<f32> {
+    value
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn parse_r128_gain_db(value: &str) -> Option<f32> {
+    // Opus/Vorbis R128 gains are signed Q7.8, referenced to -23 LUFS.
+    // ReplayGain uses -18 LUFS, hence the +5 dB reference adjustment.
+    value.trim().parse::<i16>().ok().map(|v| v as f32 / 256.0 + 5.0)
+}
+
+fn replay_gain_item_key(item: &TagItem) -> Option<String> {
+    let raw = match item.key() {
+        ItemKey::ReplayGainTrackGain => "REPLAYGAIN_TRACK_GAIN",
+        ItemKey::ReplayGainTrackPeak => "REPLAYGAIN_TRACK_PEAK",
+        ItemKey::ReplayGainAlbumGain => "REPLAYGAIN_ALBUM_GAIN",
+        ItemKey::ReplayGainAlbumPeak => "REPLAYGAIN_ALBUM_PEAK",
+        // Lofty normally maps TXXX descriptions to ItemKey, but also handle
+        // generic user-text items and explicitly prefixed freeform keys.
+        ItemKey::Unknown(key) if key.eq_ignore_ascii_case("TXXX") => item.description(),
+        ItemKey::Unknown(key) => key,
+        _ => return None,
+    };
+    let upper = raw.trim().to_ascii_uppercase();
+    let key = upper
+        .strip_prefix("----:COM.APPLE.ITUNES:")
+        .or_else(|| upper.strip_prefix("TXXX:"))
+        .unwrap_or(&upper);
+    Some(key.trim().to_string())
+}
+
+fn extract_replay_gain_from_file(tagged_file: &lofty::file::TaggedFile) -> Option<ReplayGainInfo> {
+    let mut info = ReplayGainInfo::default();
+    let mut r128_track = None;
+    let mut r128_album = None;
+    for tag in tagged_file.tags() {
+        for item in tag.items() {
+            let Some(key) = replay_gain_item_key(item) else {
+                continue;
+            };
+            let Some(text) = item.value().text() else {
+                continue;
+            };
+            for value in text.split('\0') {
+                match key.as_str() {
+                    "REPLAYGAIN_TRACK_GAIN" => {
+                        info.track_gain_db = info.track_gain_db.or_else(|| parse_replay_gain_db(value));
+                    }
+                    "REPLAYGAIN_TRACK_PEAK" => {
+                        info.track_peak = info.track_peak.or_else(|| parse_replay_gain_peak(value));
+                    }
+                    "REPLAYGAIN_ALBUM_GAIN" => {
+                        info.album_gain_db = info.album_gain_db.or_else(|| parse_replay_gain_db(value));
+                    }
+                    "REPLAYGAIN_ALBUM_PEAK" => {
+                        info.album_peak = info.album_peak.or_else(|| parse_replay_gain_peak(value));
+                    }
+                    "R128_TRACK_GAIN" => r128_track = r128_track.or_else(|| parse_r128_gain_db(value)),
+                    "R128_ALBUM_GAIN" => r128_album = r128_album.or_else(|| parse_r128_gain_db(value)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Prefer explicit ReplayGain over R128 irrespective of tag/item ordering.
+    info.track_gain_db = info.track_gain_db.or(r128_track);
+    info.album_gain_db = info.album_gain_db.or(r128_album);
+    (info != ReplayGainInfo::default()).then_some(info)
+}
+
+pub fn read_replay_gain(path: &Path) -> Option<ReplayGainInfo> {
+    let tagged_file = lofty::read_from_path(path).ok()?;
+    extract_replay_gain_from_file(&tagged_file)
+}
+
 pub fn read_local_meta(path: &Path) -> Result<LocalAudioMeta, String> {
     if !path.is_file() {
         return Err(format!("文件不存在: {}", path.display()));
     }
-    let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let metadata = fs::metadata(path).ok();
+    let file_size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime_ms = metadata
+        .and_then(|m| m.modified().ok())
+        .map(|time| match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
+            Err(e) => -i64::try_from(e.duration().as_millis()).unwrap_or(i64::MAX),
+        })
+        .unwrap_or(0);
     let ext = normalize_ext(path);
     let mut name = file_stem_name(path);
     let mut singer = String::new();
     let mut album_name = String::new();
     let mut duration_ms = 0u64;
+    let mut replay_gain = None;
 
     if let Ok(tagged_file) = lofty::read_from_path(path) {
+        replay_gain = extract_replay_gain_from_file(&tagged_file);
         if let Some(tag) = pick_tag(&tagged_file) {
             if let Some(title) = tag.title() {
                 let title = title.trim();
@@ -118,6 +225,8 @@ pub fn read_local_meta(path: &Path) -> Result<LocalAudioMeta, String> {
         interval,
         ext,
         file_size,
+        mtime_ms,
+        replay_gain,
     })
 }
 
@@ -282,12 +391,30 @@ pub fn read_embedded_lyric(path: &Path) -> Result<Option<String>, String> {
 }
 
 fn mime_type_from_str(mime: Option<&str>, bytes: &[u8]) -> Option<MimeType> {
+    // Image bytes are authoritative: cover servers may mislabel PNG/WebP as JPEG.
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(MimeType::Png);
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(MimeType::Jpeg);
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(&b"WEBP"[..]) {
+        // lofty 0.22 has no dedicated WebP variant.
+        return Some(MimeType::Unknown("image/webp".to_string()));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(MimeType::Gif);
+    }
+
     let normalized = mime
         .map(|m| m.trim().to_ascii_lowercase())
         .filter(|m| !m.is_empty());
     if let Some(m) = normalized {
         if m.contains("png") {
             return Some(MimeType::Png);
+        }
+        if m.contains("webp") {
+            return Some(MimeType::Unknown("image/webp".to_string()));
         }
         if m.contains("gif") {
             return Some(MimeType::Gif);
@@ -301,16 +428,6 @@ fn mime_type_from_str(mime: Option<&str>, bytes: &[u8]) -> Option<MimeType> {
         if m.contains("jpeg") || m.contains("jpg") {
             return Some(MimeType::Jpeg);
         }
-    }
-    // Sniff magic bytes.
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return Some(MimeType::Png);
-    }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some(MimeType::Jpeg);
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some(MimeType::Gif);
     }
     None
 }
@@ -436,6 +553,97 @@ mod tests {
     }
 
     #[test]
+    fn replay_gain_db_accepts_optional_units_and_rejects_non_finite_or_junk() {
+        for (text, expected) in [
+            ("-6.42 dB", -6.42), ("+1.25dB", 1.25), (" 0 DB ", 0.0),
+            (" -3.5 ", -3.5), ("1e1 db", 10.0),
+        ] {
+            assert_eq!(parse_replay_gain_db(text), Some(expected));
+        }
+        for text in ["", "dB", "NaN dB", "inf", "-Infinity dB", "1e99", "-6 db junk", "1,5"] {
+            assert_eq!(parse_replay_gain_db(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn replay_gain_peak_requires_a_finite_positive_linear_value() {
+        for (text, expected) in [(" 0.9876 ", 0.9876), ("1.25", 1.25), ("1e-3", 0.001)] {
+            assert_eq!(parse_replay_gain_peak(text), Some(expected));
+        }
+        for text in ["", "0", "-0", "-1", "NaN", "inf", "1e99", "0.9 dB", "0.5x"] {
+            assert_eq!(parse_replay_gain_peak(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn r128_gain_converts_signed_q7_8_and_reference_level() {
+        for (text, expected) in [("0", 5.0), (" -2560 ", -5.0), ("+1280", 10.0), ("-32768", -123.0), ("32767", 132.9961)] {
+            assert_eq!(parse_r128_gain_db(text), Some(expected));
+        }
+        for text in ["", "NaN", "256.0", "256 dB", "32768", "-32769", "999999999999"] {
+            assert_eq!(parse_r128_gain_db(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn replay_gain_scans_all_tags_freeform_keys_descriptions_and_r128_fallback() {
+        use lofty::file::{FileType, TaggedFile};
+        use lofty::properties::FileProperties;
+        use lofty::tag::TagType;
+        let mut first = Tag::new(TagType::Id3v2);
+        for (key, value) in [("r128_track_gain", "-2560"), ("R128_ALBUM_GAIN", "-1280"), ("replaygain_track_gain", "NaN dB")] {
+            first.push_unchecked(TagItem::new(ItemKey::Unknown(key.into()), ItemValue::Text(value.into())));
+        }
+        let mut second = Tag::new(TagType::Ape);
+        for (key, value) in [("----:com.apple.iTunes:RePlAyGaIn_TrAcK_GaIn", "-6.42 dB"), ("TXXX:replaygain_track_peak", "0\0NaN\00.99")] {
+            second.push_unchecked(TagItem::new(ItemKey::Unknown(key.into()), ItemValue::Text(value.into())));
+        }
+        let mut described = TagItem::new(ItemKey::Unknown("TXXX".into()), ItemValue::Text("1.1".into()));
+        described.set_description("replaygain_album_peak".into());
+        second.push_unchecked(described);
+        let file = TaggedFile::new(FileType::Wav, FileProperties::default(), vec![first, second]);
+        assert_eq!(extract_replay_gain_from_file(&file), Some(ReplayGainInfo {
+            track_gain_db: Some(-6.42), track_peak: Some(0.99), album_gain_db: Some(0.0), album_peak: Some(1.1),
+        }));
+    }
+
+    #[test]
+    fn replay_gain_tagged_wav_roundtrip_and_metadata_defaults() {
+        use lofty::id3::v2::Id3v2Tag;
+        use lofty::tag::TagExt;
+        let path = unique_temp_file("replay_gain.wav");
+        build_minimal_wav(&path, 8000);
+        assert_eq!(read_replay_gain(&path), None);
+        let mut tag = Id3v2Tag::new();
+        for (key, value) in [
+            ("replaygain_track_gain", "-6.42 dB"), ("REPLAYGAIN_TRACK_PEAK", "0.98"),
+            ("r128_album_gain", "-2560"), ("REPLAYGAIN_ALBUM_PEAK", "1.1"),
+        ] {
+            tag.insert_user_text(key.into(), value.into());
+        }
+        tag.save_to_path(&path, WriteOptions::default()).unwrap();
+        let expected = ReplayGainInfo { track_gain_db: Some(-6.42), track_peak: Some(0.98), album_gain_db: Some(-5.0), album_peak: Some(1.1) };
+        assert_eq!(read_replay_gain(&path), Some(expected.clone()));
+        let meta = read_local_meta(&path).unwrap();
+        assert_eq!(meta.replay_gain, Some(expected));
+        let modified_ms = fs::metadata(&path).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        assert_eq!(meta.mtime_ms, modified_ms);
+        assert!(meta.mtime_ms > 0);
+        let mut json = serde_json::to_value(&meta).unwrap();
+        assert!(json["replayGain"]["trackGainDb"].is_number());
+        json.as_object_mut().unwrap().remove("mtimeMs");
+        json.as_object_mut().unwrap().remove("replayGain");
+        let legacy: LocalAudioMeta = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.mtime_ms, 0);
+        assert_eq!(legacy.replay_gain, None);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read_replay_gain(&path), None);
+        fs::write(&path, b"not audio").unwrap();
+        assert_eq!(read_replay_gain(&path), None);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn supported_ext_and_interval_formatting() {
         assert!(is_supported_audio_ext("mp3"));
         assert!(is_supported_audio_ext("FLAC"));
@@ -448,6 +656,55 @@ mod tests {
         assert_eq!(format_interval(225_000), "03:45");
         assert_eq!(format_interval(3_723_000), "62:03");
         assert_eq!(format_interval(3_722_999), "62:02");
+    }
+
+    #[test]
+    fn cover_magic_bytes_override_missing_or_incorrect_mime() {
+        let png = minimal_png();
+        for mime in [None, Some(""), Some("application/octet-stream"), Some("image/jpeg")] {
+            assert_eq!(mime_type_from_str(mime, &png), Some(MimeType::Png));
+        }
+        for (bytes, expected) in [
+            (&b"\xFF\xD8\xFFjpeg"[..], MimeType::Jpeg),
+            (&b"RIFF\x00\x00\x00\x00WEBP"[..], MimeType::Unknown("image/webp".into())),
+            (&b"GIF87a"[..], MimeType::Gif),
+            (&b"GIF89a"[..], MimeType::Gif),
+        ] {
+            assert_eq!(mime_type_from_str(None, bytes), Some(expected.clone()));
+            assert_eq!(mime_type_from_str(Some("image/png"), bytes), Some(expected));
+        }
+        for bytes in [&b""[..], &b"RIFF"[..], &b"RIFF\x00\x00\x00\x00WAVE"[..]] {
+            assert_eq!(mime_type_from_str(None, bytes), None);
+        }
+        assert_eq!(mime_type_from_str(Some(" image/jpeg "), b"unknown"), Some(MimeType::Jpeg));
+    }
+
+    #[test]
+    fn png_cover_is_tagged_as_png_with_missing_or_wrong_jpeg_mime() {
+        for mime in [None, Some("image/jpeg")] {
+            let path = unique_temp_file("png_mime.wav");
+            build_minimal_wav(&path, 8);
+            let png = minimal_png();
+            let input = WriteAudioTagsInput {
+                file_path: path.to_string_lossy().into_owned(),
+                title: None,
+                artist: None,
+                album: None,
+                lyric: None,
+                cover_bytes: Some(png.clone()),
+                cover_mime: mime.map(str::to_string),
+            };
+            write_audio_tags(&input).expect("write mislabeled PNG cover");
+            let tagged_file = lofty::read_from_path(&path).unwrap();
+            let pic = &pick_tag(&tagged_file).unwrap().pictures()[0];
+            assert_eq!(pic.mime_type(), Some(&MimeType::Png));
+            assert_eq!(pic.data(), png);
+            assert!(read_embedded_pic_data_url(&path)
+                .unwrap()
+                .unwrap()
+                .starts_with("data:image/png;base64,"));
+            let _ = fs::remove_file(&path);
+        }
     }
 
     #[test]

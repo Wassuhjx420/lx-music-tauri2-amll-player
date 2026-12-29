@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { readFileSync } from 'node:fs'
+import { getEventListeners } from 'node:events'
+import { runInNewContext } from 'node:vm'
+import ts from 'typescript'
+import { LruCache } from '../src/renderer/utils/lruCache.ts'
 import {
   isBoilerplatePureMusic,
   isPureMusicLine,
@@ -127,4 +132,274 @@ describe('lyricMetadata.removeLrcDisplayMetadata', () => {
     assert.equal(removeLrcDisplayMetadata(null), null)
     assert.equal(removeLrcDisplayMetadata(undefined), undefined)
   })
+})
+
+// Exercise the real resolver with isolated SDK/lifecycle dependencies, without
+// importing the renderer's Vue/Tauri runtime or making any network requests.
+const resolverCode = ts.transpileModule(
+  readFileSync(new URL('../src/renderer/core/metadataResolver.ts', import.meta.url), 'utf8'),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+).outputText
+
+const metadataCases = [
+  {
+    name: 'artist',
+    endpoint: 'singer',
+    invoke: (api, options) => api.resolveArtistAcrossSources('Artist', options),
+    match: { id: 'artist-match', name: 'Artist' },
+  },
+  {
+    name: 'album',
+    endpoint: 'album',
+    invoke: (api, options) => api.resolveAlbumAcrossSources({ albumName: 'Album', singer: 'Artist', ...options }),
+    match: { id: 'album-match', name: 'Album', author: 'Artist' },
+  },
+  {
+    name: 'track',
+    endpoint: 'musicSearch',
+    invoke: (api, options) => api.resolveTrackCandidatesForSource({
+      id: 'local-track', source: 'local', name: 'Track', singer: 'Artist', meta: {},
+    }, 'wy', options),
+    match: { id: 'track-match', source: 'wy', name: 'Track', singer: 'Artist', meta: {} },
+  },
+]
+
+const createMetadataHarness = (testCase) => {
+  let now = 0
+  const calls = []
+  const hooks = {}
+  const harness = {
+    calls,
+    hooks,
+    search: async() => ({ list: [] }),
+    advance: (ms) => { now += ms },
+  }
+  const sdk = Object.fromEntries(['wy', 'tx', 'kg', 'kw', 'mg'].map(source => [source, {
+    [testCase.endpoint]: {
+      search: async(query) => {
+        calls.push({ source, query })
+        return harness.search(source, query)
+      },
+    },
+  }]))
+  const modules = {
+    '@renderer/core/windowLifecycle': {
+      onForegroundMemoryTrim: (callback) => { hooks.trim = callback },
+      onWindowDeepSleep: (callback) => { hooks.sleep = callback },
+    },
+    '@renderer/utils': { toNewMusicInfo: value => value },
+    '@renderer/utils/lruCache': { LruCache },
+    '@renderer/utils/musicSdk': { default: sdk },
+    // Plain ASCII fixtures only: matching normalization itself is not under test.
+    '@renderer/core/music/lyricProvider': {
+      normalizeAlbumForCompare: value => (value ?? '').toLowerCase().replace(/\W/g, ''),
+      sanitizeSearchQuery: value => value.trim(),
+      splitArtists: value => (value ?? '').toLowerCase().split(/\s*[&,/]\s*/).filter(Boolean),
+    },
+  }
+  const api = {}
+  runInNewContext(resolverCode, {
+    exports: api,
+    Date: { now: () => now },
+    require: (id) => {
+      assert.ok(Object.hasOwn(modules, id), `Unexpected resolver import: ${id}`)
+      return modules[id]
+    },
+  }, { filename: 'metadataResolver.test.cjs' })
+  harness.api = api
+  harness.sdk = sdk
+  harness.resolve = options => testCase.invoke(api, options)
+  harness.assertMissing = (value) => {
+    if (testCase.name === 'track') assert.equal(value.length, 0)
+    else assert.equal(value, null)
+  }
+  harness.assertMatch = (value) => {
+    const target = testCase.name === 'track' ? value[0] : value
+    assert.equal(target?.id, testCase.match.id)
+  }
+  return harness
+}
+
+const deferred = () => {
+  let finish
+  const promise = new Promise((resolve) => { finish = resolve })
+  return { promise, resolve: finish }
+}
+
+for (const testCase of metadataCases) {
+  describe(`metadataResolver.${testCase.name}`, () => {
+    it('never caches a negative result after a partial outage', async() => {
+      const harness = createMetadataHarness(testCase)
+      harness.search = async(source, query) => {
+        if (source === 'wy' && (testCase.name !== 'track' || query.includes('artist'))) {
+          throw new Error('transient outage')
+        }
+        return { list: [] }
+      }
+      harness.assertMissing(await harness.resolve())
+      const attempts = harness.calls.length
+      assert.ok(attempts > 1)
+      harness.search = async() => ({ list: [testCase.match] })
+      harness.assertMatch(await harness.resolve())
+      assert.ok(harness.calls.length > attempts)
+    })
+
+    it('expires negative entries at exactly three minutes', async() => {
+      const harness = createMetadataHarness(testCase)
+      harness.assertMissing(await harness.resolve())
+      const attempts = harness.calls.length
+      harness.search = async() => ({ list: [testCase.match] })
+      harness.advance(3 * 60 * 1000 - 1)
+      harness.assertMissing(await harness.resolve())
+      assert.equal(harness.calls.length, attempts)
+      harness.advance(1)
+      harness.assertMatch(await harness.resolve())
+      assert.ok(harness.calls.length > attempts)
+    })
+
+    it('retains positive entries without a TTL and exports a working clear function', async() => {
+      const harness = createMetadataHarness(testCase)
+      harness.search = async() => ({ list: [testCase.match] })
+      harness.assertMatch(await harness.resolve())
+      const attempts = harness.calls.length
+      harness.advance(24 * 60 * 60 * 1000)
+      harness.search = async() => ({ list: [] })
+      harness.assertMatch(await harness.resolve())
+      assert.equal(harness.calls.length, attempts)
+      harness.api.clearMetadataResolverCaches()
+      harness.assertMissing(await harness.resolve())
+      assert.ok(harness.calls.length > attempts)
+    })
+
+    it('shares same-key searches, isolates caller aborts, and removes every listener', async() => {
+      const harness = createMetadataHarness(testCase)
+      const gate = deferred()
+      const started = deferred()
+      harness.search = async() => {
+        started.resolve()
+        await gate.promise
+        return { list: [testCase.match] }
+      }
+      const controller = new AbortController()
+      const survivor = new AbortController()
+      const first = harness.resolve({ signal: controller.signal })
+      const second = harness.resolve({ signal: survivor.signal })
+      const third = harness.resolve()
+      await started.promise
+      assert.equal(harness.calls.length, 1)
+      assert.equal(getEventListeners(controller.signal, 'abort').length, 1)
+      assert.equal(getEventListeners(survivor.signal, 'abort').length, 1)
+      controller.abort()
+      harness.assertMissing(await first)
+      assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
+      gate.resolve()
+      harness.assertMatch(await second)
+      harness.assertMatch(await third)
+      assert.equal(getEventListeners(survivor.signal, 'abort').length, 0)
+      const attempts = harness.calls.length
+      harness.assertMatch(await harness.resolve())
+      assert.equal(harness.calls.length, attempts)
+    })
+
+    it('returns immediately for an already-aborted signal, even on a cache hit', async() => {
+      const harness = createMetadataHarness(testCase)
+      const controller = new AbortController()
+      controller.abort()
+      harness.assertMissing(await harness.resolve({ signal: controller.signal }))
+      assert.equal(harness.calls.length, 0)
+      harness.search = async() => ({ list: [testCase.match] })
+      harness.assertMatch(await harness.resolve())
+      const attempts = harness.calls.length
+      harness.assertMissing(await harness.resolve({ signal: controller.signal }))
+      assert.equal(harness.calls.length, attempts)
+      assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
+    })
+
+    it('bypasses both cache and single-flight when skipCache is true', async() => {
+      const harness = createMetadataHarness(testCase)
+      const gate = deferred()
+      const bothStarted = deferred()
+      harness.search = async() => {
+        if (harness.calls.length === 2) bothStarted.resolve()
+        await gate.promise
+        return { list: [testCase.match] }
+      }
+      const shared = harness.resolve()
+      const bypass = harness.resolve({ skipCache: true })
+      await bothStarted.promise
+      assert.equal(harness.calls.length, 2)
+      gate.resolve()
+      harness.assertMatch(await shared)
+      harness.assertMatch(await bypass)
+      const attempts = harness.calls.length
+      harness.assertMatch(await harness.resolve({ skipCache: true }))
+      assert.ok(harness.calls.length > attempts)
+    })
+
+    it('cleans up rejected flights and abort listeners before retrying', async() => {
+      const harness = createMetadataHarness(testCase)
+      const endpoint = harness.sdk.wy[testCase.endpoint]
+      Object.defineProperty(harness.sdk.wy, testCase.endpoint, {
+        configurable: true,
+        get: () => { throw new Error('unexpected SDK failure') },
+      })
+      const controller = new AbortController()
+      await assert.rejects(harness.resolve({ signal: controller.signal }), /unexpected SDK failure/)
+      assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
+      Object.defineProperty(harness.sdk.wy, testCase.endpoint, { value: endpoint, configurable: true })
+      harness.search = async() => ({ list: [testCase.match] })
+      harness.assertMatch(await harness.resolve())
+    })
+
+    it('cleans up completed failed flights so the next call can retry', async() => {
+      const harness = createMetadataHarness(testCase)
+      harness.search = async() => { throw new Error('offline') }
+      const controller = new AbortController()
+      harness.assertMissing(await harness.resolve({ signal: controller.signal }))
+      assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
+      const attempts = harness.calls.length
+      harness.search = async() => ({ list: [testCase.match] })
+      harness.assertMatch(await harness.resolve())
+      assert.ok(harness.calls.length > attempts)
+    })
+  })
+}
+
+it('metadataResolver.album does not cache a miss after a failed subquery', async() => {
+  const testCase = metadataCases.find(item => item.name === 'album')
+  const harness = createMetadataHarness(testCase)
+  harness.search = async(source, query) => {
+    if (source === 'wy' && query.includes('artist')) throw new Error('partial outage')
+    return { list: [] }
+  }
+  harness.assertMissing(await harness.resolve())
+  const attempts = harness.calls.length
+  harness.search = async() => ({ list: [testCase.match] })
+  harness.assertMatch(await harness.resolve())
+  assert.ok(harness.calls.length > attempts)
+})
+
+it('metadataResolver.track shares a complete candidate list across different limits', async() => {
+  const testCase = metadataCases.find(item => item.name === 'track')
+  const harness = createMetadataHarness(testCase)
+  harness.search = async(source, query) => ({
+    list: [{ ...testCase.match, id: query.includes('artist') ? 'first' : 'second' }],
+  })
+  const [single, multiple] = await Promise.all([
+    harness.resolve({ limit: 1 }),
+    harness.resolve({ limit: 3 }),
+  ])
+  assert.equal(single.length, 1)
+  assert.equal(multiple.length, 2)
+  assert.equal(harness.calls.length, 2)
+})
+
+it('metadataResolver.resolveTrackForSource forwards AbortSignal', async() => {
+  const harness = createMetadataHarness(metadataCases.find(item => item.name === 'track'))
+  const controller = new AbortController()
+  controller.abort()
+  assert.equal(await harness.api.resolveTrackForSource({
+    id: 'native', source: 'wy', name: 'Track', singer: 'Artist', meta: {},
+  }, 'wy', { signal: controller.signal }), null)
+  assert.equal(harness.calls.length, 0)
 })

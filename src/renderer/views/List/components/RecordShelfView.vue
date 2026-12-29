@@ -580,8 +580,9 @@ const cardElMap = new Map<string, HTMLElement>()
 const shadowElMap = new Map<string, HTMLElement>()
 const spineLayerElMap = new Map<string, HTMLElement>()
 const openLayerElMap = new Map<string, HTMLElement>()
-const itemPaintCache = new Map<string, { closed: boolean, open: number, zIndex: number }>()
+const itemPaintCache = new Map<string, { closed: string, open: number, width: string, height: string, zIndex: string, cardRadius: string }>()
 
+let isDisposed = false
 let currentShelfPos = 0
 let suppressShelfClickUntil = 0
 let disposeShelfDrag: (() => void) | null = null
@@ -1089,25 +1090,27 @@ const paintShelfMotion = (pos: number) => {
 
     const prev = itemPaintCache.get(key)
     // Stationary closed spines (~85% of the window): skip every layout/paint DOM write.
-    if (!fullPaint && prev?.closed && open < 0.005) continue
+    if (!fullPaint && prev?.closed === '1' && open < 0.005) continue
 
-    if (itemEl) {
-      itemEl.style.width = shell.width
-      itemEl.style.height = shell.height
-      itemEl.style.zIndex = String(shell.zIndex)
-      if (open < 0.005) itemEl.setAttribute('data-closed', '1')
+    const closed = open < 0.005 ? '1' : ''
+    const zIndex = String(shell.zIndex)
+    if (prev?.width !== shell.width) itemEl.style.width = shell.width
+    if (prev?.height !== shell.height) itemEl.style.height = shell.height
+    if (prev?.zIndex !== zIndex) itemEl.style.zIndex = zIndex
+    if (prev?.closed !== closed) {
+      if (closed) itemEl.setAttribute('data-closed', closed)
       else itemEl.removeAttribute('data-closed')
     }
 
     const cardRadius = `${((8 + 10 * open) * scale).toFixed(2)}px`
     const cardEl = cardElMap.get(key)
-    if (cardEl) {
+    if (cardEl && prev?.cardRadius !== cardRadius) {
       cardEl.style.borderRadius = cardRadius
     }
 
     const shadowEl = shadowElMap.get(key)
     if (shadowEl) {
-      shadowEl.style.borderRadius = cardRadius
+      if (prev?.cardRadius !== cardRadius) shadowEl.style.borderRadius = cardRadius
       shadowEl.style.opacity = open > 0.01 ? open.toFixed(3) : '0'
     }
 
@@ -1127,9 +1130,12 @@ const paintShelfMotion = (pos: number) => {
     }
 
     itemPaintCache.set(key, {
-      closed: open < 0.005,
+      closed,
       open,
-      zIndex: shell.zIndex,
+      width: shell.width,
+      height: shell.height,
+      zIndex,
+      cardRadius,
     })
   }
   forceFullPaint = false
@@ -1159,6 +1165,7 @@ let mediaFlushRaf = 0
 
 const flushPendingMedia = () => {
   mediaFlushRaf = 0
+  if (isDisposed) return
   if (pendingCoverUpdates.size) {
     for (const [key, url] of pendingCoverUpdates) coverUrls[key] = url
     pendingCoverUpdates.clear()
@@ -1170,6 +1177,7 @@ const flushPendingMedia = () => {
 }
 
 const queueMediaUpdate = (key: string, url?: string, tone?: CoverTone | null) => {
+  if (isDisposed) return
   if (url) pendingCoverUpdates.set(key, url)
   if (tone) pendingToneUpdates.set(key, tone)
   if (mediaFlushRaf) return
@@ -1186,7 +1194,7 @@ const cancelPendingMediaFlush = () => {
 }
 
 const canResolveTone = (): boolean => (
-  props.active && !isShelfDragging.value && !isScrubbing.value && !isShelfAnimating.value
+  !isDisposed && props.active && !isShelfDragging.value && !isScrubbing.value && !isShelfAnimating.value
 )
 
 const cancelTonePrefetch = () => {
@@ -1226,6 +1234,7 @@ const resolveVisibleTones = () => {
         : Promise.resolve<{ url: string, tone: CoverTone | null }>({ url: '', tone: null })
     void task
       .then(({ url, tone }) => {
+        if (isDisposed) return
         queueMediaUpdate(targetKey, url, tone)
       })
       .catch(() => {})
@@ -1714,7 +1723,7 @@ const syncStageMetrics = (width?: number, height?: number) => {
   if (nextWidth > 0) stageWidth.value = nextWidth
   if (nextHeight > 0) stageHeight.value = nextHeight
   const trackEl = ticksTrackRef.value
-  if (trackEl) ticksTrackWidth = trackEl.clientWidth
+  if (trackEl && (ticksTrackWidth === 0 || !ticksObserver)) ticksTrackWidth = trackEl.clientWidth
 }
 
 watch(stageRef, (el) => {
@@ -1788,7 +1797,9 @@ const handleWindowResize = () => {
 
 onMounted(() => {
   document.addEventListener('click', handleDocClick)
-  window.addEventListener('resize', handleWindowResize, { passive: true })
+  if (typeof ResizeObserver === 'undefined') {
+    window.addEventListener('resize', handleWindowResize, { passive: true })
+  }
   if (stageRef.value) setupShelfDrag(stageRef.value)
   syncStageMetrics()
   invalidatePaintCaches()
@@ -1799,6 +1810,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  isDisposed = true
   document.removeEventListener('click', handleDocClick)
   window.removeEventListener('resize', handleWindowResize)
   disposeShelfDrag?.()

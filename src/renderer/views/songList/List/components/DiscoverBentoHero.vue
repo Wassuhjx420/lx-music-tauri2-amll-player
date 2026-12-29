@@ -522,16 +522,12 @@ const quickCards = computed(() => {
   align-items: center;
   gap: 5px;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease,
-    transform var(--motion-dur-micro) var(--motion-ease-press);
+  transition: background-color var(--motion-dur-quick) var(--motion-ease-out),
+    color var(--motion-dur-quick) var(--motion-ease-out);
 
   &:hover {
     background-color: var(--ym-glass-raised);
     color: var(--ym-ink);
-  }
-
-  &:active {
-    transform: scale(0.96);
   }
 }
 
@@ -652,15 +648,23 @@ const quickCards = computed(() => {
   gap: 7px;
   cursor: pointer;
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.22);
-  transition: opacity 140ms ease,
-    transform var(--motion-dur-micro) var(--motion-ease-press);
+  transition: opacity var(--motion-dur-quick) var(--motion-ease-out);
 
   &:hover {
     opacity: 0.92;
   }
+}
 
-  &:active {
-    transform: scale(0.96);
+.collapseToggle,
+.ctaPill {
+  svg {
+    will-change: transform;
+    transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+    transition: transform var(--motion-dur-micro) var(--motion-ease-press);
+  }
+
+  &:active svg {
+    transform: translate3d(0, 0, 0) scale3d(0.9, 0.9, 1);
   }
 }
 
@@ -699,8 +703,9 @@ const quickCards = computed(() => {
   }
 }
 
-.ctaIconOptical svg {
-  transform: translateX(1px);
+.ctaIconOptical {
+  left: 1px;
+  right: -1px;
 }
 
 .circleNextBtn {
@@ -949,11 +954,29 @@ const quickCards = computed(() => {
   transform: translateX(1px);
 }
 
+:global(:root.disableAnimation) .collapseToggle svg,
+:global(:root.disableAnimation) .collapseToggle:active svg,
+:global(:root.disableAnimation) .ctaPill svg,
+:global(:root.disableAnimation) .ctaPill:active svg {
+  will-change: auto;
+  transform: none;
+  transition: none;
+}
+
 :global(:root.disableAnimation) .ctaIconSlot {
   transition: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .collapseToggle svg,
+  .collapseToggle:active svg,
+  .ctaPill svg,
+  .ctaPill:active svg {
+    will-change: auto;
+    transform: none;
+    transition: none;
+  }
+
   .ctaIconSlot {
     transition: none;
   }

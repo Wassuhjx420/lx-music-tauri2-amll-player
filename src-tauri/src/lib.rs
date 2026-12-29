@@ -4,6 +4,7 @@ mod download;
 mod http_bridge;
 mod ipc_router;
 mod local_meta;
+mod local_watcher;
 mod lyric_decode;
 mod platform;
 mod queue;
@@ -21,11 +22,11 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 use audio::{
-    audio_get_snapshot, audio_list_devices, audio_load, audio_pause, audio_play, audio_seek,
-    audio_set_convolution, audio_set_device, audio_set_eq, audio_set_exclusive_mode,
-    audio_set_max_channels, audio_set_mute, audio_set_panner, audio_set_pitch_shifter,
-    audio_set_playback_rate, audio_set_preserves_pitch, audio_set_spectrum_mode, audio_set_volume,
-    audio_stop,
+    audio_clear_next, audio_get_snapshot, audio_list_devices, audio_load, audio_pause, audio_play,
+    audio_preload_next, audio_seek, audio_set_convolution, audio_set_device, audio_set_eq,
+    audio_set_exclusive_mode, audio_set_gapless, audio_set_max_channels, audio_set_mute,
+    audio_set_panner, audio_set_pitch_shifter, audio_set_playback_rate, audio_set_preserves_pitch,
+    audio_set_replay_gain, audio_set_spectrum_mode, audio_set_volume, audio_stop,
 };
 use audio::engine::{AudioEngine, PlaybackStatus};
 use audio_proxy::{audio_prefetch_source, audio_register_source, AudioProxy};
@@ -35,6 +36,10 @@ use download::{
 };
 use http_bridge::{deflate_raw, http_cancel, http_request, http_request_bin, HttpBridge};
 use ipc_router::{lx_ipc_invoke, lx_ipc_send, show_item_in_folder, HotkeyManager, WindowState};
+use local_watcher::{
+    local_watch_add_dir, local_watch_list_dirs, local_watch_reconcile_all, local_watch_remove_dir,
+    local_watch_rescan_dir,
+};
 use lyric_decode::decode_krc;
 use platform::smtc::SmtcController;
 use queue::{player_get_full_state, player_sync_queue, BackgroundQueueController};
@@ -52,6 +57,7 @@ use windows::{
 pub fn run() {
     let storage = Arc::new(AppStorage::init().expect("failed to initialize LX storage"));
     let db = Arc::new(SqliteDb::open(&storage.db_path()).expect("failed to initialize SQLite db"));
+    let local_watcher = Arc::new(local_watcher::LocalLibraryWatcher::new(Arc::clone(&db)));
     let http_bridge = Arc::new(HttpBridge::new());
     let audio_proxy = Arc::new(AudioProxy::new(storage.data_dir().join("audio_cache")));
     let user_api = Arc::new(UserApiManager::new(
@@ -101,6 +107,7 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(storage)
         .manage(db)
+        .manage(Arc::clone(&local_watcher))
         .manage(http_bridge)
         .manage(Arc::clone(&audio_proxy))
         .manage(user_api)
@@ -128,6 +135,10 @@ pub fn run() {
             audio_register_source,
             audio_prefetch_source,
             audio_load,
+            audio_preload_next,
+            audio_clear_next,
+            audio_set_gapless,
+            audio_set_replay_gain,
             audio_play,
             audio_pause,
             audio_stop,
@@ -183,8 +194,14 @@ pub fn run() {
             local_scan_dir,
             local_read_pic,
             local_read_lyric,
+            local_watch_list_dirs,
+            local_watch_reconcile_all,
+            local_watch_add_dir,
+            local_watch_remove_dir,
+            local_watch_rescan_dir,
         ])
         .setup(move |app| {
+            local_watcher.start(app.handle().clone());
             user_api_setup.attach_app(app.handle().clone());
             queue_setup.attach_app(app.handle().clone());
             if let (Some(a_rx), Some(s_rx)) = (audio_evt_rx_setup.take(), smtc_evt_rx_setup.take())
@@ -311,6 +328,9 @@ pub fn run() {
                         && win_state_events.tray_icon.lock().is_some()
                     {
                         api.prevent_close();
+                        // The frontend owns gapless successor selection. Cancel it
+                        // before entering tray mode, where Ended drives the queue.
+                        window.app_handle().state::<Arc<AudioEngine>>().clear_next();
                         win_state_events
                             .window_hidden
                             .store(true, Ordering::Relaxed);
@@ -325,6 +345,11 @@ pub fn run() {
                         let _ = window.hide();
                         tray_lifecycle_events.schedule_destroy(window.app_handle().clone(), 5000);
                     }
+                }
+                WindowEvent::Destroyed => {
+                    // Also cancel anything staged during the delayed tray teardown
+                    // (or any other path that destroys the main WebView).
+                    window.app_handle().state::<Arc<AudioEngine>>().clear_next();
                 }
                 _ => {}
             }

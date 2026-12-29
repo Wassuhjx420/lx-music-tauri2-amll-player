@@ -207,7 +207,7 @@ export default {
         if (musicInfo.ttml && hasBorrowedTtmlTranslation(musicInfo.ttml)) {
           const cleanedTtml = stripBorrowedTranslationFromTtml(musicInfo.ttml)
           const remainingTlyric = extractTlyricFromEmbeddedTtml(cleanedTtml) || null
-          await saveOverride({
+          await saveOverride(target, {
             lyric: musicInfo.lrc ?? '',
             tlyric: remainingTlyric,
             rlyric: musicInfo.rlrc ?? null,
@@ -223,7 +223,7 @@ export default {
           try {
             const freshLyric = await getLyricFromSearchResult(matchedResult)
             if (target.id === targetMusicInfo.value?.id && freshLyric && hasAnyLyric(freshLyric)) {
-              await saveOverride(freshLyric, matchedResult.provider)
+              await saveOverride(target, freshLyric, matchedResult.provider)
             }
           } catch {} finally {
             isSaving.value = false
@@ -243,7 +243,7 @@ export default {
           try {
             const enriched = await borrowTranslationFromGroups(currentLyric, provider)
             if (target.id === targetMusicInfo.value?.id && hasLyricTranslation(enriched)) {
-              await saveOverride(enriched, provider)
+              await saveOverride(target, enriched, provider)
             }
           } catch {} finally {
             isSaving.value = false
@@ -435,9 +435,8 @@ export default {
       window.app_event.lyricUpdated()
     }
 
-    const saveOverride = async(lyricInfo, provider) => {
-      const target = targetMusicInfo.value
-      if (!target) return
+    const saveOverride = async(target, lyricInfo, provider) => {
+      if (!target || target.id !== targetMusicInfo.value?.id) return
       const targetId = target.id
       isSaving.value = true
       try {
@@ -456,6 +455,7 @@ export default {
         messageType.value = 'info'
         message.value = window.i18n.t('lyric_source__saved')
       } catch (error) {
+        if (targetId !== targetMusicInfo.value?.id) return
         messageType.value = 'error'
         message.value = error instanceof Error ? error.message : window.i18n.t('lyric_source__save_failed')
       } finally {
@@ -464,6 +464,9 @@ export default {
     }
 
     const selectResult = async(result) => {
+      const target = targetMusicInfo.value
+      const targetId = target?.id
+      if (!target) return
       selectedKey.value = `${result.provider}:${result.id}`
       isSaving.value = true
       message.value = ''
@@ -472,6 +475,7 @@ export default {
         try {
           lyricInfo = await getLyricFromSearchResult(result)
         } catch (fetchError) {
+          if (targetId !== targetMusicInfo.value?.id) return
           // If an apple music track returns 404 (e.g. Tha Carter III standard edition),
           // check if another result in the same group has the same name (e.g. Deluxe Revised)
           if (result.provider == 'apple') {
@@ -494,6 +498,7 @@ export default {
             for (const alt of alternatives) {
               try {
                 const altLyric = await getLyricFromSearchResult(alt)
+                if (targetId !== targetMusicInfo.value?.id) return
                 if (altLyric && hasAnyLyric(altLyric)) {
                   lyricInfo = altLyric
                   fallbackSuccess = true
@@ -507,9 +512,12 @@ export default {
             throw fetchError
           }
         }
+        if (targetId !== targetMusicInfo.value?.id) return
         lyricInfo = await borrowTranslationFromGroups(lyricInfo, result.provider)
-        await saveOverride(lyricInfo, result.provider)
+        if (targetId !== targetMusicInfo.value?.id) return
+        await saveOverride(target, lyricInfo, result.provider)
       } catch (error) {
+        if (targetId !== targetMusicInfo.value?.id) return
         messageType.value = 'error'
         message.value = error instanceof Error ? error.message : window.i18n.t('lyric_source__load_failed')
       } finally {
@@ -518,6 +526,9 @@ export default {
     }
 
     const importLyric = async() => {
+      const target = targetMusicInfo.value
+      const targetId = target?.id
+      if (!target) return
       isSaving.value = true
       try {
         const result = await showSelectDialog({
@@ -529,14 +540,16 @@ export default {
           ],
         })
         const filePath = result?.filePaths?.[0]
-        if (result?.canceled || !filePath) return
+        if (result?.canceled || !filePath || targetId !== targetMusicInfo.value?.id) return
 
         const text = await window.lx.worker.main.readLyricTextFile(filePath)
+        if (targetId !== targetMusicInfo.value?.id) return
         if (typeof text != 'string' || !text.trim()) {
           throw new Error(window.i18n.t('lyric_source__import_failed'))
         }
-        await saveOverride(parseImportedLyric(text), 'local')
+        await saveOverride(target, parseImportedLyric(text), 'local')
       } catch (error) {
+        if (targetId !== targetMusicInfo.value?.id) return
         messageType.value = 'error'
         message.value = error instanceof Error ? error.message : window.i18n.t('lyric_source__import_failed')
       } finally {

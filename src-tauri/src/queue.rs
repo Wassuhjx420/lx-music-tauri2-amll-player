@@ -10,6 +10,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::audio::engine::{AudioEngine, AudioInternalEvent, AudioSnapshot};
+use crate::http_bridge::ProxyConfig;
 use crate::ipc_router::WindowState;
 use crate::platform::smtc::{SmtcAction, SmtcController, SmtcPlayState};
 use crate::storage::db::SqliteDb;
@@ -98,6 +99,7 @@ pub struct PlayQueueState {
     quality_list: HashMap<String, Vec<String>>,
     background_advanced: bool,
     error_retry_count: u8,
+    track_generation: u64,
 }
 
 impl Default for PlayQueueState {
@@ -118,7 +120,37 @@ impl Default for PlayQueueState {
             quality_list: HashMap::new(),
             background_advanced: false,
             error_retry_count: 0,
+            track_generation: 0,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackSelection {
+    generation: u64,
+    track_id: String,
+    source: String,
+    player_play_index: i64,
+    play_index: i64,
+    current_list_id: Option<String>,
+    is_temp_play: bool,
+}
+
+impl PlayQueueState {
+    fn selection(&self) -> Option<TrackSelection> {
+        self.current_track.as_ref().map(|track| TrackSelection {
+            generation: self.track_generation,
+            track_id: track.id.clone(),
+            source: track.source.clone(),
+            player_play_index: self.player_play_index,
+            play_index: self.play_index,
+            current_list_id: self.current_list_id.clone(),
+            is_temp_play: self.is_temp_play,
+        })
+    }
+
+    fn is_current_selection(&self, selection: &TrackSelection) -> bool {
+        self.selection().as_ref() == Some(selection)
     }
 }
 
@@ -160,6 +192,7 @@ impl BackgroundQueueController {
             if is_empty_boot_probe && st.current_track.is_some() && !st.player_list.is_empty() {
                 return;
             }
+            let previous_selection = st.selection();
             if let Some(lid) = payload.list_id {
                 st.list_id = if lid.is_empty() { None } else { Some(lid) };
             }
@@ -180,7 +213,8 @@ impl BackgroundQueueController {
                 st.temp_play_list = temp;
             }
             if let Some(tr) = payload.current_track {
-                let changed = st.current_track.as_ref().map(|t| &t.id) != Some(&tr.id);
+                let changed = st.current_track.as_ref().map(|t| (&t.id, &t.source))
+                    != Some((&tr.id, &tr.source));
                 if changed {
                     st.error_retry_count = 0;
                     st.background_advanced = false;
@@ -208,6 +242,9 @@ impl BackgroundQueueController {
             }
             if let Some(ql) = payload.quality_list {
                 st.quality_list = ql;
+            }
+            if st.selection() != previous_selection {
+                st.track_generation = st.track_generation.saturating_add(1);
             }
             let has_track = st.current_track.is_some();
             let snapshot_meta = if metadata_changed {
@@ -500,6 +537,13 @@ impl BackgroundQueueController {
                                 self.smtc.update_playback(SmtcPlayState::Playing, *position_ms);
                             }
                         }
+                        AudioInternalEvent::GaplessTransition { from_epoch, to_epoch, .. } if !has_main => {
+                            // Main-window teardown clears the frontend-staged successor;
+                            // normal headless advancement must use Ended -> play_next.
+                            eprintln!(
+                                "[lx-queue] Unexpected headless gapless transition {from_epoch} -> {to_epoch}; expected Ended -> play_next"
+                            );
+                        }
                         AudioInternalEvent::Ended { .. } => {
                             if let Some(app) = app_handle.as_ref() {
                                 app.state::<Arc<WindowState>>().is_playing.store(false, Ordering::Relaxed);
@@ -520,10 +564,13 @@ impl BackgroundQueueController {
                                     .update_state(app, None, Some(false), None);
                             }
                             if !has_main {
-                                let me = Arc::clone(&self);
-                                tauri::async_runtime::spawn(async move {
-                                    let _ = me.handle_background_error().await;
-                                });
+                                let selection = self.state.lock().selection();
+                                if let Some(selection) = selection {
+                                    let me = Arc::clone(&self);
+                                    tauri::async_runtime::spawn(async move {
+                                        let _ = me.handle_background_error(selection).await;
+                                    });
+                                }
                             }
                         }
                         _ => {}
@@ -552,6 +599,13 @@ impl BackgroundQueueController {
                                     let _ = win.emit("audio_spectrum", bins);
                                 }
                             }
+                            AudioInternalEvent::GaplessTransition { from_epoch, to_epoch, duration_ms } => {
+                                let _ = win.emit("audio_gapless_transition", json!({
+                                    "fromEpoch": from_epoch,
+                                    "toEpoch": to_epoch,
+                                    "durationMs": duration_ms,
+                                }));
+                            }
                             AudioInternalEvent::DeviceChanged => {
                                 let _ = win.emit("audio_device_changed", Value::Null);
                             }
@@ -570,27 +624,29 @@ impl BackgroundQueueController {
         }
     }
 
-    async fn handle_background_error(self: &Arc<Self>) -> Result<(), String> {
-        let should_retry = {
+    async fn handle_background_error(
+        self: &Arc<Self>,
+        selection: TrackSelection,
+    ) -> Result<(), String> {
+        let (track, should_retry) = {
             let mut st = self.state.lock();
-            if st.current_track.is_none() {
+            if !st.is_current_selection(&selection) {
                 return Ok(());
             }
-            if st.error_retry_count < 2 {
+            let Some(track) = st.current_track.clone() else {
+                return Ok(());
+            };
+            let should_retry = st.error_retry_count < 2;
+            if should_retry {
                 st.error_retry_count += 1;
-                true
-            } else {
-                false
             }
+            (track, should_retry)
         };
 
-        if should_retry {
-            let track_opt = self.state.lock().current_track.clone();
-            if let Some(track) = track_opt {
-                if self.resolve_and_load(&track, true).await.is_ok() {
-                    return Ok(());
-                }
-            }
+        // Resolve without blocking Next/Prev. The selection is checked atomically with
+        // audio.load(), so an in-flight refresh can never replace a newer selection.
+        if should_retry && self.resolve_and_load(&track, true, &selection).await.is_ok() {
+            return Ok(());
         }
 
         let auto_skip = {
@@ -601,16 +657,28 @@ impl BackgroundQueueController {
                 .unwrap_or(true)
         };
         if auto_skip {
-            self.play_next(true).await?;
+            self.play_next_if_current(true, Some(&selection)).await?;
         }
         Ok(())
     }
 
     pub async fn play_next(self: &Arc<Self>, is_auto: bool) -> Result<(), String> {
+        self.play_next_if_current(is_auto, None).await
+    }
+
+    async fn play_next_if_current(
+        self: &Arc<Self>,
+        is_auto: bool,
+        expected_selection: Option<&TrackSelection>,
+    ) -> Result<(), String> {
         let _guard = self.resolve_lock.lock().await;
-        let next = {
+        let (track, selection) = {
             let mut st = self.state.lock();
-            if !st.temp_play_list.is_empty() {
+            if expected_selection.is_some_and(|selection| !st.is_current_selection(selection)) {
+                return Ok(());
+            }
+            st.track_generation = st.track_generation.saturating_add(1);
+            let next = if !st.temp_play_list.is_empty() {
                 let first = st.temp_play_list.remove(0);
                 st.is_temp_play = true;
                 st.current_list_id = first.list_id.or_else(|| st.list_id.clone());
@@ -658,25 +726,32 @@ impl BackgroundQueueController {
                         None
                     }
                 }
-            }
+            };
+            let Some(track) = next else {
+                self.audio.stop();
+                return Ok(());
+            };
+            let Some(selection) = st.selection() else {
+                return Ok(());
+            };
+            (track, selection)
         };
 
-        let Some(track) = next else {
-            self.audio.stop();
-            return Ok(());
-        };
-        if self.resolve_and_load(&track, false).await.is_err() {
-            // Auto skip forward at most a few tracks if broken in background
-            self.audio.stop();
+        if self.resolve_and_load(&track, false, &selection).await.is_err() {
+            let st = self.state.lock();
+            if st.is_current_selection(&selection) {
+                self.audio.stop();
+            }
         }
         Ok(())
     }
 
     pub async fn play_prev(self: &Arc<Self>) -> Result<(), String> {
         let _guard = self.resolve_lock.lock().await;
-        let prev = {
+        let (track, selection) = {
             let mut st = self.state.lock();
-            if st.player_list.is_empty() {
+            st.track_generation = st.track_generation.saturating_add(1);
+            let prev = if st.player_list.is_empty() {
                 None
             } else {
                 let cur_idx = st
@@ -698,17 +773,29 @@ impl BackgroundQueueController {
                 st.error_retry_count = 0;
                 st.background_advanced = true;
                 Some(track)
-            }
+            };
+            let Some(track) = prev else {
+                self.audio.stop();
+                return Ok(());
+            };
+            let Some(selection) = st.selection() else {
+                return Ok(());
+            };
+            (track, selection)
         };
 
-        let Some(track) = prev else {
-            self.audio.stop();
-            return Ok(());
-        };
-        self.resolve_and_load(&track, false).await
+        self.resolve_and_load(&track, false, &selection).await
     }
 
-    async fn resolve_and_load(&self, track: &QueueTrack, is_refresh: bool) -> Result<(), String> {
+    async fn resolve_and_load(
+        &self,
+        track: &QueueTrack,
+        is_refresh: bool,
+        selection: &TrackSelection,
+    ) -> Result<(), String> {
+        if !self.state.lock().is_current_selection(selection) {
+            return Ok(());
+        }
         let app = self
             .app
             .lock()
@@ -726,8 +813,7 @@ impl BackgroundQueueController {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if !fp.is_empty() && Path::new(fp).is_file() {
-                self.update_track_presentation(track, &app);
-                self.audio.load(fp.to_string(), None, None, true);
+                self.load_track_if_current(track, selection, fp.to_string(), None, &app);
                 return Ok(());
             }
         }
@@ -737,8 +823,7 @@ impl BackgroundQueueController {
         if !is_refresh {
             if let Ok(cached) = db.get_music_url(&cache_key) {
                 if !cached.is_empty() {
-                    self.update_track_presentation(track, &app);
-                    self.audio.load(cached, proxy_cfg, None, true);
+                    self.load_track_if_current(track, selection, cached, proxy_cfg, &app);
                     return Ok(());
                 }
             }
@@ -778,8 +863,7 @@ impl BackgroundQueueController {
             .unwrap_or(&target_quality);
         let _ = db.save_music_url(&format!("{}_{}", track.id, actual_q), &url);
 
-        self.update_track_presentation(track, &app);
-        self.audio.load(url, proxy_cfg, None, true);
+        self.load_track_if_current(track, selection, url, proxy_cfg, &app);
         Ok(())
     }
 
@@ -810,7 +894,14 @@ impl BackgroundQueueController {
         "128k".to_string()
     }
 
-    fn update_track_presentation(&self, track: &QueueTrack, app: &AppHandle) {
+    fn load_track_if_current(
+        &self,
+        track: &QueueTrack,
+        selection: &TrackSelection,
+        src: String,
+        proxy: Option<ProxyConfig>,
+        app: &AppHandle,
+    ) {
         let pic_url = track
             .meta
             .get("picUrl")
@@ -819,6 +910,12 @@ impl BackgroundQueueController {
             .to_string();
         let (list_id, index) = {
             let mut st = self.state.lock();
+            if !st.is_current_selection(selection) {
+                return;
+            }
+            // Hold the selection lock through the synchronous load commit, including
+            // local/cache hits; frontend sync must not race the check and load.
+            self.audio.load(src, proxy, None, true);
             st.pic_url = pic_url.clone();
             (st.current_list_id.clone(), st.play_index)
         };
@@ -990,6 +1087,47 @@ pub async fn player_get_full_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_retry_rejects_changed_generation_index_or_local_track() {
+        let track: QueueTrack = serde_json::from_value(json!({
+            "id": "online_1", "name": "Song", "singer": "Singer", "source": "wy"
+        }))
+        .unwrap();
+        let mut st = PlayQueueState {
+            current_track: Some(track.clone()),
+            player_play_index: 0,
+            play_index: 0,
+            ..PlayQueueState::default()
+        };
+        let original = st.selection().unwrap();
+        assert!(st.is_current_selection(&original));
+
+        // Re-selecting the same ID/index still invalidates an older in-flight retry.
+        st.track_generation += 1;
+        assert!(!st.is_current_selection(&original));
+        let retry = st.selection().unwrap();
+        assert!(st.is_current_selection(&retry));
+
+        st.player_play_index = 1;
+        assert!(!st.is_current_selection(&retry));
+        st.player_play_index = 0;
+        st.play_index = 1;
+        assert!(!st.is_current_selection(&retry));
+        st.play_index = 0;
+
+        // Also check identity independently of generation/index, including local Play.
+        st.current_track = Some(QueueTrack {
+            id: "local_2".into(),
+            source: "local".into(),
+            meta: json!({ "filePath": "F:/Music/local.wav" }),
+            ..track.clone()
+        });
+        assert!(!st.is_current_selection(&retry));
+        st.current_track = Some(track);
+        st.track_generation += 1;
+        assert!(!st.is_current_selection(&retry), "away-and-back must stay stale");
+    }
 
     #[test]
     fn old_music_info_maps_source_specific_fields() {

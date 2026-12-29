@@ -76,8 +76,13 @@ export default {
 
     const dom_lrc_select_content = useSelectAllLrc()
 
+    let scrollLrcTimer = null
     watch([isFullscreen, isShowPlayComment], () => {
-      setTimeout(handleScrollLrc, 400)
+      if (scrollLrcTimer !== null) clearTimeout(scrollLrcTimer)
+      scrollLrcTimer = setTimeout(() => {
+        scrollLrcTimer = null
+        handleScrollLrc()
+      }, 400)
     })
 
     const lyricMenuVisible = ref(false)
@@ -142,6 +147,8 @@ export default {
       window.app_event.on('lyricUpdated', updateMusicInfo)
     })
     onBeforeUnmount(() => {
+      if (scrollLrcTimer !== null) clearTimeout(scrollLrcTimer)
+      scrollLrcTimer = null
       window.app_event.off('musicToggled', updateMusicInfo)
       window.app_event.off('lyricUpdated', updateMusicInfo)
     })
