@@ -19,7 +19,7 @@ npm run dev
 ```
 
 - 日常修改全部在 `npm run dev` 的 `LX Music [Dev Preview]` 窗口验证（支持 Webpack HMR）。
-- 非明确要求打包时，不要执行 `npm run build` / `npx tauri build`。
+
 
 ## 开发者与 AI 文档入口
 - 协作准则与校验命令：[AGENTS.md](./AGENTS.md)
