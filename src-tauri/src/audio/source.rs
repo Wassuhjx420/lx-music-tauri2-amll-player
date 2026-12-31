@@ -105,6 +105,29 @@ pub async fn open_audio_source(
     cancel: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
 ) -> Result<OpenedSource, String> {
+    open_audio_source_with_mode(src, proxy_cfg, headers, audio_proxy, cancel, cancel_notify, false).await
+}
+
+pub async fn open_audio_source_background(
+    src: &str,
+    proxy_cfg: Option<ProxyConfig>,
+    headers: Option<HashMap<String, String>>,
+    audio_proxy: Arc<AudioProxy>,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+) -> Result<OpenedSource, String> {
+    open_audio_source_with_mode(src, proxy_cfg, headers, audio_proxy, cancel, cancel_notify, true).await
+}
+
+async fn open_audio_source_with_mode(
+    src: &str,
+    proxy_cfg: Option<ProxyConfig>,
+    headers: Option<HashMap<String, String>>,
+    audio_proxy: Arc<AudioProxy>,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    background: bool,
+) -> Result<OpenedSource, String> {
     if let Some(path) = resolve_local_path(src) {
         if !path.is_file() {
             return Err(format!("local audio file not found: {}", path.display()));
@@ -113,7 +136,11 @@ pub async fn open_audio_source(
         return Ok(OpenedSource::Local { path, ext_hint });
     }
 
-    let (session, meta) = audio_proxy.open_session(src, proxy_cfg, headers).await?;
+    let (session, meta) = if background {
+        audio_proxy.open_session_background(src, proxy_cfg, headers).await?
+    } else {
+        audio_proxy.open_session(src, proxy_cfg, headers).await?
+    };
     if meta.failed {
         return Err("audio stream initialization failed".to_string());
     }
@@ -128,6 +155,7 @@ pub async fn open_audio_source(
                 session,
                 total_len,
                 accept_ranges,
+                background,
                 pos: 0,
                 buf_start: 0,
                 buf: Vec::new(),
@@ -153,6 +181,7 @@ enum SourceBacking {
         session: Arc<TrackSession>,
         total_len: Option<u64>,
         accept_ranges: bool,
+        background: bool,
         pos: u64,
         buf_start: u64,
         buf: Vec<u8>,
@@ -180,6 +209,7 @@ impl Read for StreamedMediaSource {
                 proxy,
                 session,
                 total_len,
+                background,
                 pos,
                 buf_start,
                 buf,
@@ -214,10 +244,17 @@ impl Read for StreamedMediaSource {
                     let sess_cl = Arc::clone(session);
                     let cancel_cl = Arc::clone(cancel);
                     let notify_cl = Arc::clone(cancel_notify);
+                    let background = *background;
 
                     let res = tauri::async_runtime::block_on(async move {
                         tokio::select! {
-                            r = proxy_cl.read_session_range(&sess_cl, fetch_offset, req_len, &cancel_cl) => r,
+                            r = async {
+                                if background {
+                                    proxy_cl.read_session_range_background(&sess_cl, fetch_offset, req_len, &cancel_cl).await
+                                } else {
+                                    proxy_cl.read_session_range(&sess_cl, fetch_offset, req_len, &cancel_cl).await
+                                }
+                            } => r,
                             _ = notify_cl.notified() => Err("stream canceled".to_string()),
                         }
                     });

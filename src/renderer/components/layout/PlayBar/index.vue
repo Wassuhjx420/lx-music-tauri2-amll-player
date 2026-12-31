@@ -62,6 +62,15 @@
 
         <!-- Seg 2: Block Scrubber Pill -->
         <div :class="$style.scrubberWrap">
+          <span
+            v-if="isAutoMixing"
+            :class="[$style.autoMixBadge, { [$style.autoMixBadgeHidden]: showHoverPreview || dragging }]"
+            :title="autoMixTooltip"
+            ignore-tip
+          >
+            <span :class="$style.autoMixDot" aria-hidden="true" />
+            <span>{{ autoMixBadgeLabel }}</span>
+          </span>
           <div
             :class="[$style.hoverBubble, { [$style.hoverBubbleVisible]: showHoverPreview }]"
             :style="{ transform: `translate3d(${hoverBubbleX}px, 0, 0) translateX(-50%)` }"
@@ -71,7 +80,11 @@
           </div>
           <div
             ref="scrubberRef"
-            :class="[$style.seg, $style.scrubberSeg, { [$style.scrubDragging]: dragging }]"
+            :class="[
+              $style.seg,
+              $style.scrubberSeg,
+              { [$style.scrubDragging]: dragging, [$style.scrubberAutoMixing]: isAutoMixing },
+            ]"
             role="slider"
             :aria-valuemin="0"
             :aria-valuemax="100"
@@ -86,6 +99,13 @@
               :style="{ transform: `scaleX(${displayProgress})` }"
               @transitionend="handleTransitionEnd"
             />
+            <div
+              v-if="!isShowPlayerDetail"
+              :class="[$style.autoMixShimmer, { [$style.autoMixShimmerActive]: isAutoMixing && !dragging }]"
+              aria-hidden="true"
+            >
+              <div :class="$style.autoMixShimmerBeam" />
+            </div>
             <div
               v-if="showHoverGhost"
               :class="$style.hoverGhost"
@@ -246,6 +266,7 @@ import ControlBtns from './ControlBtns.vue'
 import usePlayProgress from '@renderer/utils/compositions/usePlayProgress'
 import { bindDrag } from '@renderer/utils/springMotion'
 import {
+  autoMixState,
   statusText,
   musicInfo,
   isShowPlayerDetail,
@@ -289,6 +310,32 @@ export default {
   },
   setup() {
     const router = useRouter()
+    const isAutoMixing = computed(() => autoMixState.phase === 'mixing')
+    const autoMixBadgeLabel = computed(() => {
+      const labels = {
+        beatmatchBassSwap: '对拍混音',
+        beatmatchFilterSweep: '滤波对拍',
+        smartReverbFade: '混响过渡',
+        smartEchoFade: '回声过渡',
+        smoothEnergyFade: '柔和过渡',
+      }
+      return labels[autoMixState.strategy] ?? '混音中'
+    })
+    const autoMixTooltip = computed(() => {
+      const labels = {
+        gapless: '无缝衔接',
+        beatmatchBassSwap: '对拍混音',
+        beatmatchFilterSweep: '对拍滤波混音',
+        smartEchoFade: '回声智能过渡',
+        smartReverbFade: '混响智能过渡',
+        smoothEnergyFade: '柔和智能过渡',
+      }
+      const label = autoMixState.strategy ? labels[autoMixState.strategy] : 'AutoMix 智能混音'
+      const { fromBpm, toBpm } = autoMixState
+      return fromBpm && toBpm
+        ? `${label} · ${Math.round(fromBpm)} → ${Math.round(toBpm)} BPM`
+        : label
+    })
     const isShowAddMusicTo = ref(false)
     const inLoveList = ref(false)
     const currentTrackId = computed(() => {
@@ -638,6 +685,9 @@ export default {
     }
 
     return {
+      isAutoMixing,
+      autoMixBadgeLabel,
+      autoMixTooltip,
       musicInfo,
       playMusicInfo,
       nowPlayTimeStr,
@@ -926,6 +976,109 @@ export default {
   height: @height-player;
 }
 
+.autoMixBadge {
+  position: absolute;
+  right: 12px;
+  top: -24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border: 1px solid var(--ym-line-strong);
+  border-radius: 999px;
+  background-color: var(--ym-floating);
+  color: var(--ym-muted);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+  transition: opacity var(--motion-dur-quick) var(--motion-ease-out);
+}
+
+.autoMixBadgeHidden {
+  opacity: 0;
+}
+
+.autoMixDot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--color-primary);
+  animation: autoMixPulse calc(var(--motion-dur-slow) * 4) var(--motion-ease-in-out) infinite;
+}
+
+.autoMixShimmer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity var(--motion-dur-normal) var(--motion-ease-out);
+}
+
+.autoMixShimmerBeam {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 65%;
+  background: linear-gradient(90deg, transparent 0%, var(--color-primary) 50%, transparent 100%);
+  opacity: 0.22;
+  transform: translate3d(-110%, 0, 0);
+  will-change: transform;
+  animation: autoMixSweep calc(var(--motion-dur-slow) * 6.5) linear infinite;
+  animation-play-state: paused;
+}
+
+.autoMixShimmerActive {
+  opacity: 1;
+
+  .autoMixShimmerBeam {
+    animation-play-state: running;
+  }
+}
+
+@keyframes autoMixSweep {
+  from {
+    transform: translate3d(-110%, 0, 0);
+  }
+  to {
+    transform: translate3d(210%, 0, 0);
+  }
+}
+
+@keyframes autoMixPulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+:global(:root.disableAnimation) .autoMixDot,
+:global(:root.disableAnimation) .autoMixShimmerBeam {
+  animation: none;
+}
+
+:global(:root.disableAnimation) .autoMixShimmer {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .autoMixDot,
+  .autoMixShimmerBeam {
+    animation: none;
+  }
+
+  .autoMixShimmer {
+    display: none;
+  }
+}
+
 .hoverBubble {
   position: absolute;
   bottom: calc(100% + 10px);
@@ -965,7 +1118,23 @@ export default {
   align-items: center;
   user-select: none;
   touch-action: pan-y;
-  transition: background-color 160ms ease;
+  transition: background-color var(--motion-dur-normal) var(--motion-ease-out);
+
+  &::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    border: 1px solid var(--color-primary-alpha-800);
+    pointer-events: none;
+    z-index: 4;
+    opacity: 0;
+    transition: opacity var(--motion-dur-normal) var(--motion-ease-out);
+  }
+
+  &.scrubberAutoMixing::after {
+    opacity: 1;
+  }
 
   &:hover .scrubberFill,
   &.scrubDragging .scrubberFill {
@@ -1218,6 +1387,10 @@ export default {
 :global(:root.disableAnimation) .miniLyricStage,
 :global(:root.disableAnimation) .miniLyricStageVisible,
 :global(:root.disableAnimation) .scrubberTimes,
+:global(:root.disableAnimation) .scrubberSeg,
+:global(:root.disableAnimation) .scrubberSeg::after,
+:global(:root.disableAnimation) .autoMixShimmer,
+:global(:root.disableAnimation) .autoMixBadge,
 :global(:root.disableAnimation) .hoverBubble,
 :global(:root.disableAnimation) .elapsedText {
   transition: none;
@@ -1231,6 +1404,10 @@ export default {
   .miniLyricStage,
   .miniLyricStageVisible,
   .scrubberTimes,
+  .scrubberSeg,
+  .scrubberSeg::after,
+  .autoMixShimmer,
+  .autoMixBadge,
   .hoverBubble,
   .elapsedText {
     transition: none;

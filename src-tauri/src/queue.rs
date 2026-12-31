@@ -537,11 +537,12 @@ impl BackgroundQueueController {
                                 self.smtc.update_playback(SmtcPlayState::Playing, *position_ms);
                             }
                         }
-                        AudioInternalEvent::GaplessTransition { from_epoch, to_epoch, .. } if !has_main => {
+                        AudioInternalEvent::GaplessTransition { from_epoch, to_epoch, .. }
+                        | AudioInternalEvent::AutoMixTransition { from_epoch, to_epoch, .. } if !has_main => {
                             // Main-window teardown clears the frontend-staged successor;
                             // normal headless advancement must use Ended -> play_next.
                             eprintln!(
-                                "[lx-queue] Unexpected headless gapless transition {from_epoch} -> {to_epoch}; expected Ended -> play_next"
+                                "[lx-queue] Unexpected headless audio transition {from_epoch} -> {to_epoch}; expected Ended -> play_next"
                             );
                         }
                         AudioInternalEvent::Ended { .. } => {
@@ -604,6 +605,24 @@ impl BackgroundQueueController {
                                     "fromEpoch": from_epoch,
                                     "toEpoch": to_epoch,
                                     "durationMs": duration_ms,
+                                }));
+                            }
+                            AudioInternalEvent::AutoMixState { phase, strategy, from_bpm, to_bpm, mix_duration_ms } => {
+                                let _ = win.emit("audio_automix_state", json!({
+                                    "phase": phase,
+                                    "strategy": strategy.map(|strategy| strategy.as_str()),
+                                    "fromBpm": from_bpm,
+                                    "toBpm": to_bpm,
+                                    "mixDurationMs": mix_duration_ms,
+                                }));
+                            }
+                            AudioInternalEvent::AutoMixTransition { from_epoch, to_epoch, duration_ms, position_ms, effective_playback_rate } => {
+                                let _ = win.emit("audio_automix_transition", json!({
+                                    "fromEpoch": from_epoch,
+                                    "toEpoch": to_epoch,
+                                    "durationMs": duration_ms,
+                                    "positionMs": position_ms,
+                                    "effectivePlaybackRate": effective_playback_rate,
                                 }));
                             }
                             AudioInternalEvent::DeviceChanged => {
@@ -1213,6 +1232,24 @@ mod tests {
         assert!(matches!(&out[5], AudioInternalEvent::Paused { .. }));
         assert!(matches!(&out[6], AudioInternalEvent::Progress { position_ms: 4, .. }));
         assert!(matches!(&out[7], AudioInternalEvent::Spectrum { bins } if bins == &vec![4u8, 5]));
+    }
+
+    #[test]
+    fn coalesce_audio_events_preserves_every_automix_state_and_handoff() {
+        let state = AudioInternalEvent::AutoMixState {
+            phase: crate::audio::automix_types::AutoMixPhase::Mixing,
+            strategy: Some(crate::audio::automix_types::TransitionStrategy::SmoothEnergyFade),
+            from_bpm: Some(120.0), to_bpm: Some(124.0), mix_duration_ms: Some(5000),
+        };
+        let transition = AudioInternalEvent::AutoMixTransition {
+            from_epoch: 1, to_epoch: 2, duration_ms: 50_000, position_ms: 4500, effective_playback_rate: 0.99,
+        };
+        let events = coalesce_audio_events(vec![state.clone(), state, transition.clone(), transition]);
+        assert_eq!(events.len(), 4);
+        assert!(matches!(events[0], AudioInternalEvent::AutoMixState { .. }));
+        assert!(matches!(events[1], AudioInternalEvent::AutoMixState { .. }));
+        assert!(matches!(events[2], AudioInternalEvent::AutoMixTransition { .. }));
+        assert!(matches!(events[3], AudioInternalEvent::AutoMixTransition { .. }));
     }
 
     #[test]

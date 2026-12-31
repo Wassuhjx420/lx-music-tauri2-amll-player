@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { hydrateAudioSnapshot, isEmpty, setPause, setPlay as setPlayerPlay, setResource, setStop, type RustAudioSnapshot } from '@renderer/plugins/player'
+import { hydrateAudioSnapshot, isEmpty, isPaused, setPause, setPlay as setPlayerPlay, setResource, setStop, type RustAudioSnapshot } from '@renderer/plugins/player'
 import { isPlay, lastTrackSwitchDir, playedList, playInfo, playMusicInfo, tempPlayList, playerList, playerListRevision, musicInfo as _musicInfo } from '@renderer/store/player/state'
 import { qualityList } from '@renderer/store'
 import {
@@ -11,14 +11,13 @@ import {
   setMusicInfo,
   setPlay,
   setAllStatus,
-  addPlayedList,
   removeTempPlayList,
   setPlayListId,
   removePlayedList,
   updatePlayIndex,
   setLyricLoading,
 } from '@renderer/store/player/action'
-import { setProgress, setMaxplayTime } from '@renderer/store/player/playProgress'
+import { setProgress } from '@renderer/store/player/playProgress'
 import { appSetting } from '@renderer/store/setting'
 import { getMusicUrl, getPicPath, getLyricInfo } from '../music/index'
 import { resolveAudioProxyUrl } from '@renderer/utils/audioProxy'
@@ -250,8 +249,12 @@ export const hydrateWakeState = async(): Promise<boolean> => {
   if (appSetting['player.isMute'] !== fullState.snapshot.muted) {
     appSetting['player.isMute'] = fullState.snapshot.muted
   }
-  if (fullState.snapshot.playbackRate > 0 && appSetting['player.playbackRate'] !== fullState.snapshot.playbackRate) {
-    appSetting['player.playbackRate'] = fullState.snapshot.playbackRate
+  const userRate = fullState.snapshot.userPlaybackRate
+  const playbackRate = typeof userRate === 'number' && Number.isFinite(userRate) && userRate > 0
+    ? userRate
+    : fullState.snapshot.playbackRate
+  if (Number.isFinite(playbackRate) && playbackRate > 0 && appSetting['player.playbackRate'] !== playbackRate) {
+    appSetting['player.playbackRate'] = playbackRate
   }
 
   const rawListId = fullState.listId && fullState.listId.length > 0 ? fullState.listId : null
@@ -619,9 +622,12 @@ const handlePlay = () => {
 }
 
 let gaplessTransitioning = false
+let seamlessTransitionStartTime = 0
 export const isGaplessTransitioning = () => gaplessTransitioning
+export const getSeamlessTransitionStartTime = () => seamlessTransitionStartTime
 
-export const applyGaplessTransition = (targetInfo: LX.Player.PlayMusicInfo, durationSec?: number): void => {
+export const applyGaplessTransition = (targetInfo: LX.Player.PlayMusicInfo, durationSec?: number, startTimeSec = 0): void => {
+  const safeStart = Number.isFinite(startTimeSec) && startTimeSec > 0 ? startTimeSec : 0
   const { listId, musicInfo, isTempPlay } = targetInfo
   lastTrackSwitchDir.value = 'next'
   window.lx.isPlayedStop = false
@@ -631,25 +637,25 @@ export const applyGaplessTransition = (targetInfo: LX.Player.PlayMusicInfo, dura
   if (cancelDelayRetry) cancelDelayRetry()
   gettingUrlId = ''
 
-  if (isTempPlay) {
-    const head = tempPlayList[0]
-    if (head?.musicInfo.id === musicInfo.id && head.listId === listId) removeTempPlayList(0)
-  } else if (appSetting['player.togglePlayMethod'] === 'random') {
-    addPlayedList(targetInfo)
-  }
-
-  // This updates display metadata, resets progress/lyrics, and emits musicToggled once.
-  // Unlike handlePlay, it does not stop or reload Rust's already-playing resource.
+  // Guard seamless handoff across tempPlayList removal, playIndex update, and musicToggled
+  // so frontend preload/progress listeners do not cancel an in-flight AutoMix overlap.
+  seamlessTransitionStartTime = safeStart
   gaplessTransitioning = true
   try {
+    if (isTempPlay) {
+      const head = tempPlayList[0]
+      if (head?.musicInfo.id === musicInfo.id && head.listId === listId) removeTempPlayList(0)
+    }
+
     setPlayMusicInfo(listId, musicInfo, isTempPlay)
   } finally {
     gaplessTransitioning = false
+    seamlessTransitionStartTime = 0
   }
-  setPlay(true)
+  setPlay(!isPaused())
   setAllStatus('')
   const track = 'progress' in musicInfo ? musicInfo.metadata.musicInfo : musicInfo
-  setMaxplayTime(durationSec != null && Number.isFinite(durationSec) && durationSec > 0
+  setProgress(safeStart, durationSec != null && Number.isFinite(durationSec) && durationSec > 0
     ? durationSec
     : parsePlayTimeInterval(track.interval))
   recordForegroundActivity('track')
@@ -664,7 +670,7 @@ export const applyGaplessTransition = (targetInfo: LX.Player.PlayMusicInfo, dura
   loadTrackLyric(musicInfo)
   scheduleNextTrackPrefetch(musicInfo.id)
   syncQueueToRust(true)
-  window.app_event.play()
+  if (!isPaused()) window.app_event.play()
 }
 
 /**
@@ -687,6 +693,7 @@ export const getPlayerList = (): Array<LX.Music.MusicInfo | LX.Download.ListItem
  * 每次调用均产生完全不同的随机顺序
  */
 export const shufflePlayerList = (currentMusicId?: string | null) => {
+  if (playedList.length) clearPlayedList()
   const current = getPlayerList()
   if (current.length <= 1) return
   const curId = currentMusicId ?? playMusicInfo.musicInfo?.id
@@ -775,7 +782,6 @@ export const playFromPlayerList = (index: number) => {
  * @param id 歌曲id
  */
 export const playListById = (listId: string, id: string) => {
-  const prevListId = playInfo.playerListId
   setPlayListId(listId)
   // pause()
   const sourceList = getList(listId)
@@ -791,7 +797,7 @@ export const playListById = (listId: string, id: string) => {
     setPlayerList([...sourceList])
   }
   setPlayMusicInfo(listId, musicInfo)
-  if (appSetting['player.isAutoCleanPlayedList'] || prevListId != listId) clearPlayedList()
+  clearPlayedList()
   clearTempPlayeList()
   handlePlay()
 }
@@ -802,7 +808,6 @@ export const playListById = (listId: string, id: string) => {
  * @param index 播放的歌曲位置
  */
 export const playList = (listId: string, index: number) => {
-  const prevListId = playInfo.playerListId
   setPlayListId(listId)
   // pause()
   const sourceList = getList(listId)
@@ -817,7 +822,7 @@ export const playList = (listId: string, index: number) => {
     setPlayerList([...sourceList])
   }
   setPlayMusicInfo(listId, targetMusic)
-  if (appSetting['player.isAutoCleanPlayedList'] || prevListId != listId) clearPlayedList()
+  clearPlayedList()
   clearTempPlayeList()
   handlePlay()
 }
@@ -846,9 +851,11 @@ const findValidPlayedIndex = (
   currentId: string | undefined,
   direction: 1 | -1,
 ): number => {
-  if (!playedList.length) return -1
+  if (!playedList.length || !currentId) return -1
+  const currentPlayedIdx = playedList.findIndex(m => m.musicInfo.id === currentId)
+  if (currentPlayedIdx < 0) return -1
   let currentListIds: Set<string> | null = null
-  let index = playedList.findIndex(m => m.musicInfo.id === currentId) + direction
+  let index = currentPlayedIdx + direction
   while (index >= 0 && index < playedList.length) {
     const item = playedList[index]
     if (item.listId == currentListId) {

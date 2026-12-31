@@ -14,6 +14,7 @@ const PROVIDER_PRIORITY: &[&str] = &[
 ];
 const LYRIC_TYPES: &[&str] = &["lyric", "tlyric", "rlyric", "lxlyric", "ttml"];
 const MAX_MUSIC_URL_CACHE_ROWS: i64 = 5000;
+const MAX_AUDIO_ANALYSIS_CACHE_ROWS: i64 = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -740,6 +741,67 @@ impl SqliteDb {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row("SELECT COUNT(*) FROM music_url", [], |r| r.get(0))
             .map_err(|e| e.to_string())
+    }
+
+    /// Version-mismatched analyses are cache misses, not migrations. Keep reads
+    /// read-only so repeated planning does not add WAL writes.
+    pub fn get_audio_analysis(
+        &self,
+        cache_key: &str,
+        segment_kind: &str,
+        expected_version: i64,
+    ) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT payload_json FROM audio_analysis_cache
+             WHERE cache_key = ?1 AND segment_kind = ?2 AND analyzer_version = ?3",
+            params![cache_key, segment_kind, expected_version],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn save_audio_analysis(
+        &self,
+        cache_key: &str,
+        segment_kind: &str,
+        analyzer_version: i64,
+        payload_json: &str,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT OR REPLACE INTO audio_analysis_cache
+             (cache_key, segment_kind, analyzer_version, payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                cache_key,
+                segment_kind,
+                analyzer_version,
+                payload_json,
+                now_ms()
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        // Replacement gets a new rowid. Use it to break millisecond timestamp
+        // ties deterministically, preserving the most recently saved entries.
+        tx.execute(
+            "DELETE FROM audio_analysis_cache WHERE rowid IN (
+                 SELECT rowid FROM audio_analysis_cache
+                 ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET ?1
+             )",
+            params![MAX_AUDIO_ANALYSIS_CACHE_ROWS],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn clear_audio_analysis_cache(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM audio_analysis_cache", [])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn get_lyric_by_source(&self, id: &str, source: &str) -> Result<LyricInfo, String> {
@@ -2404,6 +2466,15 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             \"url\" TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS \"index_music_url_id\" ON \"music_url\" (\"id\");
+        CREATE TABLE IF NOT EXISTS audio_analysis_cache (
+            cache_key TEXT NOT NULL,
+            segment_kind TEXT NOT NULL,
+            analyzer_version INTEGER NOT NULL,
+            payload_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (cache_key, segment_kind)
+        );
+        CREATE INDEX IF NOT EXISTS index_audio_analysis_updated_at ON audio_analysis_cache(updated_at DESC);
         CREATE TABLE IF NOT EXISTS \"download_list\" (
             \"id\" TEXT NOT NULL,
             \"isComplate\" INTEGER NOT NULL,
@@ -3581,6 +3652,91 @@ mod tests {
         assert_eq!(db.get_music_url("1").unwrap(), "");
         assert_eq!(db.get_music_url("0").unwrap(), "refreshed-url");
         assert_eq!(db.get_music_url("new").unwrap(), "new-url");
+    }
+
+    #[test]
+    fn audio_analysis_cache_roundtrips_prunes_and_respects_version() {
+        let db = SqliteDb::open_in_memory();
+        // Reopening an existing schema must leave both its table and index intact.
+        {
+            let conn = db.conn.lock().unwrap();
+            init_schema(&conn).unwrap();
+            let index_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+                     AND name = 'index_audio_analysis_updated_at'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(index_count, 1);
+        }
+        let payload = r#"{"integratedLufs":-14.5}"#;
+        db.save_audio_analysis("track", "intro", 2, payload).unwrap();
+        assert_eq!(
+            db.get_audio_analysis("track", "intro", 2).unwrap(),
+            Some(payload.to_string())
+        );
+        assert_eq!(db.get_audio_analysis("track", "intro", 1).unwrap(), None);
+        assert_eq!(db.get_audio_analysis("track", "outro", 2).unwrap(), None);
+        assert_eq!(db.get_audio_analysis("missing", "intro", 2).unwrap(), None);
+        db.save_audio_analysis("track", "outro", 2, "outro").unwrap();
+        db.save_audio_analysis("track", "intro", 3, "refreshed")
+            .unwrap();
+        assert_eq!(db.get_audio_analysis("track", "intro", 2).unwrap(), None);
+        assert_eq!(
+            db.get_audio_analysis("track", "intro", 3)
+                .unwrap()
+                .as_deref(),
+            Some("refreshed")
+        );
+        assert_eq!(
+            db.get_audio_analysis("track", "outro", 2)
+                .unwrap()
+                .as_deref(),
+            Some("outro")
+        );
+        db.clear_audio_analysis_cache().unwrap();
+        {
+            let mut conn = db.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for id in 0..MAX_AUDIO_ANALYSIS_CACHE_ROWS {
+                // Equal timestamps deliberately exercise the rowid tie-break.
+                tx.execute(
+                    "INSERT INTO audio_analysis_cache VALUES (?1, 'intro', 2, 'cached', 0)",
+                    params![id.to_string()],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        db.save_audio_analysis("0", "intro", 2, "refreshed").unwrap();
+        db.save_audio_analysis("new", "intro", 2, "new-payload")
+            .unwrap();
+        let count = || -> i64 {
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM audio_analysis_cache", [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(), MAX_AUDIO_ANALYSIS_CACHE_ROWS);
+        assert_eq!(db.get_audio_analysis("1", "intro", 2).unwrap(), None);
+        assert_eq!(
+            db.get_audio_analysis("0", "intro", 2).unwrap().as_deref(),
+            Some("refreshed")
+        );
+        assert_eq!(
+            db.get_audio_analysis("new", "intro", 2)
+                .unwrap()
+                .as_deref(),
+            Some("new-payload")
+        );
+        db.clear_audio_analysis_cache().unwrap();
+        assert_eq!(count(), 0);
+        assert_eq!(db.get_audio_analysis("new", "intro", 2).unwrap(), None);
     }
 
     #[test]

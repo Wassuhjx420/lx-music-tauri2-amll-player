@@ -257,7 +257,8 @@ impl AudioProxy {
     }
 
     fn evict_lru_if_needed(&self, keep_token: &str) {
-        let active_tok = self.active_token.read().clone();
+        // Keep activation stable until eviction finishes, not just while choosing candidates.
+        let active_tok = self.active_token.read();
         let mut candidates: Vec<(String, u64, u64)> = Vec::new();
         let mut total_bytes: u64 = 0;
 
@@ -750,16 +751,20 @@ impl AudioProxy {
         start: u64,
         end: u64,
         total: u64,
+        update_priority: bool,
     ) -> Result<(), String> {
         let first_chunk = (start / CHUNK_SIZE) as usize;
         let last_chunk = (end / CHUNK_SIZE) as usize;
 
-        let prev_pri = session.priority_chunk.load(Ordering::Relaxed);
-        if first_chunk < prev_pri || first_chunk > prev_pri + 2 {
-            session.priority_chunk.store(first_chunk, Ordering::Relaxed);
-            session.seek_epoch.fetch_add(1, Ordering::Relaxed);
-        } else if last_chunk + 1 > prev_pri {
-            session.priority_chunk.store(last_chunk + 1, Ordering::Relaxed);
+        // Analysis may seek within the playing track without redirecting its prefetch.
+        if update_priority {
+            let prev_pri = session.priority_chunk.load(Ordering::Relaxed);
+            if first_chunk < prev_pri || first_chunk > prev_pri + 2 {
+                session.priority_chunk.store(first_chunk, Ordering::Relaxed);
+                session.seek_epoch.fetch_add(1, Ordering::Relaxed);
+            } else if last_chunk + 1 > prev_pri {
+                session.priority_chunk.store(last_chunk + 1, Ordering::Relaxed);
+            }
         }
 
         let supports_ranges = session.meta.read().as_ref().is_some_and(|m| m.accept_ranges);
@@ -791,7 +796,9 @@ impl AudioProxy {
                 }
             }
 
-            self.maybe_spawn_workers(session);
+            if update_priority {
+                self.maybe_spawn_workers(session);
+            }
         }
 
         // Progress-resetting 15s inactivity timeout (capped at 90s total wait)
@@ -836,10 +843,30 @@ impl AudioProxy {
         proxy: Option<ProxyConfig>,
         headers: Option<HashMap<String, String>>,
     ) -> Result<(Arc<TrackSession>, TrackMeta), String> {
+        self.open_session_with_mode(src, proxy, headers, true).await
+    }
+
+    /// Open or reuse a cache session without taking ownership of playback prefetch.
+    pub async fn open_session_background(
+        self: &Arc<Self>,
+        src: &str,
+        proxy: Option<ProxyConfig>,
+        headers: Option<HashMap<String, String>>,
+    ) -> Result<(Arc<TrackSession>, TrackMeta), String> {
+        self.open_session_with_mode(src, proxy, headers, false).await
+    }
+
+    async fn open_session_with_mode(
+        self: &Arc<Self>,
+        src: &str,
+        proxy: Option<ProxyConfig>,
+        headers: Option<HashMap<String, String>>,
+        is_foreground: bool,
+    ) -> Result<(Arc<TrackSession>, TrackMeta), String> {
         let token = if let Some(rest) = src.strip_prefix("http://lxaudio.localhost/track/") {
             rest.trim_end_matches('/').to_string()
         } else {
-            let registered = self.register_source(src.to_string(), proxy, headers, true);
+            let registered = self.register_source(src.to_string(), proxy, headers, is_foreground);
             registered
                 .strip_prefix("http://lxaudio.localhost/track/")
                 .unwrap_or("")
@@ -855,8 +882,10 @@ impl AudioProxy {
         session
             .last_used
             .store(self.lru_seq.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
-        *self.active_token.write() = Some(session.token.clone());
-        let meta = self.ensure_initialized(&session, true).await?;
+        if is_foreground {
+            *self.active_token.write() = Some(session.token.clone());
+        }
+        let meta = self.ensure_initialized(&session, is_foreground).await?;
         Ok((session, meta))
     }
 
@@ -866,6 +895,30 @@ impl AudioProxy {
         offset: u64,
         len: usize,
         cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, String> {
+        self.read_session_range_with_priority(session, offset, len, cancel, true)
+            .await
+    }
+
+    /// Fetch only the requested range, preserving playback's priority and workers.
+    pub async fn read_session_range_background(
+        self: &Arc<Self>,
+        session: &Arc<TrackSession>,
+        offset: u64,
+        len: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, String> {
+        self.read_session_range_with_priority(session, offset, len, cancel, false)
+            .await
+    }
+
+    async fn read_session_range_with_priority(
+        self: &Arc<Self>,
+        session: &Arc<TrackSession>,
+        offset: u64,
+        len: usize,
+        cancel: &AtomicBool,
+        update_priority: bool,
     ) -> Result<Vec<u8>, String> {
         if len == 0 {
             return Ok(Vec::new());
@@ -879,7 +932,7 @@ impl AudioProxy {
                 return Ok(Vec::new());
             }
             let end = offset.saturating_add(len as u64 - 1).min(total - 1);
-            self.ensure_chunk_range_ready(session, offset, end, total)
+            self.ensure_chunk_range_ready(session, offset, end, total, update_priority)
                 .await?;
             if cancel.load(Ordering::Relaxed) {
                 return Err("stream canceled".to_string());
@@ -1012,7 +1065,7 @@ impl AudioProxy {
             let end = start + (req_end - start).min(total - 1 - start).min(cap - 1);
 
             if let Err(e) = self
-                .ensure_chunk_range_ready(&session, start, end, total)
+                .ensure_chunk_range_ready(&session, start, end, total, true)
                 .await
             {
                 return cors_builder(StatusCode::BAD_GATEWAY)
@@ -1046,7 +1099,7 @@ impl AudioProxy {
         // Non-Range GET fallback: serve initial window (<= 512 KiB) or full tiny file
         let end = (total - 1).min(MAX_SERVE_RANGE_LEN - 1);
         if total <= MAX_SERVE_RANGE_LEN {
-            if let Err(e) = self.ensure_chunk_range_ready(&session, 0, end, total).await {
+            if let Err(e) = self.ensure_chunk_range_ready(&session, 0, end, total, true).await {
                 return cors_builder(StatusCode::BAD_GATEWAY)
                     .body(Cow::Owned(e.into_bytes()))
                     .unwrap();
@@ -1072,7 +1125,7 @@ impl AudioProxy {
         // For larger files when caller omits Range: serve 200 OK only once cached (bounded <= 32 MiB) or 206 hint
         let first_end = FIRST_OPEN_RANGE_LEN.min(total) - 1;
         if let Err(e) = self
-            .ensure_chunk_range_ready(&session, 0, first_end, total)
+            .ensure_chunk_range_ready(&session, 0, first_end, total, true)
             .await
         {
             return cors_builder(StatusCode::BAD_GATEWAY)
@@ -1419,6 +1472,181 @@ pub async fn audio_prefetch_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct TestCacheDir(PathBuf);
+
+    impl Drop for TestCacheDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_proxy() -> (TestCacheDir, Arc<AudioProxy>) {
+        let preferred = PathBuf::from("F:/DevCache/tmp");
+        let root = if preferred.is_dir() { preferred } else { std::env::temp_dir() };
+        let dir = TestCacheDir(root.join(format!(
+            "lx_audio_proxy_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let mut proxy = AudioProxy::new(dir.0.clone());
+        proxy.default_client = Client::builder().no_proxy().build().unwrap();
+        (dir, Arc::new(proxy))
+    }
+
+    fn cached_test_session(proxy: &AudioProxy, url: &str, total: u64) -> Arc<TrackSession> {
+        let token = hash_url_token(url);
+        let session = Arc::new(TrackSession {
+            token: token.clone(),
+            url: url.to_string(),
+            proxy: None,
+            working_headers: RwLock::new(build_upstream_headers(url, None)),
+            file_path: proxy.cache_dir.join(format!("{token}.bin")),
+            file: Mutex::new(None),
+            file_created: AtomicBool::new(false),
+            meta: RwLock::new(Some(TrackMeta {
+                total_len: Some(total),
+                content_type: "audio/mpeg".to_string(),
+                accept_ranges: true,
+                failed: false,
+            })),
+            init_lock: tokio::sync::Mutex::new(()),
+            chunks: Mutex::new(vec![ChunkState::Ready; total.div_ceil(CHUNK_SIZE) as usize]),
+            completed_stream: AtomicBool::new(false),
+            notify: Arc::new(Notify::new()),
+            priority_chunk: AtomicUsize::new(0),
+            seek_epoch: AtomicU64::new(0),
+            active_workers: AtomicUsize::new(0),
+            last_used: AtomicU64::new(proxy.lru_seq.fetch_add(1, Ordering::Relaxed)),
+            evicted: AtomicBool::new(false),
+        });
+        proxy.sessions.write().insert(token, Arc::clone(&session));
+        session
+    }
+
+    #[tokio::test]
+    async fn background_reads_of_foreground_preserve_prefetch_priority() {
+        let (_dir, proxy) = test_proxy();
+        let total = 8 * CHUNK_SIZE;
+        let foreground = cached_test_session(&proxy, "https://example.invalid/playing.mp3", total);
+        *proxy.active_token.write() = Some(foreground.token.clone());
+        foreground.priority_chunk.store(3, Ordering::Relaxed);
+        foreground.seek_epoch.store(7, Ordering::Relaxed);
+        let outro_offset = 7 * CHUNK_SIZE + 11;
+        write_file_chunk(&foreground, 0, vec![0x11; 16], Some(total)).await.unwrap();
+        write_file_chunk(&foreground, outro_offset, vec![0x77; 16], Some(total)).await.unwrap();
+
+        for src in [
+            foreground.url.clone(),
+            format!("http://lxaudio.localhost/track/{}", foreground.token),
+        ] {
+            let (reused, _) = proxy.open_session_background(&src, None, None).await.unwrap();
+            assert!(Arc::ptr_eq(&reused, &foreground));
+            assert_eq!(proxy.active_token.read().as_deref(), Some(foreground.token.as_str()));
+        }
+
+        let cancel = AtomicBool::new(false);
+        for (offset, byte) in [(0, 0x11), (outro_offset, 0x77)] {
+            assert_eq!(
+                proxy.read_session_range_background(&foreground, offset, 16, &cancel).await.unwrap(),
+                vec![byte; 16]
+            );
+            assert_eq!(foreground.priority_chunk.load(Ordering::Relaxed), 3);
+            assert_eq!(foreground.seek_epoch.load(Ordering::Relaxed), 7);
+            assert_eq!(foreground.active_workers.load(Ordering::Acquire), 0);
+            assert_eq!(proxy.active_token.read().as_deref(), Some(foreground.token.as_str()));
+        }
+
+        // Foreground reads still redirect prefetch after a seek, in either direction.
+        proxy.read_session_range(&foreground, outro_offset, 16, &cancel).await.unwrap();
+        assert_eq!(foreground.priority_chunk.load(Ordering::Relaxed), 7);
+        assert_eq!(foreground.seek_epoch.load(Ordering::Relaxed), 8);
+        proxy.read_session_range(&foreground, 0, 16, &cancel).await.unwrap();
+        assert_eq!(foreground.priority_chunk.load(Ordering::Relaxed), 0);
+        assert_eq!(foreground.seek_epoch.load(Ordering::Relaxed), 9);
+    }
+
+    #[tokio::test]
+    async fn background_open_and_fetch_preserve_active_session_during_lru_eviction() {
+        let (_dir, proxy) = test_proxy();
+        let foreground = cached_test_session(&proxy, "https://example.invalid/playing.mp3", CHUNK_SIZE);
+        *proxy.active_token.write() = Some(foreground.token.clone());
+        foreground.priority_chunk.store(4, Ordering::Relaxed);
+        let oldest_inactive = cached_test_session(&proxy, "https://example.invalid/old.mp3", CHUNK_SIZE);
+        for index in 0..MAX_CACHE_SESSIONS - 2 {
+            cached_test_session(&proxy, &format!("https://example.invalid/cached-{index}.mp3"), CHUNK_SIZE);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/analysis.mp3", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let total = 3 * CHUNK_SIZE;
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let mut buf = [0; 1024];
+                        let len = stream.read(&mut buf).await.unwrap();
+                        assert!(len > 0 && request.len() < 16 * 1024);
+                        request.extend_from_slice(&buf[..len]);
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let range = request.lines().filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("range"))
+                        .and_then(|(_, value)| parse_http_range(value.trim(), total))
+                        .expect("range request");
+                    seen.lock().push(range);
+                    let (start, end) = range;
+                    let body = vec![(start / CHUNK_SIZE + 1) as u8; (end - start + 1) as usize];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mpeg\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    stream.write_all(&body).await.unwrap();
+                });
+            }
+        });
+
+        let (background, meta) = proxy.open_session_background(&url, None, None).await.unwrap();
+        assert_eq!(meta.total_len, Some(total));
+        assert!(meta.accept_ranges);
+        assert_eq!(proxy.active_token.read().as_deref(), Some(foreground.token.as_str()));
+        assert!(!foreground.evicted.load(Ordering::Relaxed));
+        assert!(proxy.sessions.read().contains_key(&foreground.token));
+        assert_eq!(proxy.sessions.read().len(), MAX_CACHE_SESSIONS);
+        assert!(oldest_inactive.evicted.load(Ordering::Relaxed));
+        assert!(!proxy.sessions.read().contains_key(&oldest_inactive.token));
+
+        for src in [url, format!("http://lxaudio.localhost/track/{}", background.token)] {
+            let (reused, _) = proxy.open_session_background(&src, None, None).await.unwrap();
+            assert!(Arc::ptr_eq(&reused, &background));
+        }
+        background.priority_chunk.store(1, Ordering::Relaxed);
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxy.read_session_range_background(&background, 2 * CHUNK_SIZE + 10, 16, &AtomicBool::new(false)),
+        ).await.unwrap().unwrap();
+        assert_eq!(bytes, vec![3; 16]);
+        assert_eq!(background.priority_chunk.load(Ordering::Relaxed), 1);
+        assert_eq!(background.seek_epoch.load(Ordering::Relaxed), 0);
+        assert_eq!(background.active_workers.load(Ordering::Acquire), 0);
+        assert!(background.chunks.lock()[1] == ChunkState::Empty);
+        assert_eq!(requests.lock().as_slice(), &[(0, CHUNK_SIZE - 1), (2 * CHUNK_SIZE, total - 1)]);
+        assert_eq!(proxy.active_token.read().as_deref(), Some(foreground.token.as_str()));
+        assert_eq!(foreground.priority_chunk.load(Ordering::Relaxed), 4);
+        assert!(!foreground.evicted.load(Ordering::Relaxed));
+        server.abort();
+    }
 
     #[test]
     fn parse_range_variants_work() {

@@ -23,7 +23,7 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 use audio::{
     audio_clear_next, audio_get_snapshot, audio_list_devices, audio_load, audio_pause, audio_play,
-    audio_preload_next, audio_seek, audio_set_convolution, audio_set_device, audio_set_eq,
+    audio_preload_next, audio_seek, audio_set_automix, audio_set_convolution, audio_set_device, audio_set_eq,
     audio_set_exclusive_mode, audio_set_gapless, audio_set_max_channels, audio_set_mute,
     audio_set_panner, audio_set_pitch_shifter, audio_set_playback_rate, audio_set_preserves_pitch,
     audio_set_replay_gain, audio_set_spectrum_mode, audio_set_volume, audio_stop,
@@ -69,7 +69,7 @@ pub fn run() {
 
     let (audio_evt_tx, audio_evt_rx) = tokio::sync::mpsc::unbounded_channel();
     let (smtc_evt_tx, smtc_evt_rx) = tokio::sync::mpsc::unbounded_channel();
-    let audio_engine = AudioEngine::new(Arc::clone(&audio_proxy), audio_evt_tx);
+    let audio_engine = AudioEngine::new_with_db(Arc::clone(&audio_proxy), Some(Arc::clone(&db)), audio_evt_tx);
     if storage.get_setting_bool("player.wasapiExclusive", false) {
         if let Err(err) = audio_engine.set_exclusive_mode(true) {
             eprintln!("[lx-audio] failed to preset WASAPI exclusive mode on startup: {err}");
@@ -136,8 +136,10 @@ pub fn run() {
             audio_prefetch_source,
             audio_load,
             audio_preload_next,
+            audio::audio_update_next_vocal_spans,
             audio_clear_next,
             audio_set_gapless,
+            audio_set_automix,
             audio_set_replay_gain,
             audio_play,
             audio_pause,

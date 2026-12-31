@@ -7,8 +7,12 @@ import {
   getDuration,
   setPause, setStop,
   onGaplessTransition,
+  onAutoMixState,
+  onAutoMixTransition,
   setGaplessPlayback,
+  setAutoMix,
   setReplayGain,
+  type GaplessTransitionPayload,
 } from '@renderer/plugins/player'
 
 import useMediaSessionInfo from './useMediaSessionInfo'
@@ -16,6 +20,7 @@ import usePlayProgress from './usePlayProgress'
 import usePlayEvent from './usePlayEvent'
 
 import {
+  autoMixState,
   musicInfo,
   playedList,
   playInfo,
@@ -59,14 +64,35 @@ export default () => {
   useWatchList()
   usePreloadNextMusic()
 
-  const offGapless = onGaplessTransition((payload) => {
+  const applyNativeTransition = (payload: GaplessTransitionPayload, startTimeSec = 0) => {
     const target = consumeStagedGaplessTarget(payload.toEpoch)
-    if (target) applyGaplessTransition(target, payload.durationMs > 0 ? payload.durationMs / 1000 : undefined)
+    if (target) applyGaplessTransition(target, payload.durationMs > 0 ? payload.durationMs / 1000 : undefined, startTimeSec)
+  }
+  const offGapless = onGaplessTransition((payload) => { applyNativeTransition(payload) })
+
+  const offAutoMixState = onAutoMixState((payload) => {
+    autoMixState.phase = payload.phase
+    autoMixState.strategy = payload.strategy
+    autoMixState.fromBpm = payload.fromBpm
+    autoMixState.toBpm = payload.toBpm
+    autoMixState.mixDurationMs = payload.mixDurationMs
+  })
+
+  const offAutoMixTransition = onAutoMixTransition((payload) => {
+    applyNativeTransition(payload, payload.positionMs > 0 ? payload.positionMs / 1000 : 0)
   })
 
   watch(() => appSetting['player.gaplessPlayback'], val => {
     void setGaplessPlayback(val !== false)
   }, { immediate: true })
+
+  watch(
+    [() => appSetting['player.autoMixEnabled'], () => appSetting['player.autoMixStyle'], () => appSetting['player.autoMixSkipSameAlbum']],
+    ([enabled, style, skipSameAlbum]) => {
+      void setAutoMix(Boolean(enabled), style ?? 'auto', skipSameAlbum !== false)
+    },
+    { immediate: true },
+  )
 
   watch(
     [() => appSetting['player.replayGainMode'], () => appSetting['player.replayGainPreAmp']],
@@ -201,6 +227,8 @@ export default () => {
 
   onBeforeUnmount(() => {
     offGapless()
+    offAutoMixState()
+    offAutoMixTransition()
     // eslint-disable-next-line @typescript-eslint/no-misused-promises
     window.key_event.off(HOTKEY_PLAYER.next.action, handlePlayNext)
     // eslint-disable-next-line @typescript-eslint/no-misused-promises

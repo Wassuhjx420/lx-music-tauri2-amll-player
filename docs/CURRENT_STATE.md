@@ -2,25 +2,25 @@
 
 *Keep concise (< 60 lines). Update after each major milestone or release build.*
 
-- **Last updated**: 2026-12-29
-- **Version / Branch**: `v2.2.0` on `main`
-- **Verification baseline**: `tsc` (0 errors), `check-vue-ts.cjs` (0 errors across all 12 modified JS/TS `.vue`), `eslint` (0 errors), `cargo check` (0 warnings), `cargo test -- --skip rsa_spki_and_dev_user_apis_load_in_quickjs` (146 passed, 0 failed), `node --test "tests/*.test.mjs"` (45 passed, 0 failed), forbidden CSS scan (0 hits), active Pug templates (0).
+- **Last updated**: 2026-12-31
+- **Version / Branch**: `v3.0.0` on `main`
+- **Verification baseline**: `tsc` (0 errors), `check-vue-ts.cjs` (0 errors across all 4 modified `.vue`), `eslint` (0 errors), `cargo check` (0 warnings), `cargo test -- --skip rsa_spki_and_dev_user_apis_load_in_quickjs` (303 passed, 0 failed), `node --test "tests/*.test.mjs"` (180 passed, 0 failed), forbidden CSS scan (0 hits), active Pug templates (0).
 
 ## Recently Completed Milestones
-1. **v2.2.0 — Rust Audio Engine 2.0 (Gapless, ReplayGain, Local Watcher) & Full-Repo Stability Hardening**:
-   - **Gapless Playback**: Sample-accurate successor pre-decoding (`audio_preload_next` / `audio_clear_next` / `audio_set_gapless`) with lock-free atomic frame-countdown handoff in `engine.rs`, emitting `audio_gapless_transition` to advance frontend metadata/lyrics/history seamlessly without interrupting playback (`usePlayProgress` seek-guarded, tray-destroy safe, invalidated on seek/queue mutations).
-   - **ReplayGain & Transparent Soft Limiter**: `lofty` ReplayGain & Opus R128 tag parsing in `local_meta.rs`, `off/track/album` modes + `±6 dB` preamp + clipping prevention + `0.98` soft-knee limiter + smooth gain ramping in `dsp.rs` & `engine.rs`.
-   - **Local Music Library Incremental Watcher**: Added `notify 8` + `local_watcher.rs` + SQLite `local_watch_dirs`/`local_file_index` tables; `(mtime_ms, file_size)` skip-unchanged incremental scans, 600ms debounce, overlap rejection, retarget seeding, ordered revisions, startup offline reconciliation (`local_watch_reconcile_all`), and management UI in `SettingPlay.vue`.
-   - **Full-Repo Hardening & Test Expansion**: Fixed audio device hot-unplug auto-recovery, sample-rate switch resync seek, seek-prebuffer fatal/tail flush, WSOLA `[0.25, 4.0]` range, HTTP 32 MiB bounded chunk streaming, `music_url` index + 5000-row cap, `metadataResolver` single-flight + 3-min negative TTL + `AbortSignal`, hidden motion cover pausing, scrubber rAF/rect caching, lyric source/offset track-switch races, TTML keyed translation & romanization toggle, download `.part.owner` cross-quality guard & unrelated-task cancel bug, cover magic-byte sniffing, background queue stale-retry guard, and view/search stale-request races. Tests expanded to **146 Rust + 45 Node**.
-2. **v2.1.0 — Tech Debt Cleanup, Pug-to-HTML, AMLL/Rust Hardening & Global Motion Unification**:
-   - Deleted unreferenced Setting/Theme/Sync orphans, migrated all 10 remaining Pug SFCs to AST-verified HTML, hardened AMLL 120Hz rAF/visibility/cache lifecycles, and unified global 120Hz anti-jitter + YesPlayMusic press/crossfade motion.
-3. **v2.0.1 — Lyric Ranking, Unified Metadata Main Line, QQ/WY Comment Fixes & Perceptual Volume**:
-   - Strict `getLyricRank`, AMLL inline translation borrowing + instant toggle-off, `metadataResolver.ts` (`wy → tx → native`), QQ `zzcSign` & `GetNewCommentList`, NetEase tail pagination, quadratic perceptual volume (`v²`) with 3% scroll step.
-4. **v2.0.0 — Global YesPlayMusic v3.0 Visual & Interaction Unification**:
-   - Rebuilt views, full-height `v-scroll-edge-fade`, RGB Chroma `coverTone.ts`, PlayBar mini-lyric, `1440×900` startup window, native Rust downloader & WASAPI exclusive output. Desktop lyrics (`winLyric`) permanently dropped.
+1. **v3.0.0 — AutoMix Intelligent Seamless Mixing Engine (Phase 1 + Phase 2)**:
+   - **Audio Analysis & Caching (`analyzer.rs`, `storage/db.rs`)**: Bounded 16 MiB `BoundedMediaSource` + Coarse outro seek, original-rate multi-channel BS.1770 LUFS/RMS/peak + 10 Hz absolute dBFS energy envelope (`energy_curve_db_10hz`, `ANALYZER_VERSION = 5`), BPM/beats/Camelot key/ending classification & SQLite persistence.
+   - **Musical Planner (`automix_planner.rs`, `automix_types.rs`)**: `auto | dj | smooth` profiles (default off, skip same-album on), tail-preserving outro & runway-aware intro scoring, 8–12s non-beatmatched blends, 17-point local mixed-power continuity scoring, audibility-weighted fade harmonic cost, Gapless quality floor, `plan_tempo_glide_for_limit`, and `plan_automix_from_earliest_start` late/async re-planning.
+   - **Real-Time DSP & Post-Mix Tail (`automix_dsp.rs`, `dsp.rs`, `engine.rs`)**: `signalsmith-stretch-rust` beatmatching + post-mix glide, reshaped 3-stage Reverb/Echo coexistence & flat-bass SmoothEnergy / mid-full FilterSweep / calibrated BassSwap curves, independent `AutoMixPostTail` decaying past `MixEnd` with live ReplayGain shadow recalibration & early-EOF draining, dB-domain smoothstep level-match release, precise Symphonia `cue_to` with Vorbis pre-roll, and lock-free/zero-alloc RT audio callback boundary SPSC.
+   - **Frontend, Lyric Vocals & IPC (`lyricVocalSpans.ts`, `plugins/player/index.ts`, `usePreloadNextMusic.ts`, `PlayBar`, `PlayDetail`, `SettingPlay.vue`)**: TTML/LXLRC/LRC (`[offset:]` + secondary role filtering) vocal span extraction, live `audio_update_next_vocal_spans` plan revision, `audio_clear_next -> audibleEpoch` reconciliation, `AudioSnapshot.{epoch, userPlaybackRate}`, non-contiguous epoch & pause-intent guards, and short-track overlap preload deferral. Tests expanded to **303 Rust + 180 Node**.
+2. **v2.2.0 — Rust Audio Engine 2.0 (Gapless, ReplayGain, Local Watcher) & Full-Repo Stability Hardening**:
+   - Sample-accurate Gapless playback, `lofty` ReplayGain/Opus R128 + soft limiter, `notify 8` local library incremental watcher & offline reconciliation, and broad audio/lyric/download/metadata race fixes (**146 Rust + 45 Node**).
+3. **v2.1.0 — Tech Debt Cleanup, Pug-to-HTML, AMLL/Rust Hardening & Global Motion Unification**:
+   - Removed unused Setting/Theme/Sync orphans, migrated final 10 Pug SFCs to HTML, hardened AMLL 120Hz lifecycles & global motion.
+4. **v2.0.1 / v2.0.0 — YesPlayMusic v3 Visual Unification, Native Downloader, WASAPI Exclusive & Lyric/Comment Fixes**:
+   - Rebuilt views & PlayDetail, native Rust downloader, WASAPI exclusive output, unified `wy → tx → native` metadata, quadratic perceptual volume; desktop lyrics (`winLyric`) permanently dropped.
 
 ## Latest Release Artifact
-- `src-tauri/target/release/bundle/nsis/LX Music_2.2.0_x64-setup.exe` (GitHub Release `v2.2.0`).
+- `src-tauri/target/release/bundle/nsis/LX Music_2.2.0_x64-setup.exe` (v3.0.0 source tagged; NSIS installer not yet rebuilt).
 
 ## Open / Pending Items
-- None blocking; ready for ongoing feature & polish iterations.
+- None blocking; optional `v3.0.0` NSIS release build when requested.

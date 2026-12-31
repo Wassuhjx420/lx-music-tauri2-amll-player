@@ -2732,7 +2732,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lx-music-tauri2-amll-player"
-version = "2.2.0"
+version = "3.0.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -2759,6 +2759,7 @@ dependencies = [
  "rustfft",
  "serde",
  "serde_json",
+ "signalsmith-stretch-rust",
  "souvlaki",
  "symphonia",
  "tauri",
@@ -4481,6 +4482,12 @@ dependencies = [
  "errno",
  "libc",
 ]
+
+[[package]]
+name = "signalsmith-stretch-rust"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7cc3186d82e8b0750dea26c5945bc2c73c237ec255f2326fca8d2a168630d2a"
 
 [[package]]
 name = "simd-adler32"

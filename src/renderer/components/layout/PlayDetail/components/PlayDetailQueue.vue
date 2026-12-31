@@ -13,6 +13,20 @@
 
       <div :class="$style.actions">
         <button
+          v-if="hasTauri"
+          type="button"
+          :class="[$style.actionBtn, { [$style.actionBtnActive]: isAutoMixEnabled }]"
+          :aria-pressed="isAutoMixEnabled"
+          :aria-label="isAutoMixEnabled ? '关闭 AutoMix 智能混音' : '开启 AutoMix 智能混音'"
+          ignore-tip
+          @click="updateSetting({ 'player.autoMixEnabled': !appSetting['player.autoMixEnabled'] })"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6 16c5 0 7-8 12-8a4 4 0 0 1 0 8C13 16 11 8 6 8a4 4 0 1 0 0 8Z" />
+          </svg>
+          <span>AutoMix</span>
+        </button>
+        <button
           type="button"
           :class="$style.actionBtn"
           :disabled="currentIndex < 0"
@@ -97,7 +111,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from '@common/utils/vueTools'
 import { Disc3, LocateFixed, Play, Trash2, X } from '@lucide/vue'
 import { useI18n } from '@renderer/plugins/i18n'
-import { appSetting } from '@renderer/store/setting'
+import { appSetting, updateSetting } from '@renderer/store/setting'
 import {
   playInfo,
   playMusicInfo,
@@ -118,6 +132,8 @@ const props = defineProps<{
 }>()
 
 const t = useI18n()
+const hasTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+const isAutoMixEnabled = computed(() => Boolean(appSetting['player.autoMixEnabled']))
 
 const ITEM_HEIGHT = 60
 const BUFFER_SIZE = 10
@@ -344,6 +360,7 @@ onBeforeUnmount(() => {
 .header {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   justify-content: space-between;
   gap: 16px;
@@ -398,30 +415,51 @@ onBeforeUnmount(() => {
 .actionBtn {
   height: 32px;
   padding: 0 12px;
+  box-sizing: border-box;
   border-radius: 999px;
-  border: none;
-  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid transparent;
+  background-color: rgba(255, 255, 255, 0.1);
   color: rgba(255, 255, 255, 0.86);
   font-size: 12.5px;
   font-weight: 600;
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
   cursor: pointer;
-  transition: background-color 150ms ease, color 150ms ease, opacity 150ms ease;
+  transition:
+    background-color var(--motion-dur-quick) var(--motion-ease-out),
+    color var(--motion-dur-quick) var(--motion-ease-out),
+    border-color var(--motion-dur-quick) var(--motion-ease-out),
+    opacity var(--motion-dur-quick) var(--motion-ease-out);
 
   &:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.18);
+    background-color: rgba(255, 255, 255, 0.18);
     color: #ffffff;
   }
 
   &:active:not(:disabled) {
-    background: rgba(255, 255, 255, 0.24);
+    background-color: rgba(255, 255, 255, 0.24);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--color-primary-light-400);
+    outline-offset: 2px;
   }
 
   &:disabled {
     opacity: 0.35;
     cursor: default;
+  }
+}
+
+.actionBtnActive {
+  &,
+  &:hover:not(:disabled),
+  &:active:not(:disabled) {
+    color: var(--color-primary);
+    background-color: var(--color-primary-light-400-alpha-200);
+    border-color: var(--color-primary-alpha-500);
   }
 }
 

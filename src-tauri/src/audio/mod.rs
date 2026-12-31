@@ -1,3 +1,12 @@
+pub mod analyzer;
+// Standalone isolator/sweep/reset APIs are Phase 1 test/future DSP utilities;
+// the real-time transition mixer currently uses its own shelf automation.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod automix_dsp;
+pub mod automix_planner;
+// CamelotKey::new and is_beatmatched are convenience APIs used by planner tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod automix_types;
 pub mod dsp;
 pub mod engine;
 pub mod mf_decoder;
@@ -11,6 +20,7 @@ use tauri::State;
 
 use crate::http_bridge::ProxyConfig;
 use crate::storage::AppStorage;
+use automix_types::PreloadTrackMeta;
 use engine::{AudioDeviceInfo, AudioEngine, AudioSnapshot, ExclusiveModeResult};
 
 #[tauri::command]
@@ -31,22 +41,41 @@ pub async fn audio_preload_next(
     src: String,
     proxy: Option<ProxyConfig>,
     headers: Option<HashMap<String, String>>,
+    meta: Option<PreloadTrackMeta>,
     engine: State<'_, Arc<AudioEngine>>,
     storage: State<'_, Arc<AppStorage>>,
 ) -> Result<u64, String> {
     let effective_proxy = proxy.or_else(|| storage.get_proxy_config());
-    Ok(engine.preload_next(src, effective_proxy, headers))
+    Ok(engine.preload_next_with_meta(src, effective_proxy, headers, meta.unwrap_or_default()))
 }
 
 #[tauri::command]
-pub async fn audio_clear_next(engine: State<'_, Arc<AudioEngine>>) -> Result<(), String> {
-    engine.clear_next();
-    Ok(())
+pub fn audio_update_next_vocal_spans(
+    next_epoch: u64,
+    b_vocal_spans: Vec<(f64, f64)>,
+    engine: State<'_, Arc<AudioEngine>>,
+) {
+    engine.update_next_vocal_spans(next_epoch, b_vocal_spans);
+}
+
+#[tauri::command]
+pub async fn audio_clear_next(engine: State<'_, Arc<AudioEngine>>) -> Result<u64, String> {
+    Ok(engine.clear_next())
 }
 
 #[tauri::command]
 pub fn audio_set_gapless(enabled: bool, engine: State<'_, Arc<AudioEngine>>) {
     engine.set_gapless(enabled);
+}
+
+#[tauri::command]
+pub fn audio_set_automix(
+    enabled: bool,
+    style: String,
+    skip_same_album: bool,
+    engine: State<'_, Arc<AudioEngine>>,
+) {
+    engine.set_automix(enabled, style, skip_same_album);
 }
 
 #[tauri::command]

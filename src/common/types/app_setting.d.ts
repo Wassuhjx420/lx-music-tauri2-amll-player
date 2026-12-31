@@ -205,6 +205,21 @@ declare global {
       'player.gaplessPlayback': boolean
 
       /**
+       * 是否启用 AutoMix 智能混音
+       */
+      'player.autoMixEnabled': boolean
+
+      /**
+       * AutoMix 混音风格
+       */
+      'player.autoMixStyle': 'auto' | 'dj' | 'smooth'
+
+      /**
+       * AutoMix 是否跳过同专辑连续曲目（保持原版无缝）
+       */
+      'player.autoMixSkipSameAlbum': boolean
+
+      /**
        * ReplayGain 音量归一化模式
        */
       'player.replayGainMode': 'off' | 'track' | 'album'

@@ -15,16 +15,6 @@
           @update:model-value="updateSetting({ 'player.isSavePlayTime': $event })"
         />
       </SettingRow>
-      <SettingRow
-        :label="$t('setting__play_auto_clean_played_list')"
-        :tip="$t('setting__play_auto_clean_played_list_tip')"
-      >
-        <base-switch
-          id="setting_player_auto_clean_played_list"
-          :model-value="appSetting['player.isAutoCleanPlayedList']"
-          @update:model-value="updateSetting({ 'player.isAutoCleanPlayedList': $event })"
-        />
-      </SettingRow>
       <SettingRow :label="$t('setting__play_auto_skip_on_error')">
         <base-switch
           id="setting_player_auto_skip_on_error"
@@ -141,6 +131,40 @@
         />
       </SettingRow>
       <SettingRow
+        v-if="hasTauri"
+        id="play_automix"
+        label="AutoMix 智能混音"
+        description="自动分析节拍、能量与乐句，像 DJ 一样实现保调对拍与平滑滤波过渡"
+      >
+        <base-switch
+          id="setting_player_autoMixEnabled"
+          :model-value="Boolean(appSetting['player.autoMixEnabled'])"
+          @update:model-value="updateSetting({ 'player.autoMixEnabled': $event })"
+        />
+      </SettingRow>
+      <SettingRow
+        v-if="hasTauri && appSetting['player.autoMixEnabled']"
+        label="AutoMix 混音风格"
+        :description="autoMixStyleDescription"
+      >
+        <base-segmented
+          :model-value="appSetting['player.autoMixStyle']"
+          :list="autoMixStyleOptions"
+          @update:model-value="updateSetting({ 'player.autoMixStyle': $event })"
+        />
+      </SettingRow>
+      <SettingRow
+        v-if="hasTauri && appSetting['player.autoMixEnabled']"
+        label="同专辑连续曲目保持原版无缝"
+        description="播放同一张专辑的相邻曲目时自动退回无缝播放，保护专辑原版衔接"
+      >
+        <base-switch
+          id="setting_player_autoMixSkipSameAlbum"
+          :model-value="appSetting['player.autoMixSkipSameAlbum'] !== false"
+          @update:model-value="updateSetting({ 'player.autoMixSkipSameAlbum': $event })"
+        />
+      </SettingRow>
+      <SettingRow
         id="play_replay_gain"
         label="ReplayGain 响度均衡"
         description="读取音频 ReplayGain / R128 标签自动平衡曲目响度，内置 0.98 软限幅防削波"
@@ -233,6 +257,19 @@ export default {
   setup() {
     const t = useI18n()
     const playQualityList = [...TRY_QUALITYS_LIST, '128k'].reverse()
+    const autoMixStyleOptions = [
+      { id: 'auto', label: '智能自适应' },
+      { id: 'dj', label: 'DJ 对拍' },
+      { id: 'smooth', label: '柔和过渡' },
+    ]
+    const autoMixStyleDescriptions = {
+      auto: '贴近 Apple Music：人声结束后提前切入，自动跳过下一首静音或低能长前奏并优先对拍',
+      dj: '激进连播：放宽对拍范围至 ±8.5%，更早切出、更长乐句混音并直奔下首主节奏',
+      smooth: '保守衔接：绝不变速拉伸，保留完整尾声与前奏，仅做柔和混响或能量过渡',
+    }
+    const autoMixStyleDescription = computed(() => {
+      return autoMixStyleDescriptions[appSetting['player.autoMixStyle']] || autoMixStyleDescriptions.auto
+    })
     const replayGainModeOptions = [
       { id: 'off', label: '关闭' },
       { id: 'track', label: '单曲' },
@@ -450,6 +487,8 @@ export default {
       handleUpdateMaxOutputChannelCount,
       handleUpdateWasapiExclusive,
       playQualityList,
+      autoMixStyleOptions,
+      autoMixStyleDescription,
       replayGainModeOptions,
       replayGainPreAmpOptions,
       watchedDirs,

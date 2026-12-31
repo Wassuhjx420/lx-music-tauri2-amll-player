@@ -34,6 +34,22 @@ export const musicInfo = window.lxData.musicInfo = reactive<PlayerMusicInfo>({
   album: '',
 })
 
+export interface AutoMixState {
+  phase: 'idle' | 'analyzing' | 'ready' | 'mixing'
+  strategy: 'gapless' | 'beatmatchBassSwap' | 'beatmatchFilterSweep' | 'smartEchoFade' | 'smartReverbFade' | 'smoothEnergyFade' | null
+  fromBpm: number | null
+  toBpm: number | null
+  mixDurationMs: number | null
+}
+
+export const autoMixState = reactive<AutoMixState>({
+  phase: 'idle',
+  strategy: null,
+  fromBpm: null,
+  toBpm: null,
+  mixDurationMs: null,
+})
+
 export const isPlay = ref(false)
 
 export const lastTrackSwitchDir = ref<'next' | 'prev'>('next')

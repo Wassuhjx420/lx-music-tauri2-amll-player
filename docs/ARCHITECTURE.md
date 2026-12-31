@@ -11,7 +11,8 @@ Concise codebase map so AI agents can jump directly to the owning file without b
   - `src/common/rendererIpc.ts` + `src/common/ipcNames.ts`: Maps all LX Music channels to Tauri `invoke('lx_ipc_invoke' | 'lx_ipc_send')` and `@tauri-apps/api/event` `listen()`.
   - `src/common/utils/{electron,nodejs}.ts`: Opener, clipboard, path helpers, MD5, Rust `fs_*` bridge.
   - `src/renderer/utils/request.js`: Routes HTTP requests to Rust `http_bridge.rs` (`http_request_bin` / `http_cancel`).
-  - `src/renderer/plugins/player/index.ts`: Frontend audio adapter wrapping Rust `audio_*` commands with local clock interpolation, `seekSeq` superseding, and `seekGuardUntilPerfMs` guard.
+  - `src/renderer/plugins/player/index.ts`: Frontend audio adapter wrapping Rust `audio_*` commands (including Gapless/AutoMix transitions & `audio_update_next_vocal_spans`) with local clock interpolation, `desiredPlayState` arbitration, `seekSeq` superseding, and `seekGuardUntilPerfMs` guard.
+  - `src/renderer/utils/lyricVocalSpans.ts`: Extracts absolute vocal intervals from TTML, word-timed LXLRC, and `[offset:]`-aware LRC for AutoMix vocal-clash avoidance.
   - **IPC Casing Convention**: Frontend `invoke()` passes **camelCase** keys matching Rust `#[tauri::command]` `snake_case` parameters or `#[serde(rename_all = "camelCase")]` structs. Standard app channels route via `lx_ipc_invoke` / `lx_ipc_send`; `src-tauri/capabilities/default.json` grants permissions to the `main` window.
 - **PlayDetail & AMLL 120Hz Subsystem (`src/renderer/components/layout/PlayDetail/`)**:
   - `index.vue`: Fullscreen PlayDetail shell (primary Lyrics view + secondary Vinyl / Comments / Queue showcase panel, cover card draw transitions).
@@ -30,7 +31,7 @@ Concise codebase map so AI agents can jump directly to the owning file without b
   - `src/renderer/components/common/`: `TrackContextMenu.vue` (unified global song right-click menu), `VolumeBtn.vue`, `TogglePlayModeBtn.vue`, `PlayListPanel.vue`, `LikeHeart.vue`, `OdometerNumber.vue`, `MusicPic.vue` + `musicPicLoader.ts`, `YmToast.vue`, `FpsMonitor.vue`, `AudioVisualizer.vue`.
 - **Frontend Conventions & Dev Runtime**:
   - **No Pinia/Vuex**: Stores (`src/renderer/store/index.ts` and `store/*/state.ts`) export module-level `ref`/`reactive` directly; mutating exported `reactive` arrays/objects in place is the established pattern.
-  - **Vue SFC Templates & Styles**: ~11 legacy SFCs use `<template lang="pug">` (including `PlayDetail/index.vue` and Setting modals) while newer SFCs use HTML; CSS Modules are opt-in `<style lang="less" module>` (`$style.*`, `exportLocalsConvention: 'camelCase'`); `postcss-pxtorem` (`rootValue: 16`) ignores `html` and `.ignore-to-rem`.
+  - **Vue SFC Templates & Styles**: All active SFCs use standard HTML templates (Pug retired in v2.1.0); CSS Modules are opt-in `<style lang="less" module>` (`$style.*`, `exportLocalsConvention: 'camelCase'`); `postcss-pxtorem` (`rootValue: 16`) ignores `html` and `.ignore-to-rem`.
   - **Dev Preview Runtime**: `npm run dev` (`build-config/runner-dev.js`) binds `LX_DATA_DIR=./dev-data` and port `9180` (`LX_DEV_RENDERER_PORT` override). `src/renderer/main.ts` awaits `get_init_state` + `getSetting()` before mounting.
 - **Stores (`src/renderer/store/`)**:
   - `library/` (songs/albums/artists/playlists selectors & avatar cache), `list/`, `player/` (state, progress, lyric, volume, playbackRate), `setting.ts`, `download/`, `leaderboard/`, `search/`, `songList/`, `album/`, `singer/`, `dislikeList/`.
@@ -42,7 +43,7 @@ Concise codebase map so AI agents can jump directly to the owning file without b
 | `ipc_router.rs` | Central dispatcher for `lx_ipc_invoke` / `lx_ipc_send` channels from frontend. |
 | `windows.rs` | Main window lifecycle, work-area clamping, WebView2 default context-menu disable, tray destroy/restore. |
 | `storage/{mod,db}.rs` | SQLite v3 (`rusqlite` bundled, WAL) + `config_v2.json` + settings/list/lyric/url/download tables. |
-| `audio/{mod,engine,dsp,source,mf_decoder,wasapi_exclusive}.rs` | Lock-free native audio engine: `symphonia` + Windows MF fallback, `rubato` resampler, 10-band EQ + low-freq energy (`LowFreq` throttled ~20Hz), `cpal` shared & WASAPI exclusive output, accurate seek handling. |
+| `audio/{mod,engine,dsp,analyzer,automix_types,automix_planner,automix_dsp,source,mf_decoder,wasapi_exclusive}.rs` | Lock-free native audio engine: `symphonia` + Windows MF fallback, `rubato` resampler, `signalsmith-stretch-rust` AutoMix beatmatching/post-mix tail & bounded multi-channel analyzer/planner, ReplayGain + lookahead peak limiter, 10-band EQ + low-freq energy (`LowFreq` throttled ~20Hz), `cpal` shared & WASAPI exclusive output, accurate seek & cue handling. |
 | `audio_proxy.rs` | Local HTTP range/prefetch proxy for streaming tracks. |
 | `queue.rs` | Backend mirror of playback queue for autonomous track switching when WebView2 is destroyed in tray. |
 | `user_api/{mod.rs,bootstrap.js}` | Embedded QuickJS (`rquickjs`) custom music-source sandbox (`lx` v2.0.0 API, 16 MB cap, idle GC). |

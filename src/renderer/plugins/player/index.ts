@@ -44,10 +44,12 @@ export interface RustAudioDeviceInfo {
 }
 
 export interface RustAudioSnapshot {
+  epoch?: number
   status: 'idle' | 'loading' | 'playing' | 'paused' | 'ended' | 'error'
   positionMs: number
   durationMs: number
   playbackRate: number
+  userPlaybackRate?: number
   volume: number
   muted: boolean
   hasSource: boolean
@@ -58,6 +60,33 @@ export interface GaplessTransitionPayload {
   fromEpoch: number
   toEpoch: number
   durationMs: number
+}
+
+export type AutoMixPhase = 'idle' | 'analyzing' | 'ready' | 'mixing'
+export type AutoMixStrategy = 'gapless' | 'beatmatchBassSwap' | 'beatmatchFilterSweep' | 'smartEchoFade' | 'smartReverbFade' | 'smoothEnergyFade'
+export type AutoMixStyle = 'auto' | 'dj' | 'smooth'
+
+export interface AutoMixStatePayload {
+  phase: AutoMixPhase
+  strategy: AutoMixStrategy | null
+  fromBpm: number | null
+  toBpm: number | null
+  mixDurationMs: number | null
+}
+
+export interface AutoMixTransitionPayload {
+  fromEpoch: number
+  toEpoch: number
+  durationMs: number
+  positionMs: number
+  effectivePlaybackRate: number
+}
+
+export interface PreloadTrackMeta {
+  sameAlbum: boolean
+  durationHintMs?: number
+  aVocalSpans?: Array<[number, number]>
+  bVocalSpans?: Array<[number, number]>
 }
 
 type Noop = () => void
@@ -82,6 +111,9 @@ const enqueueControl = (task: () => Promise<void> | void) => {
 
 let currentSrc = ''
 let activeEpoch = 0
+let lastHandoffEpoch = 0
+let pendingManualLoad = false
+let pendingManualLoadEvents: Array<{ epoch: number, payload: Record<string, any> }> = []
 let playing = false
 let paused = true
 let hasLoaded = false
@@ -106,21 +138,35 @@ let clockProgressAnchored = false
 // Guards against stale opposite playing/paused IPC events during rapid optimistic play/pause clicks
 let playToggleSeq = 0
 let inFlightPlayToggle = false
+let desiredPlayState: 'playing' | 'paused' | null = null
 let playToggleQueue: Promise<void> = Promise.resolve()
+
+const resetPlayIntent = () => {
+  desiredPlayState = null
+  inFlightPlayToggle = false
+  playToggleSeq++
+}
+
+const runPlayToggle = async(cmd: 'audio_play' | 'audio_pause', seq: number) => {
+  if (seq !== playToggleSeq) return
+  try {
+    await invoke(cmd)
+  } catch (err) {
+    console.error(`[player] ${cmd} failed:`, err)
+  } finally {
+    if (seq === playToggleSeq) {
+      // Verify native state once the latest command settles; no later event is guaranteed.
+      await syncAudioClockFromSnapshot(true, seq)
+      if (seq === playToggleSeq) {
+        inFlightPlayToggle = false
+      }
+    }
+  }
+}
 
 const enqueuePlayToggle = (cmd: 'audio_play' | 'audio_pause', seq: number) => {
   playToggleQueue = playToggleQueue.then(async() => {
-    if (seq !== playToggleSeq) return
-    try {
-      await invoke(cmd)
-      if (seq === playToggleSeq) inFlightPlayToggle = false
-    } catch (err) {
-      console.error(`[player] ${cmd} failed:`, err)
-      if (seq === playToggleSeq) {
-        inFlightPlayToggle = false
-        void syncAudioClockFromSnapshot(true)
-      }
-    }
+    await runPlayToggle(cmd, seq)
   })
 }
 
@@ -154,6 +200,8 @@ const lowFreqListeners = new Set<LowFreqListener>()
 const spectrumListeners = new Set<SpectrumListener>()
 const deviceChangeListeners = new Set<Noop>()
 const gaplessTransitionListeners = new Set<GaplessTransitionListener>()
+const autoMixStateListeners = new Set<(payload: AutoMixStatePayload) => void>()
+const autoMixTransitionListeners = new Set<(payload: AutoMixTransitionPayload) => void>()
 
 const lowFreqSubKeys = new Set<string>()
 const fullBinsSubKeys = new Set<string>()
@@ -174,6 +222,24 @@ const emitCallbacks = (name: keyof typeof eqListeners) => {
   }
 }
 
+const emitAutoMixState = (payload: AutoMixStatePayload) => {
+  for (const cb of [...autoMixStateListeners]) {
+    try {
+      cb(payload)
+    } catch {}
+  }
+}
+
+const emitIdleAutoMixState = () => {
+  emitAutoMixState({
+    phase: 'idle',
+    strategy: null,
+    fromBpm: null,
+    toBpm: null,
+    mixDurationMs: null,
+  })
+}
+
 const freezeClock = (posSec?: number) => {
   const cur = posSec ?? getCurrentTime()
   syncedPosSec = Math.max(0, Number.isFinite(cur) ? cur : 0)
@@ -191,6 +257,32 @@ const resumeClock = (posSec?: number) => {
   clockAdvancing = true
   clockRateCorrection = 1
   clockProgressAnchored = false
+}
+
+const applyNativeHandoff = (payload: GaplessTransitionPayload, positionMs = 0, effectivePlaybackRate?: number): boolean => {
+  if (!currentSrc || pendingManualLoad || payload.toEpoch <= lastHandoffEpoch) return false
+  // A playing/paused event for the new epoch may arrive before its handoff metadata.
+  if (payload.fromEpoch !== activeEpoch &&
+    !(payload.toEpoch === activeEpoch && payload.fromEpoch === lastHandoffEpoch)) return false
+  activeEpoch = payload.toEpoch
+  lastHandoffEpoch = payload.toEpoch
+  hasLoaded = true
+  seekGuardUntilPerfMs = 0
+  durationSec = payload.durationMs > 0 ? payload.durationMs / 1000 : 0
+  if (typeof effectivePlaybackRate === 'number' && Number.isFinite(effectivePlaybackRate) && effectivePlaybackRate > 0) {
+    playbackRate = effectivePlaybackRate
+  }
+  const posSec = Number.isFinite(positionMs) ? Math.max(0, positionMs / 1000) : 0
+  if (!paused && desiredPlayState !== 'paused') {
+    playing = true
+    paused = false
+    resumeClock(posSec)
+  } else {
+    playing = false
+    paused = true
+    freezeClock(posSec)
+  }
+  return true
 }
 
 const syncSpectrumSubscription = () => {
@@ -250,6 +342,20 @@ export const onGaplessTransition = (cb: GaplessTransitionListener): Noop => {
   gaplessTransitionListeners.add(cb)
   return () => {
     gaplessTransitionListeners.delete(cb)
+  }
+}
+
+export const onAutoMixState = (cb: (payload: AutoMixStatePayload) => void): Noop => {
+  autoMixStateListeners.add(cb)
+  return () => {
+    autoMixStateListeners.delete(cb)
+  }
+}
+
+export const onAutoMixTransition = (cb: (payload: AutoMixTransitionPayload) => void): Noop => {
+  autoMixTransitionListeners.add(cb)
+  return () => {
+    autoMixTransitionListeners.delete(cb)
   }
 }
 
@@ -316,6 +422,12 @@ const initBiquadMap = () => {
 
 const handleAudioEventPayload = (payload: Record<string, any> | null | undefined) => {
   if (!payload || typeof payload !== 'object') return
+  if (pendingManualLoad) {
+    // Events may beat the load reply; only its returned epoch can identify the new source.
+    const event = Object.values(payload)[0] as { epoch?: number } | undefined
+    if (typeof event?.epoch === 'number') pendingManualLoadEvents.push({ epoch: event.epoch, payload })
+    return
+  }
 
   if ('loadStart' in payload) {
     const d = payload.loadStart as { epoch?: number }
@@ -357,7 +469,7 @@ const handleAudioEventPayload = (payload: Record<string, any> | null | undefined
     if (typeof d?.epoch === 'number') activeEpoch = d.epoch
     hasLoaded = true
     lastErrorCode = undefined
-    if (inFlightPlayToggle && paused) return
+    if (inFlightPlayToggle && desiredPlayState === 'paused') return
     if (playing && !paused) return
     playing = true
     paused = false
@@ -370,7 +482,7 @@ const handleAudioEventPayload = (payload: Record<string, any> | null | undefined
     const d = payload.paused as { epoch?: number }
     if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
     if (typeof d?.epoch === 'number') activeEpoch = d.epoch
-    if (inFlightPlayToggle && playing && !paused) return
+    if (inFlightPlayToggle && desiredPlayState === 'playing') return
     if (!playing && paused) return
     playing = false
     paused = true
@@ -395,12 +507,14 @@ const handleAudioEventPayload = (payload: Record<string, any> | null | undefined
   if ('ended' in payload) {
     const d = payload.ended as { epoch?: number }
     if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
+    resetPlayIntent()
     playing = false
     paused = true
     seekGuardUntilPerfMs = 0
     clockRateCorrection = 1
     clockProgressAnchored = false
     freezeClock(durationSec > 0 ? durationSec : undefined)
+    emitIdleAutoMixState()
     if (loopPlay && currentSrc) {
       setCurrentTime(0)
       setPlay()
@@ -413,6 +527,7 @@ const handleAudioEventPayload = (payload: Record<string, any> | null | undefined
   if ('emptied' in payload) {
     const d = payload.emptied as { epoch?: number }
     if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
+    resetPlayIntent()
     playing = false
     paused = true
     hasLoaded = false
@@ -422,6 +537,7 @@ const handleAudioEventPayload = (payload: Record<string, any> | null | undefined
     clockRateCorrection = 1
     clockProgressAnchored = false
     freezeClock(0)
+    emitIdleAutoMixState()
     emitCallbacks('emptied')
     return
   }
@@ -429,6 +545,7 @@ const handleAudioEventPayload = (payload: Record<string, any> | null | undefined
   if ('error' in payload) {
     const d = payload.error as { epoch?: number, code?: number, message?: string }
     if (typeof d?.epoch === 'number' && d.epoch < activeEpoch) return
+    resetPlayIntent()
     playing = false
     paused = true
     lastErrorCode = typeof d?.code === 'number' ? d.code : 4
@@ -438,11 +555,13 @@ const handleAudioEventPayload = (payload: Record<string, any> | null | undefined
     if (d?.message) {
       console.error('[rust-audio] playback error:', d.message)
     }
+    emitIdleAutoMixState()
     emitCallbacks('error')
   }
 }
 
 const handleAudioProgressPayload = (payload: Record<string, any> | null | undefined) => {
+  if (pendingManualLoad) return
   const prog = payload?.progress as
     | {
       epoch?: number
@@ -511,16 +630,32 @@ const handleAudioProgressPayload = (payload: Record<string, any> | null | undefi
 let snapshotSyncInFlight = false
 let lastSnapshotSyncAt = Number.NEGATIVE_INFINITY
 
-export const syncAudioClockFromSnapshot = async(force = false): Promise<void> => {
-  if (!hasTauri() || !currentSrc) return
+export const syncAudioClockFromSnapshot = async(force = false, reconcileToggleSeq?: number): Promise<void> => {
+  if (!hasTauri() || !currentSrc || pendingManualLoad) return
   if (snapshotSyncInFlight && !force) return
   const now = performance.now()
   if (!force && now - lastSnapshotSyncAt < 500) return
   snapshotSyncInFlight = true
   lastSnapshotSyncAt = now
+  const myGen = controlGen
+  const myToggleSeq = playToggleSeq
+  const myEpoch = activeEpoch
+  const isCurrent = () => Boolean(currentSrc) && myGen === controlGen && myToggleSeq === playToggleSeq && myEpoch === activeEpoch
   try {
-    const snapshot = await invoke<RustAudioSnapshot>('audio_get_snapshot')
-    if (!snapshot || !currentSrc) return
+    let snapshot = await invoke<RustAudioSnapshot>('audio_get_snapshot')
+    if (!snapshot || !isCurrent()) return
+    if (reconcileToggleSeq === myToggleSeq && desiredPlayState != null &&
+      (snapshot.status === 'playing' || snapshot.status === 'paused') && snapshot.status !== desiredPlayState) {
+      await invoke(desiredPlayState === 'playing' ? 'audio_play' : 'audio_pause')
+      if (!isCurrent()) return
+      snapshot = await invoke<RustAudioSnapshot>('audio_get_snapshot')
+      if (!snapshot || !isCurrent()) return
+    }
+    if (!pendingManualLoad && typeof snapshot.epoch === 'number' && snapshot.epoch > activeEpoch) {
+      // Clock snapshots observe the audible epoch without syncing track metadata;
+      // keep lastHandoffEpoch at the last applied track so an in-flight handoff still runs.
+      activeEpoch = snapshot.epoch
+    }
     durationSec = Math.max(0, snapshot.durationMs / 1000)
     playbackRate = snapshot.playbackRate > 0 ? snapshot.playbackRate : 1
     const rawPosSec = Math.max(0, snapshot.positionMs / 1000)
@@ -529,6 +664,8 @@ export const syncAudioClockFromSnapshot = async(force = false): Promise<void> =>
     syncedAtPerfMs = performance.now()
     clockRateCorrection = 1
     clockProgressAnchored = false
+    if (inFlightPlayToggle && desiredPlayState != null &&
+      (snapshot.status === 'playing' || snapshot.status === 'paused') && snapshot.status !== desiredPlayState) return
     if (snapshot.status === 'playing') {
       clockAdvancing = true
       if (!playing || paused) {
@@ -571,14 +708,32 @@ export const createAudio = () => {
   })
   void listen<GaplessTransitionPayload>('audio_gapless_transition', (evt) => {
     const payload = evt.payload
-    if (payload.toEpoch <= activeEpoch) return
-    activeEpoch = payload.toEpoch
-    hasLoaded = true
-    playing = true
-    paused = false
-    durationSec = payload.durationMs > 0 ? payload.durationMs / 1000 : 0
-    resumeClock(0)
+    if (!applyNativeHandoff(payload)) return
     for (const cb of [...gaplessTransitionListeners]) {
+      try {
+        cb(payload)
+      } catch {}
+    }
+    emitCallbacks('timeupdate')
+  }).then((unlisten) => {
+    tauriUnlistens.push(unlisten)
+  })
+  void listen<Partial<AutoMixStatePayload> | null>('audio_automix_state', (evt) => {
+    const payload = evt.payload
+    emitAutoMixState({
+      phase: payload?.phase ?? 'idle',
+      strategy: payload?.strategy ?? null,
+      fromBpm: payload?.fromBpm ?? null,
+      toBpm: payload?.toBpm ?? null,
+      mixDurationMs: payload?.mixDurationMs ?? null,
+    })
+  }).then((unlisten) => {
+    tauriUnlistens.push(unlisten)
+  })
+  void listen<AutoMixTransitionPayload>('audio_automix_transition', (evt) => {
+    const payload = evt.payload
+    if (!applyNativeHandoff(payload, payload.positionMs, payload.effectivePlaybackRate)) return
+    for (const cb of [...autoMixTransitionListeners]) {
       try {
         cb(payload)
       } catch {}
@@ -635,6 +790,13 @@ export const createAudio = () => {
 
 export const hydrateAudioSnapshot = (snapshot: RustAudioSnapshot | null | undefined) => {
   if (!snapshot) return
+  resetPlayIntent()
+  pendingManualLoad = false
+  pendingManualLoadEvents = []
+  if (typeof snapshot.epoch === 'number' && snapshot.epoch > 0) {
+    activeEpoch = snapshot.epoch
+    lastHandoffEpoch = snapshot.epoch
+  }
   currentSrc = snapshot.hasSource ? '__rust_active__' : ''
   durationSec = Math.max(0, snapshot.durationMs / 1000)
   playbackRate = snapshot.playbackRate > 0 ? snapshot.playbackRate : 1
@@ -682,6 +844,11 @@ export const setWasapiExclusive = async(enabled: boolean): Promise<ExclusiveMode
 export const setGaplessPlayback = async(enabled: boolean): Promise<void> => {
   if (!hasTauri()) return
   await invoke('audio_set_gapless', { enabled })
+}
+
+export const setAutoMix = async(enabled: boolean, style: AutoMixStyle, skipSameAlbum: boolean): Promise<void> => {
+  if (!hasTauri()) return
+  await invoke('audio_set_automix', { enabled, style, skipSameAlbum })
 }
 
 export const setReplayGain = async(
@@ -840,28 +1007,37 @@ export const setPitchShifter = (val: number) => {
 // Rust WASAPI output supports changing output devices dynamically without blocking DSP/visualizer
 export const hasInitedAdvancedAudioFeatures = (): boolean => false
 
-export const preloadNextAudio = async(src: string): Promise<number | null> => {
+export const preloadNextAudio = async(src: string, meta?: PreloadTrackMeta): Promise<number | null> => {
   if (!hasTauri() || !src) return null
   try {
-    return await invoke<number>('audio_preload_next', { src })
+    return await invoke<number>('audio_preload_next', meta ? { src, meta } : { src })
   } catch (err) {
     console.error('[player] audio_preload_next failed:', err)
     return null
   }
 }
 
-export const clearPreloadNextAudio = async(): Promise<void> => {
-  if (!hasTauri()) return
-  await invoke('audio_clear_next').catch(() => {})
+export const updateNextVocalSpans = (nextEpoch: number, bVocalSpans: Array<[number, number]>): void => {
+  if (!hasTauri() || !Number.isFinite(nextEpoch) || nextEpoch <= 0 || !bVocalSpans.length) return
+  void invoke('audio_update_next_vocal_spans', { nextEpoch, bVocalSpans }).catch(() => {})
+}
+
+export const clearPreloadNextAudio = async(): Promise<number | null> => {
+  if (!hasTauri()) return null
+  return invoke<number>('audio_clear_next').catch(() => null)
 }
 
 export const setResource = (src: string) => {
+  resetPlayIntent()
   currentSrc = src
+  pendingManualLoad = Boolean(src)
+  pendingManualLoadEvents = []
   durationSec = 0
   hasLoaded = false
   seekGuardUntilPerfMs = 0
   lastErrorCode = undefined
   freezeClock(0)
+  emitIdleAutoMixState()
   if (!hasTauri()) return
   controlGen += 1
   const myGen = controlGen
@@ -875,7 +1051,7 @@ export const setResource = (src: string) => {
   }
 
   activeEpoch += 1
-  const localReqEpoch = activeEpoch
+  lastHandoffEpoch = activeEpoch
   enqueueControl(async() => {
     if (myGen !== controlGen) return
     try {
@@ -885,26 +1061,37 @@ export const setResource = (src: string) => {
         headers: null,
         autoPlay: true,
       })
-      if (typeof serverEpoch === 'number' && serverEpoch > activeEpoch) {
+      if (myGen !== controlGen) return
+      if (typeof serverEpoch === 'number') {
+        pendingManualLoad = false
         activeEpoch = serverEpoch
-      } else if (typeof serverEpoch === 'number' && localReqEpoch === activeEpoch) {
-        activeEpoch = serverEpoch
+        lastHandoffEpoch = serverEpoch
+        const pendingEvents = pendingManualLoadEvents
+        pendingManualLoadEvents = []
+        for (const { epoch, payload } of pendingEvents) {
+          if (epoch === serverEpoch && myGen === controlGen) handleAudioEventPayload(payload)
+        }
       }
     } catch (err) {
       if (myGen !== controlGen) return
+      pendingManualLoad = false
+      pendingManualLoadEvents = []
       console.error('[player] audio_load failed:', err)
+      resetPlayIntent()
       lastErrorCode = 4
+      emitIdleAutoMixState()
       emitCallbacks('error')
     }
   })
 }
 
 export const setPlay = () => {
+  desiredPlayState = 'playing'
   if (!currentSrc) return
   if (!hasTauri()) return
+  const seq = ++playToggleSeq
+  inFlightPlayToggle = true
   if (hasLoaded) {
-    const seq = ++playToggleSeq
-    inFlightPlayToggle = true
     if (paused) {
       playing = true
       paused = false
@@ -922,43 +1109,41 @@ export const setPlay = () => {
   const myGen = controlGen
   enqueueControl(async() => {
     if (myGen !== controlGen) return
-    await invoke('audio_play').catch((err) => {
-      console.error('[player] audio_play failed:', err)
-    })
+    await runPlayToggle('audio_play', seq)
   })
 }
 
 export const setPause = () => {
-  if (hasLoaded && playing && !paused) {
+  desiredPlayState = 'paused'
+  if (playing || !paused) {
     playing = false
     paused = true
     clockRateCorrection = 1
     clockProgressAnchored = false
     freezeClock()
     emitCallbacks('pause')
-  } else if (playing && !paused) {
+  } else {
     freezeClock()
   }
   if (!hasTauri()) return
+  const seq = ++playToggleSeq
+  inFlightPlayToggle = true
   if (hasLoaded) {
-    const seq = ++playToggleSeq
-    inFlightPlayToggle = true
     enqueuePlayToggle('audio_pause', seq)
     return
   }
   const myGen = controlGen
   enqueueControl(async() => {
     if (myGen !== controlGen) return
-    await invoke('audio_pause').catch((err) => {
-      console.error('[player] audio_pause failed:', err)
-    })
+    await runPlayToggle('audio_pause', seq)
   })
 }
 
 export const setStop = () => {
-  inFlightPlayToggle = false
-  playToggleSeq += 1
+  resetPlayIntent()
   currentSrc = ''
+  pendingManualLoad = false
+  pendingManualLoadEvents = []
   playing = false
   paused = true
   hasLoaded = false
@@ -968,10 +1153,12 @@ export const setStop = () => {
   clockRateCorrection = 1
   clockProgressAnchored = false
   freezeClock(0)
+  emitIdleAutoMixState()
   if (!hasTauri()) return
   controlGen += 1
   const myGen = controlGen
   activeEpoch += 1
+  lastHandoffEpoch = activeEpoch
   enqueueControl(async() => {
     if (myGen !== controlGen) return
     await invoke('audio_stop').catch((err) => {
@@ -1105,3 +1292,4 @@ export const getErrorCode = () => {
 }
 
 export const isPlayingNow = () => playing && !paused
+export const isPaused = (): boolean => paused || desiredPlayState === 'paused'

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::sync::Arc;
 
@@ -7,6 +8,7 @@ use rubato::{
     WindowFunction,
 };
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
+use signalsmith_stretch_rust::{Config, Stretcher};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::formats::FormatOptions;
@@ -77,6 +79,126 @@ pub fn soft_limit_sample(x: f32) -> f32 {
     let limited = KNEE + HEADROOM * ((x.abs() - KNEE) / HEADROOM).tanh();
     // tanh rounds to 1 for large inputs; keep the f32 result below full scale.
     limited.min(f32::from_bits(1.0_f32.to_bits() - 1)).copysign(x)
+}
+
+/// Stereo-linked peak limiter with a 3 ms delay and box-smoothed lookahead.
+/// Construct off the render thread; processing and reset never allocate.
+pub struct LookaheadPeakLimiter {
+    delay: Vec<[f32; 2]>,
+    position: usize,
+    ceiling: f32,
+    release_coeff: f32,
+    // Fixed-capacity monotonic deque of (frame index, target gain).
+    minimum: Vec<(u64, f32)>,
+    minimum_head: usize,
+    minimum_len: usize,
+    frame_index: u64,
+    gain_history: Vec<f32>,
+    gain_sum: f64,
+    gain: f64,
+}
+
+impl LookaheadPeakLimiter {
+    pub fn new(sample_rate: u32) -> Self {
+        let lookahead_frames = (sample_rate as f32 * 0.003).round().clamp(16.0, 512.0) as usize;
+        Self {
+            delay: vec![[0.0; 2]; lookahead_frames],
+            position: 0,
+            ceiling: 0.977,
+            release_coeff: (-1.0 / (0.020 * sample_rate.max(1) as f32)).exp(),
+            minimum: vec![(0, 1.0); lookahead_frames],
+            minimum_head: 0,
+            minimum_len: 0,
+            frame_index: 0,
+            gain_history: vec![1.0; lookahead_frames],
+            gain_sum: lookahead_frames as f64,
+            gain: 1.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.delay.fill([0.0; 2]);
+        self.position = 0;
+        self.minimum.fill((0, 1.0));
+        self.minimum_head = 0;
+        self.minimum_len = 0;
+        self.frame_index = 0;
+        self.gain_history.fill(1.0);
+        self.gain_sum = self.delay.len() as f64;
+        self.gain = 1.0;
+    }
+
+    pub fn latency_frames(&self) -> usize {
+        self.delay.len()
+    }
+
+    #[inline]
+    pub fn process_frame(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let input = [
+            if l.is_finite() { l } else { 0.0 },
+            if r.is_finite() { r } else { 0.0 },
+        ];
+        let delayed = self.delay[self.position];
+        self.delay[self.position] = input;
+        let peak = input[0].abs().max(input[1].abs());
+        let target = if peak > self.ceiling { self.ceiling / peak } else { 1.0 };
+        let window = self.delay.len();
+        while self.minimum_len > 0
+            && self.frame_index.wrapping_sub(self.minimum[self.minimum_head].0) >= window as u64
+        {
+            self.minimum_head = (self.minimum_head + 1) % window;
+            self.minimum_len -= 1;
+        }
+        while self.minimum_len > 0 {
+            let back = (self.minimum_head + self.minimum_len - 1) % window;
+            if self.minimum[back].1 < target {
+                break;
+            }
+            self.minimum_len -= 1;
+        }
+        let back = (self.minimum_head + self.minimum_len) % window;
+        self.minimum[back] = (self.frame_index, target);
+        self.minimum_len += 1;
+        self.frame_index = self.frame_index.wrapping_add(1);
+
+        let minimum = self.minimum[self.minimum_head].1;
+        self.gain_sum += minimum as f64 - self.gain_history[self.position] as f64;
+        self.gain_history[self.position] = minimum;
+        let smoothed = (self.gain_sum / window as f64).clamp(0.0, 1.0);
+        // Use the preceding envelope value: its N averaged minima ALL include
+        // the sample now leaving the N-frame delay. Using the newly computed
+        // value instead would release one frame early on an isolated transient.
+        let output_gain = self.gain as f32;
+        self.gain = if smoothed < self.gain {
+            smoothed
+        } else {
+            smoothed + self.release_coeff as f64 * (self.gain - smoothed)
+        };
+        self.position += 1;
+        if self.position == window {
+            self.position = 0;
+        }
+
+        let safety = |sample: f32| {
+            if !sample.is_finite() || sample.abs() > 0.999 {
+                soft_limit_sample(sample)
+            } else {
+                sample
+            }
+        };
+        (safety(delayed[0] * output_gain), safety(delayed[1] * output_gain))
+    }
+
+    /// Process complete stereo frames; discard an unmatched trailing sample.
+    pub fn process_interleaved(&mut self, samples: &mut [f32]) {
+        let mut frames = samples.chunks_exact_mut(2);
+        for frame in frames.by_ref() {
+            let (l, r) = self.process_frame(frame[0], frame[1]);
+            frame[0] = l;
+            frame[1] = r;
+        }
+        frames.into_remainder().fill(0.0);
+    }
 }
 
 pub const EQ_FREQS: [f32; 10] = [
@@ -700,166 +822,364 @@ impl SpectrumAnalyser {
     }
 }
 
-/// Lightweight stereo WSOLA (Waveform Similarity Overlap-Add) time-scaler.
-/// Converts input stereo stream by `speed_factor` (> 1.0 plays faster, < 1.0 slower)
-/// while preserving original pitch. Bypassed cleanly when `speed_factor == 1.0`.
-pub struct WsolaTimeScaler {
-    window_frames: usize,
-    overlap_frames: usize,
-    search_frames: usize,
-    hann: Vec<f32>,
-    in_buf: Vec<f32>, // interleaved stereo frames
-    out_buf: Vec<f32>,
-    overlap_tail: Vec<f32>, // interleaved stereo (`overlap_frames * 2`)
-    has_tail: bool,
-    input_pos: f64,
-    speed_factor: f64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScalerMode {
+    Bypass,
+    Active,
+    Exiting,
 }
 
-impl WsolaTimeScaler {
+/// Stereo spectral time scaling, with compensated startup latency and a finite
+/// wet-to-dry bridge. Construct on the decode thread, not the render callback.
+pub struct SpectralTimeScaler {
+    stretcher: Stretcher,
+    mode: ScalerMode,
+    speed_factor: f64,
+    input_latency: usize,
+    output_latency: usize,
+    total_latency: usize,
+    crossfade_frames: usize,
+    history_samples: usize,
+    batch_frames: usize,
+    dry_history: VecDeque<f32>,
+    dry_tail: VecDeque<f32>,
+    pending_in: VecDeque<f32>,
+    in_l: Vec<f32>,
+    in_r: Vec<f32>,
+    out_l: Vec<f32>,
+    out_r: Vec<f32>,
+    frac_out_frames: f64,
+    buffered_output_frames: usize,
+    processed_input_frames: usize,
+    prime_remaining_frames: usize,
+    warmup_discard_frames: usize,
+    entry_dry: VecDeque<f32>,
+    entry_capture_frames: usize,
+    entry_fade_position: usize,
+    entry_dry_gain: f32,
+    exit_drain_frames: usize,
+    exit_fade_position: usize,
+}
+
+impl SpectralTimeScaler {
     pub fn new(sample_rate: u32) -> Self {
-        let win = ((sample_rate as f32 * 0.045).round() as usize).max(512);
-        let win = win + (win % 2);
-        let overlap = win / 2;
-        let search = ((sample_rate as f32 * 0.012).round() as usize).max(64);
-        let mut hann = vec![0.0_f32; win];
-        for (i, h) in hann.iter_mut().enumerate() {
-            // Periodic Hann for perfect 50% overlap unity sum: sin^2(pi*i/win) when paired with complementary overlap
-            *h = 0.5 * (1.0 - (2.0 * PI * i as f32 / win as f32).cos());
-        }
+        let sample_rate = sample_rate.max(8000);
+        let stretcher = Stretcher::new(Config::from_default_preset(2, sample_rate));
+        let input_latency = stretcher.input_latency();
+        let output_latency = stretcher.output_latency();
+        let total_latency = input_latency + output_latency;
+        let batch_frames = stretcher.interval_samples();
+        let history_samples = (stretcher.block_samples() + batch_frames + total_latency) * 2;
+        let crossfade_frames = ((sample_rate as f32 * 0.012).round() as usize).clamp(64, 512);
         Self {
-            window_frames: win,
-            overlap_frames: overlap,
-            search_frames: search,
-            hann,
-            in_buf: Vec::new(),
-            out_buf: Vec::new(),
-            overlap_tail: vec![0.0; overlap * 2],
-            has_tail: false,
-            input_pos: 0.0,
+            stretcher,
+            mode: ScalerMode::Bypass,
             speed_factor: 1.0,
+            input_latency,
+            output_latency,
+            total_latency,
+            crossfade_frames,
+            history_samples,
+            batch_frames,
+            dry_history: VecDeque::with_capacity(history_samples),
+            dry_tail: VecDeque::with_capacity(total_latency * 2),
+            pending_in: VecDeque::with_capacity(batch_frames * 2),
+            in_l: Vec::with_capacity(history_samples / 2),
+            in_r: Vec::with_capacity(history_samples / 2),
+            out_l: Vec::with_capacity(batch_frames * 4 + output_latency),
+            out_r: Vec::with_capacity(batch_frames * 4 + output_latency),
+            frac_out_frames: 0.0,
+            buffered_output_frames: 0,
+            processed_input_frames: 0,
+            prime_remaining_frames: 0,
+            warmup_discard_frames: 0,
+            entry_dry: VecDeque::with_capacity(crossfade_frames * 2),
+            entry_capture_frames: 0,
+            entry_fade_position: crossfade_frames,
+            entry_dry_gain: 1.0,
+            exit_drain_frames: 0,
+            exit_fade_position: 0,
         }
     }
 
     pub fn set_speed(&mut self, speed: f64) {
-        self.speed_factor = if speed.is_finite() {
-            speed.clamp(0.25, 4.0)
-        } else {
-            1.0
-        };
+        self.speed_factor = if speed.is_finite() { speed.clamp(0.25, 4.0) } else { 1.0 };
+        if self.mode == ScalerMode::Exiting && !self.unity_speed() {
+            // A renewed tempo glide must retain the spectral state and unread
+            // lookahead, including a partially completed dry crossfade.
+            if self.exit_fade_position > 0 {
+                self.entry_dry.clear();
+                self.entry_dry.extend(self.dry_tail.iter().take(self.crossfade_frames * 2).copied());
+                self.entry_capture_frames = 0;
+                self.entry_fade_position = 0;
+                self.entry_dry_gain = self.fade_weight(self.exit_fade_position - 1);
+            }
+            self.mode = ScalerMode::Active;
+            self.exit_drain_frames = 0;
+            self.exit_fade_position = 0;
+        }
+    }
+
+    fn unity_speed(&self) -> bool {
+        (self.speed_factor - 1.0).abs() < 1e-4
+    }
+
+    fn clear_active_state(&mut self) {
+        self.stretcher.reset();
+        self.mode = ScalerMode::Bypass;
+        self.dry_tail.clear();
+        self.entry_dry.clear();
+        self.in_l.clear();
+        self.in_r.clear();
+        self.out_l.clear();
+        self.out_r.clear();
+        self.frac_out_frames = 0.0;
+        self.buffered_output_frames = 0;
+        self.processed_input_frames = 0;
+        self.prime_remaining_frames = 0;
+        self.warmup_discard_frames = 0;
+        self.entry_capture_frames = 0;
+        self.entry_fade_position = self.crossfade_frames;
+        self.entry_dry_gain = 1.0;
+        self.exit_drain_frames = 0;
+        self.exit_fade_position = 0;
     }
 
     pub fn reset(&mut self) {
-        self.in_buf.clear();
-        self.out_buf.clear();
-        self.overlap_tail.fill(0.0);
-        self.has_tail = false;
-        self.input_pos = 0.0;
+        self.clear_active_state();
+        self.pending_in.clear();
+        self.dry_history.clear();
     }
 
     #[inline]
     pub fn is_bypass(&self) -> bool {
-        (self.speed_factor - 1.0).abs() < 0.005
+        self.mode == ScalerMode::Bypass && self.unity_speed() && self.pending_in.is_empty()
     }
 
-    pub fn process_interleaved(&mut self, input: &[f32], flush: bool) -> Vec<f32> {
-        if self.is_bypass() && self.in_buf.is_empty() && !self.has_tail {
-            return input.to_vec();
+    fn push_bounded(queue: &mut VecDeque<f32>, frame: [f32; 2], capacity: usize) {
+        while queue.len() + 2 > capacity {
+            queue.pop_front();
+            queue.pop_front();
         }
-        self.in_buf.extend_from_slice(input);
+        queue.extend(frame);
+    }
 
-        let ha = self.overlap_frames;
-        let win = self.window_frames;
-        let hop_in = (ha as f64) * self.speed_factor;
+    fn begin_active(&mut self) {
+        self.stretcher.reset();
+        self.mode = ScalerMode::Active;
+        self.prime_remaining_frames = self.input_latency;
+        self.warmup_discard_frames = self.total_latency;
+        if !self.dry_history.is_empty() {
+            self.in_l.clear();
+            self.in_r.clear();
+            for (index, &sample) in self.dry_history.iter().enumerate() {
+                if index & 1 == 0 { self.in_l.push(sample); } else { self.in_r.push(sample); }
+            }
+            // Prime the phase at UNITY: priming at the requested rate would
+            // already shift the phase of the previously emitted dry waveform.
+            self.stretcher.seek_with_rate(&[&self.in_l, &self.in_r], 1.0);
+            self.dry_tail.extend(self.dry_history.iter().rev().take(self.total_latency * 2).copied().rev());
+            self.entry_capture_frames = self.crossfade_frames;
+            self.entry_fade_position = 0;
+        }
+        self.dry_history.clear();
+    }
 
-        loop {
-            let in_frames = self.in_buf.len() / 2;
-            let center = self.input_pos.round() as usize;
-            let need = center + win + self.search_frames;
-            if in_frames < need {
-                if flush && in_frames >= win {
-                    // process remaining without further lookahead
-                } else {
+    fn fade_weight(&self, position: usize) -> f32 {
+        let t = position.min(self.crossfade_frames - 1) as f32 / (self.crossfade_frames - 1) as f32;
+        0.5 - 0.5 * (PI * t).cos()
+    }
+
+    fn emit_wet_frame(&mut self, index: usize, output: &mut Vec<f32>) {
+        if self.warmup_discard_frames > 0 {
+            self.warmup_discard_frames -= 1;
+            return;
+        }
+        let mut frame = [self.out_l[index], self.out_r[index]];
+        if self.entry_fade_position < self.crossfade_frames && self.entry_dry.len() >= 2 {
+            let dry_gain = self.entry_dry_gain * (1.0 - self.fade_weight(self.entry_fade_position));
+            for sample in &mut frame {
+                let dry = self.entry_dry.pop_front().unwrap_or(0.0);
+                *sample = dry * dry_gain + *sample * (1.0 - dry_gain);
+            }
+            self.entry_fade_position += 1;
+        }
+        output.extend(frame.map(|sample| if sample.is_finite() { sample } else { 0.0 }));
+        self.buffered_output_frames = self.buffered_output_frames.saturating_sub(1);
+    }
+
+    fn finish_exit(&mut self, output: &mut Vec<f32>) {
+        // The front of this queue follows the final dry crossfade sample. Do
+        // not throw it away: it bridges all the way to the newest raw input.
+        while let (Some(l), Some(r)) = (self.dry_tail.pop_front(), self.dry_tail.pop_front()) {
+            output.extend([l, r]);
+            Self::push_bounded(&mut self.dry_history, [l, r], self.history_samples);
+        }
+        self.clear_active_state();
+    }
+
+    fn process_pending(&mut self, flush: bool, output: &mut Vec<f32>) {
+        while !self.pending_in.is_empty() {
+            if self.mode == ScalerMode::Bypass {
+                if self.unity_speed() {
+                    while let (Some(l), Some(r)) = (self.pending_in.pop_front(), self.pending_in.pop_front()) {
+                        output.extend([l, r]);
+                        Self::push_bounded(&mut self.dry_history, [l, r], self.history_samples);
+                    }
                     break;
                 }
+                self.begin_active();
             }
-            if in_frames < center + win {
-                break;
+            if self.mode == ScalerMode::Active && self.unity_speed() && !flush {
+                self.mode = ScalerMode::Exiting;
+                self.exit_drain_frames = self.output_latency;
+                self.exit_fade_position = 0;
             }
-
-            if !self.has_tail {
-                self.out_buf
-                    .extend_from_slice(&self.in_buf[center * 2..(center + ha) * 2]);
-                for i in 0..ha {
-                    let s_idx = (center + ha + i) * 2;
-                    let w = 1.0 - (i as f32 / ha as f32);
-                    self.overlap_tail[i * 2] = self.in_buf[s_idx] * w;
-                    self.overlap_tail[i * 2 + 1] = self.in_buf[s_idx + 1] * w;
+            let mut in_frames = (self.pending_in.len() / 2).min(self.batch_frames);
+            let priming = self.prime_remaining_frames > 0;
+            if priming {
+                in_frames = in_frames.min(self.prime_remaining_frames);
+            } else if self.mode == ScalerMode::Exiting {
+                // Never run the processor past the end of the unity bridge;
+                // the remainder of this packet must be exact dry passthrough.
+                let remaining = if self.warmup_discard_frames > 0 {
+                    self.warmup_discard_frames
+                } else if self.exit_drain_frames > 0 {
+                    self.exit_drain_frames
+                } else {
+                    self.crossfade_frames - self.exit_fade_position
+                };
+                in_frames = in_frames.min(remaining);
+            }
+            let speed = if self.unity_speed() { 1.0 } else { self.speed_factor };
+            let exact = in_frames as f64 / speed + self.frac_out_frames;
+            let scaled_frames = exact.floor() as usize;
+            if scaled_frames == 0 && !priming && !flush {
+                break; // Do not advance the fraction until this input is consumed.
+            }
+            self.frac_out_frames = exact - scaled_frames as f64;
+            self.buffered_output_frames += scaled_frames;
+            self.processed_input_frames = self.processed_input_frames.saturating_add(in_frames);
+            self.in_l.clear();
+            self.in_r.clear();
+            for _ in 0..in_frames {
+                let l = self.pending_in.pop_front().unwrap_or(0.0);
+                let r = self.pending_in.pop_front().unwrap_or(0.0);
+                self.in_l.push(l);
+                self.in_r.push(r);
+                if self.entry_capture_frames > 0 {
+                    self.entry_dry.extend([l, r]);
+                    self.entry_capture_frames -= 1;
                 }
-                self.has_tail = true;
-                self.input_pos += hop_in;
-                continue;
-            }
-
-            // Cross-correlate first `ha` frames of candidate segment against `overlap_tail`
-            let search_end = (center + self.search_frames).min(in_frames.saturating_sub(win));
-            let search_start = center.saturating_sub(self.search_frames / 2);
-            let mut best_off = center.min(in_frames.saturating_sub(win));
-            let mut best_corr = f32::NEG_INFINITY;
-
-            for cand in search_start..=search_end {
-                let mut corr = 0.0_f32;
-                // Stride 2 for fast WSOLA similarity search
-                for i in (0..ha).step_by(2) {
-                    let tail_l = self.overlap_tail[i * 2];
-                    let cand_l = self.in_buf[(cand + i) * 2];
-                    corr += tail_l * cand_l;
-                }
-                if corr > best_corr {
-                    best_corr = corr;
-                    best_off = cand;
+                if self.mode != ScalerMode::Exiting {
+                    Self::push_bounded(&mut self.dry_tail, [l, r], self.total_latency * 2);
                 }
             }
-
-            // Cross-fade first half + save linear-faded second half as next tail
-            for i in 0..ha {
-                let fade_in = i as f32 / ha as f32;
-                let s_idx = (best_off + i) * 2;
-                self.out_buf
-                    .push(self.overlap_tail[i * 2] + self.in_buf[s_idx] * fade_in);
-                self.out_buf
-                    .push(self.overlap_tail[i * 2 + 1] + self.in_buf[s_idx + 1] * fade_in);
+            // Consume the first input-latency frames at 1:1, discarding their
+            // output. This makes the remaining synthesis delay output_latency
+            // at EVERY rate, rather than input_latency / rate + output_latency.
+            // Consequently discarding total_latency aligns even 0.25x/4x and
+            // tiny clips, instead of trimming real audio at high playback rates.
+            let out_frames = if priming { in_frames } else { scaled_frames };
+            self.prime_remaining_frames = self.prime_remaining_frames.saturating_sub(in_frames);
+            self.out_l.resize(out_frames, 0.0);
+            self.out_r.resize(out_frames, 0.0);
+            self.stretcher.process(&[&self.in_l, &self.in_r], &mut [&mut self.out_l, &mut self.out_r]);
+            for index in 0..out_frames {
+                if self.mode != ScalerMode::Exiting {
+                    self.emit_wet_frame(index, output);
+                    continue;
+                }
+                let dry = [
+                    self.dry_tail.front().copied().unwrap_or(self.in_l[index]),
+                    self.dry_tail.get(1).copied().unwrap_or(self.in_r[index]),
+                ];
+                Self::push_bounded(&mut self.dry_tail, [self.in_l[index], self.in_r[index]], self.total_latency * 2);
+                if self.warmup_discard_frames > 0 {
+                    self.warmup_discard_frames -= 1;
+                } else if self.exit_drain_frames > 0 {
+                    self.emit_wet_frame(index, output);
+                    self.exit_drain_frames -= 1;
+                } else {
+                    let gain = self.fade_weight(self.exit_fade_position);
+                    output.extend([
+                        self.out_l[index] * (1.0 - gain) + dry[0] * gain,
+                        self.out_r[index] * (1.0 - gain) + dry[1] * gain,
+                    ].map(|sample| if sample.is_finite() { sample } else { 0.0 }));
+                    self.buffered_output_frames = self.buffered_output_frames.saturating_sub(1);
+                    self.exit_fade_position += 1;
+                }
             }
-            for i in 0..ha {
-                let fade_out = 1.0 - (i as f32 / ha as f32);
-                let s_idx = (best_off + ha + i) * 2;
-                self.overlap_tail[i * 2] = self.in_buf[s_idx] * fade_out;
-                self.overlap_tail[i * 2 + 1] = self.in_buf[s_idx + 1] * fade_out;
+            if self.mode == ScalerMode::Exiting && self.exit_fade_position == self.crossfade_frames {
+                self.finish_exit(output);
             }
-            self.input_pos += hop_in;
         }
+    }
 
-        // Discard already consumed prefix while preserving search margin
-        let discard_frames = (self.input_pos.floor() as usize).saturating_sub(self.search_frames);
-        if discard_frames > 1024 {
-            let max_discard = (self.in_buf.len() / 2).saturating_sub(win + self.search_frames);
-            let actual = discard_frames.min(max_discard);
-            if actual > 0 {
-                self.in_buf.drain(..actual * 2);
-                self.input_pos -= actual as f64;
+    fn flush_active(&mut self, output: &mut Vec<f32>) {
+        // EOF is not a tempo exit: supply the missing analysis lookahead before
+        // flush(), which only drains spectra already synthesized by the crate.
+        self.mode = ScalerMode::Active;
+        if self.prime_remaining_frames > 0 {
+            let frames = self.prime_remaining_frames;
+            self.in_l.resize(frames, 0.0);
+            self.in_r.resize(frames, 0.0);
+            self.in_l.fill(0.0);
+            self.in_r.fill(0.0);
+            self.out_l.resize(frames, 0.0);
+            self.out_r.resize(frames, 0.0);
+            self.stretcher.process(&[&self.in_l, &self.in_r], &mut [&mut self.out_l, &mut self.out_r]);
+            self.warmup_discard_frames = self.warmup_discard_frames.saturating_sub(frames);
+            self.prime_remaining_frames = 0;
+        }
+        let pad_out = (self.buffered_output_frames + self.warmup_discard_frames).saturating_sub(self.output_latency);
+        if pad_out > 0 {
+            let pad_in = self.input_latency.min(self.processed_input_frames);
+            self.in_l.resize(pad_in, 0.0);
+            self.in_r.resize(pad_in, 0.0);
+            self.in_l.fill(0.0);
+            self.in_r.fill(0.0);
+            self.out_l.resize(pad_out, 0.0);
+            self.out_r.resize(pad_out, 0.0);
+            self.stretcher.process(&[&self.in_l, &self.in_r], &mut [&mut self.out_l, &mut self.out_r]);
+            for index in 0..pad_out {
+                self.emit_wet_frame(index, output);
             }
         }
-
-        if flush && !self.in_buf.is_empty() {
-            if self.has_tail {
-                self.out_buf.extend_from_slice(&self.overlap_tail);
-                self.has_tail = false;
-            }
-            self.in_buf.clear();
+        let tail_frames = self.buffered_output_frames + self.warmup_discard_frames;
+        self.out_l.resize(tail_frames, 0.0);
+        self.out_r.resize(tail_frames, 0.0);
+        self.stretcher.flush(&mut [&mut self.out_l, &mut self.out_r]);
+        for index in 0..tail_frames {
+            self.emit_wet_frame(index, output);
         }
+    }
 
-        let _ = &self.hann; // kept if needed for alternative windowing
-        std::mem::take(&mut self.out_buf)
+    /// Processes complete stereo frames; ignores an unmatched trailing sample.
+    /// At unity, finite PCM passes through bit-for-bit without spectral work.
+    pub fn process_interleaved(&mut self, input: &[f32], flush: bool) -> Vec<f32> {
+        let input = &input[..input.len() & !1];
+        let mut output = Vec::with_capacity(input.len());
+        if self.is_bypass() {
+            // Keep the common unity path out of the input queue, but retain
+            // sanitized dry history for a later phase-continuous spectral entry.
+            for frame in input.chunks_exact(2) {
+                let frame = [frame[0], frame[1]].map(|sample| if sample.is_finite() { sample } else { 0.0 });
+                output.extend(frame);
+                Self::push_bounded(&mut self.dry_history, frame, self.history_samples);
+            }
+            if flush { self.reset(); }
+            return output;
+        }
+        self.pending_in.extend(input.iter().map(|&sample| if sample.is_finite() { sample } else { 0.0 }));
+        self.process_pending(flush, &mut output);
+        if flush {
+            if self.mode != ScalerMode::Bypass {
+                self.flush_active(&mut output);
+            }
+            self.reset();
+        }
+        output
     }
 }
 
@@ -1090,6 +1410,126 @@ mod tests {
     }
 
     #[test]
+    fn lookahead_limiter_transparent_below_ceiling_and_bounds_loud_transients() {
+        const SAMPLE_RATE: u32 = 48000;
+        let mut limiter = LookaheadPeakLimiter::new(SAMPLE_RATE);
+        let latency = limiter.latency_frames();
+        assert_eq!(latency, 144);
+        let input: Vec<_> = (0..latency * 8)
+            .map(|frame| {
+                let phase = frame as f32 * 0.137;
+                [0.9 * phase.sin(), 0.87 * phase.cos()]
+            })
+            .collect();
+        for (frame, sample) in input.iter().enumerate() {
+            let output = limiter.process_frame(sample[0], sample[1]);
+            let expected = if frame < latency { [0.0; 2] } else { input[frame - latency] };
+            assert_eq!(output.0.to_bits(), expected[0].to_bits());
+            assert_eq!(output.1.to_bits(), expected[1].to_bits());
+        }
+        limiter.reset();
+        let transient_frame = latency * 3;
+        let mut previous_gain = 1.0;
+        let mut attack_frames = 0;
+        for frame in 0..transient_frame + latency * 3 + SAMPLE_RATE as usize / 2 {
+            let input = if frame == transient_frame { (2.0, -1.0) } else { (0.5, -0.25) };
+            let output = limiter.process_frame(input.0, input.1);
+            assert!(output.0.is_finite() && output.1.is_finite());
+            assert!(output.0.abs() <= 0.985 && output.1.abs() <= 0.985);
+            if frame < latency {
+                assert_eq!(output, (0.0, 0.0));
+                continue;
+            }
+            let is_transient = frame == transient_frame + latency;
+            let gain = output.0 / if is_transient { 2.0 } else { 0.5 };
+            assert!((output.1 + output.0 * 0.5).abs() < 1e-7, "stereo link lost");
+            assert!((gain - previous_gain).abs() <= (1.0 - 0.977 / 2.0) / latency as f32 + 1e-6,
+                "gain step: {previous_gain} -> {gain} at frame {frame}");
+            if frame > transient_frame && frame <= transient_frame + latency {
+                assert!(gain < previous_gain, "lookahead attack must be progressive");
+                attack_frames += 1;
+            }
+            if is_transient {
+                assert!((output.0 - 0.977).abs() < 1e-6, "late peak attack: {output:?}");
+            }
+            if frame > transient_frame + latency {
+                assert!(gain >= previous_gain, "release must be monotonic");
+            }
+            previous_gain = gain;
+        }
+        assert_eq!(attack_frames, latency);
+        assert_eq!(previous_gain, 1.0, "release did not recover unity");
+    }
+
+    #[test]
+    fn lookahead_limiter_handles_nan_and_inf_without_poisoning_state() {
+        for sample_rate in [0, 8000, 44100, 48000, 192000] {
+            let mut limiter = LookaheadPeakLimiter::new(sample_rate);
+            let mut reference = LookaheadPeakLimiter::new(sample_rate);
+            let latency = limiter.latency_frames();
+            assert_eq!(latency, (sample_rate as f32 * 0.003).round().clamp(16.0, 512.0) as usize);
+            let inputs = [
+                (f32::NAN, 0.25),
+                (f32::INFINITY, f32::NEG_INFINITY),
+                (-0.5, f32::NAN),
+                (f32::MAX, -f32::MAX),
+                (2.0, -2.0),
+            ];
+            for frame in 0..latency * 4 {
+                let (l, r) = inputs[frame % inputs.len()];
+                let output = limiter.process_frame(l, r);
+                let expected = reference.process_frame(
+                    if l.is_finite() { l } else { 0.0 },
+                    if r.is_finite() { r } else { 0.0 },
+                );
+                assert_eq!(output, expected);
+                assert!(output.0.is_finite() && output.0.abs() < 1.0);
+                assert!(output.1.is_finite() && output.1.abs() < 1.0);
+            }
+            let mut output = (0.0, 0.0);
+            for _ in 0..latency * 2 + sample_rate as usize / 2 {
+                output = limiter.process_frame(0.25, -0.5);
+                assert!(output.0.is_finite() && output.1.is_finite());
+            }
+            assert_eq!(output, (0.25, -0.5), "poisoned release at {sample_rate} Hz");
+            limiter.reset();
+            reference.reset();
+            for frame in 0..latency * 3 {
+                let x = if frame == 0 { 2.0 } else { 0.25 };
+                assert_eq!(limiter.process_frame(x, -x), reference.process_frame(x, -x));
+            }
+        }
+    }
+
+    #[test]
+    fn lookahead_limiter_interleaved_matches_scalar_and_reset() {
+        let input: Vec<_> = (0..16000)
+            .flat_map(|frame| {
+                let x = (frame as f32 * 0.173).sin();
+                let peak = if frame % 179 == 0 { 4.0 } else { 1.3 };
+                [x * peak, -x * peak * 0.7]
+            })
+            .chain([f32::NAN])
+            .collect();
+        let mut limiter = LookaheadPeakLimiter::new(44100);
+        let mut reference = LookaheadPeakLimiter::new(44100);
+        let mut output = input.clone();
+        for chunk in output.chunks_mut(514) {
+            limiter.process_interleaved(chunk);
+        }
+        for (actual, original) in output.chunks_exact(2).zip(input.chunks_exact(2)) {
+            let expected = reference.process_frame(original[0], original[1]);
+            assert_eq!((actual[0], actual[1]), expected);
+            assert!(actual[0].abs() <= 0.977_001 && actual[1].abs() <= 0.977_001);
+        }
+        assert_eq!(output.last(), Some(&0.0));
+        limiter.reset();
+        let mut repeated = input;
+        limiter.process_interleaved(&mut repeated);
+        assert_eq!(output, repeated);
+    }
+
+    #[test]
     fn soft_limiter_is_bit_exact_below_knee_and_rejects_non_finite() {
         for x in [-0.98_f32, -0.5, -0.0, 0.0, f32::MIN_POSITIVE, 0.5, 0.98] {
             assert_eq!(soft_limit_sample(x).to_bits(), x.to_bits());
@@ -1145,64 +1585,279 @@ mod tests {
         assert!(sa.latest_low_freq > 0.25);
     }
 
-    #[test]
-    fn wsola_time_scaler_preserves_length_proportion() {
-        let mut wsola = WsolaTimeScaler::new(48000);
-        wsola.set_speed(1.5);
-        let mut src = Vec::with_capacity(48000 * 2);
-        for i in 0..48000 {
-            let s = (2.0 * PI * 440.0 * (i as f32) / 48000.0).sin() * 0.3;
-            src.push(s);
-            src.push(s);
-        }
-        let out = wsola.process_interleaved(&src, true);
-        let out_frames = out.len() / 2;
-        assert!(out_frames > 28000 && out_frames < 36000);
+    fn scaler_test_tone(sample_rate: u32, frames: usize, frequency: f64) -> Vec<f32> {
+        (0..frames).flat_map(|frame| {
+            let x = 0.3 * (std::f64::consts::TAU * frequency * frame as f64 / sample_rate as f64).sin() as f32;
+            [x, -x]
+        }).collect()
     }
 
-    fn assert_wsola_boundary_speed(speed: f64) {
-        const SAMPLE_RATE: u32 = 8000;
-        const INPUT_FRAMES: usize = SAMPLE_RATE as usize * 4;
-        let input: Vec<f32> = (0..INPUT_FRAMES)
-            .flat_map(|i| {
-                let sample = (2.0 * PI * 220.0 * i as f32 / SAMPLE_RATE as f32).sin() * 0.3;
-                [sample, -sample]
-            })
-            .collect();
+    #[test]
+    fn spectral_time_scaler_preserves_length_proportion() {
+        const FRAMES: usize = 48013;
+        let input = scaler_test_tone(48000, FRAMES, 220.0);
+        for speed in [0.25, 0.5, 0.96, 1.04, 1.5, 2.0, 4.0, 0.333] {
+            for chunk_frames in [137, 512, 1024] {
+                let mut scaler = SpectralTimeScaler::new(48000);
+                scaler.set_speed(speed);
+                let mut output = Vec::new();
+                for chunk in input.chunks(chunk_frames * 2) {
+                    output.extend(scaler.process_interleaved(chunk, false));
+                }
+                output.extend(scaler.process_interleaved(&[], true));
+                let expected = (FRAMES as f64 / speed).floor() as usize;
+                assert!((output.len() / 2).abs_diff(expected) <= 1,
+                    "speed={speed}, chunk={chunk_frames}, frames={}, expected={expected}", output.len() / 2);
+                assert!(output.iter().all(|sample| sample.is_finite()));
+                assert!(output.iter().any(|sample| sample.abs() > 0.1));
+                let (mut left_energy, mut right_energy, mut phase_error_energy) = (0.0_f64, 0.0_f64, 0.0_f64);
+                let mut max_phase_error = 0.0_f32;
+                for frame in output.chunks_exact(2) {
+                    left_energy += (frame[0] as f64).powi(2);
+                    right_energy += (frame[1] as f64).powi(2);
+                    phase_error_energy += (frame[0] as f64 + frame[1] as f64).powi(2);
+                    max_phase_error = max_phase_error.max((frame[0] + frame[1]).abs());
+                }
+                assert!((left_energy / right_energy - 1.0).abs() < 0.005,
+                    "stereo energy imbalance: speed={speed}, chunk={chunk_frames}");
+                if (0.5..=2.0).contains(&speed) {
+                    // Raw Signalsmith also has small f32 phase-prediction
+                    // residuals: inverse stereo is not bit-exact. Require a
+                    // tightly linked waveform and >60 dB cancellation here.
+                    // Beyond 2x stretch the crate uses randomized prediction;
+                    // channel routing is checked against its planar API below.
+                    let relative_phase_error = (phase_error_energy / left_energy).sqrt();
+                    assert!(max_phase_error < 5e-4 && relative_phase_error < 1e-3,
+                        "stereo phase link lost: speed={speed}, chunk={chunk_frames}, max={max_phase_error}, relative_rms={relative_phase_error}");
+                }
+                assert!(scaler.process_interleaved(&[], true).is_empty());
+            }
+        }
+    }
 
-        // Exercise both a single flush and packetized streaming with a final drain.
-        for chunk_frames in [INPUT_FRAMES, 257] {
-            let mut wsola = WsolaTimeScaler::new(SAMPLE_RATE);
-            wsola.set_speed(speed);
-            assert_eq!(wsola.speed_factor, speed);
+    #[test]
+    fn spectral_time_scaler_stereo_routing_matches_planar_stretcher() {
+        const SAMPLE_RATE: u32 = 48000;
+        let input: Vec<f32> = (0..48013).flat_map(|frame| {
+            let phase = std::f64::consts::TAU * frame as f64 / SAMPLE_RATE as f64;
+            [0.3 * (220.0 * phase).sin() as f32, 0.17 * (347.0 * phase + 0.4).cos() as f32]
+        }).collect();
+        for speed in [0.25, 0.333, 0.5, 0.96, 1.04, 1.5, 2.0, 4.0] {
+            for chunk_frames in [137, 1440] {
+                let mut scaler = SpectralTimeScaler::new(SAMPLE_RATE);
+                scaler.set_speed(speed);
+                let mut planar = Stretcher::new(Config::from_default_preset(2, SAMPLE_RATE));
+                planar.reset();
+                let mut prime = planar.input_latency();
+                let mut discard = prime + planar.output_latency();
+                let mut fraction = 0.0;
+                let mut expected = Vec::new();
+                let mut actual = Vec::new();
+                for chunk in input.chunks(chunk_frames * 2) {
+                    actual.extend(scaler.process_interleaved(chunk, false));
+                    let mut offset = 0;
+                    while offset < chunk.len() / 2 {
+                        let frames = (chunk.len() / 2 - offset).min(planar.interval_samples())
+                            .min(if prime > 0 { prime } else { usize::MAX });
+                        let left: Vec<_> = (offset..offset + frames).map(|i| chunk[i * 2]).collect();
+                        let right: Vec<_> = (offset..offset + frames).map(|i| chunk[i * 2 + 1]).collect();
+                        let exact = frames as f64 / speed + fraction;
+                        let scaled = exact.floor() as usize;
+                        fraction = exact - scaled as f64;
+                        let output_frames = if prime > 0 { frames } else { scaled };
+                        prime = prime.saturating_sub(frames);
+                        let mut out_l = vec![0.0; output_frames];
+                        let mut out_r = vec![0.0; output_frames];
+                        planar.process(&[&left, &right], &mut [&mut out_l, &mut out_r]);
+                        let skip = discard.min(output_frames);
+                        discard -= skip;
+                        for index in skip..output_frames { expected.extend([out_l[index], out_r[index]]); }
+                        offset += frames;
+                    }
+                }
+                assert!(!actual.is_empty());
+                assert_eq!(actual, expected, "interleaved/planar mismatch: speed={speed}, chunk={chunk_frames}");
+            }
+        }
+    }
+
+    #[test]
+    fn spectral_time_scaler_cold_entry_eliminates_initial_latency_offset() {
+        const SAMPLE_RATE: u32 = 48000;
+        let mut input = vec![0.0; SAMPLE_RATE as usize * 2];
+        input[SAMPLE_RATE as usize] = 0.9; // Stereo impulse at exactly 0.5 s.
+        input[SAMPLE_RATE as usize + 1] = -0.9;
+        for chunk_frames in [137, 1024, SAMPLE_RATE as usize] {
+            let mut scaler = SpectralTimeScaler::new(SAMPLE_RATE);
+            scaler.set_speed(1.04);
             let mut output = Vec::new();
             for chunk in input.chunks(chunk_frames * 2) {
-                output.extend(wsola.process_interleaved(chunk, false));
+                output.extend(scaler.process_interleaved(chunk, false));
             }
-            output.extend(wsola.process_interleaved(&[], true));
-            assert_eq!(output.len() % 2, 0);
-            assert!(output.iter().all(|sample| sample.is_finite()));
-            assert!(output.iter().any(|sample| sample.abs() > 0.01));
-
-            let output_frames = output.len() / 2;
-            let expected_frames = INPUT_FRAMES as f64 / speed;
-            let relative_error = (output_frames as f64 / expected_frames - 1.0).abs();
-            assert!(
-                relative_error < 0.05,
-                "speed={speed}, chunk_frames={chunk_frames}, output_frames={output_frames}, expected={expected_frames}"
-            );
+            output.extend(scaler.process_interleaved(&[], true));
+            let (peak_frame, peak) = output.chunks_exact(2).enumerate()
+                .max_by(|(_, a), (_, b)| a[0].abs().total_cmp(&b[0].abs())).unwrap();
+            let actual_sec = peak_frame as f64 / SAMPLE_RATE as f64;
+            assert!(peak[0].abs() > 0.1, "impulse was lost");
+            assert!((actual_sec - 0.5 / 1.04).abs() <= 0.020,
+                "chunk={chunk_frames}, peak={actual_sec}s, expected={}s", 0.5 / 1.04);
         }
     }
 
     #[test]
-    fn wsola_time_scaler_handles_maximum_rate_pitch_ratio() {
-        assert_wsola_boundary_speed(4.0);
+    fn spectral_time_scaler_stretches_small_beatmatch_tempo_differences() {
+        const SAMPLE_RATE: u32 = 8000;
+        const INPUT_FRAMES: usize = SAMPLE_RATE as usize * 32;
+        let input = vec![0.125; INPUT_FRAMES * 2];
+        for speed in [120.0 / 120.5, 120.5 / 120.0] {
+            for chunk_frames in [INPUT_FRAMES, 257] {
+                let mut scaler = SpectralTimeScaler::new(SAMPLE_RATE);
+                scaler.set_speed(speed);
+                assert!(!scaler.is_bypass(), "beatmatch speed={speed} must not bypass");
+                let mut output = Vec::new();
+                for chunk in input.chunks(chunk_frames * 2) {
+                    output.extend(scaler.process_interleaved(chunk, false));
+                }
+                output.extend(scaler.process_interleaved(&[], true));
+                let expected = (INPUT_FRAMES as f64 / speed).floor() as usize;
+                assert!((output.len() / 2).abs_diff(expected) <= 1,
+                    "speed={speed}, chunk={chunk_frames}, frames={}, expected={expected}", output.len() / 2);
+                assert_eq!(output.len() / 2 > INPUT_FRAMES, speed < 1.0);
+                assert!(output.iter().all(|sample| sample.is_finite()));
+                assert!(scaler.process_interleaved(&[], true).is_empty());
+            }
+        }
     }
 
     #[test]
-    fn wsola_time_scaler_handles_minimum_rate_pitch_ratio() {
-        assert_wsola_boundary_speed(0.5 / 1.5);
-        assert_wsola_boundary_speed(0.333);
+    fn spectral_time_scaler_history_is_bounded_and_reset_is_cold() {
+        for sample_rate in [0, 8000, 44100, 48000, 96000] {
+            let mut scaler = SpectralTimeScaler::new(sample_rate);
+            let input = [0.125, -0.25].repeat(scaler.history_samples);
+            assert_eq!(scaler.process_interleaved(&input, false), input);
+            assert_eq!(scaler.dry_history.len(), scaler.history_samples);
+            scaler.set_speed(1.04);
+            scaler.process_interleaved(&input, false);
+            assert_eq!(scaler.dry_tail.len(), scaler.total_latency * 2);
+            scaler.reset();
+            assert_eq!(scaler.mode, ScalerMode::Bypass);
+            assert!(scaler.pending_in.is_empty() && scaler.dry_history.is_empty() && scaler.dry_tail.is_empty());
+            assert_eq!(scaler.frac_out_frames, 0.0);
+            assert_eq!(scaler.warmup_discard_frames, 0);
+            let mut fresh = SpectralTimeScaler::new(sample_rate);
+            fresh.set_speed(1.04);
+            assert_eq!(scaler.process_interleaved(&input, true), fresh.process_interleaved(&input, true));
+        }
+    }
+
+    #[test]
+    fn spectral_time_scaler_midstream_entry_and_unity_exit_have_no_clicks_or_gaps() {
+        for sample_rate in [8000, 48000] {
+            // Right-only and mono-cancelling stereo must be just as seamless.
+            for left_gain in [0.0, 1.0] {
+                let mut input = scaler_test_tone(sample_rate, sample_rate as usize * 3, 110.0);
+                for frame in input.chunks_exact_mut(2) { frame[0] *= left_gain; }
+                let mut scaler = SpectralTimeScaler::new(sample_rate);
+                let mut output = Vec::new();
+                let mut saw_active = false;
+                let mut saw_exit = false;
+                let mut saw_bypass_after_exit = false;
+                for (packet, chunk) in input.chunks(137 * 2).enumerate() {
+                    let time = (packet * 137) as f64 / sample_rate as f64;
+                    let speed = if time < 0.5 { 1.0 } else { 1.04 - 0.04 * (time - 1.0).clamp(0.0, 1.0) };
+                    scaler.set_speed(speed);
+                    let bypass_before = scaler.is_bypass();
+                    let next = scaler.process_interleaved(chunk, false);
+                    if bypass_before { assert_eq!(next, chunk, "bypass must remain bit-exact"); }
+                    if time > 2.3 {
+                        assert!(scaler.is_bypass(), "unity must complete its finite exit bridge");
+                        assert_eq!(next, chunk);
+                        saw_bypass_after_exit = true;
+                    }
+                    saw_active |= scaler.mode == ScalerMode::Active;
+                    saw_exit |= scaler.mode == ScalerMode::Exiting;
+                    assert!(scaler.dry_tail.len() <= scaler.total_latency * 2);
+                    assert!(scaler.dry_history.len() <= scaler.history_samples);
+                    output.extend(next);
+                }
+                assert!(saw_active && saw_exit && saw_bypass_after_exit);
+                assert!(scaler.is_bypass());
+                assert!(scaler.process_interleaved(&[], true).is_empty());
+                assert!(output.iter().all(|sample| sample.is_finite()));
+                let max_step = output.chunks_exact(2).map(|s| s[1]).collect::<Vec<_>>()
+                    .windows(2).map(|s| (s[1] - s[0]).abs()).fold(0.0_f32, f32::max);
+                assert!(max_step < 0.08, "sample_rate={sample_rate}, entry/exit click: {max_step}");
+                // A sine naturally crosses zero; measure its 10 ms envelope,
+                // not individual abs() samples, to catch real silence holes.
+                for window in output.chunks_exact(sample_rate as usize / 100 * 2) {
+                    let rms = (window.chunks_exact(2).map(|s| s[1] * s[1]).sum::<f32>()
+                        / (window.len() / 2) as f32).sqrt();
+                    assert!(rms > 0.12, "sample_rate={sample_rate}, silence hole: rms={rms}");
+                }
+                assert_eq!(&output[output.len() - 4096..], &input[input.len() - 4096..]);
+                let next = [0.125, -0.25, 0.25, -0.125];
+                assert_eq!(scaler.process_interleaved(&next, false), next);
+            }
+        }
+    }
+
+    #[test]
+    fn spectral_time_scaler_unity_switch_preserves_buffered_packets_and_flush_tail() {
+        let input = scaler_test_tone(8000, 2000, 110.0);
+        for frames in [1, 100, 2000] {
+            for speed in [0.25, 0.96, 1.04, 4.0] {
+                let mut scaler = SpectralTimeScaler::new(8000);
+                scaler.set_speed(speed);
+                let mut output = scaler.process_interleaved(&input[..frames * 2], false);
+                assert!(!scaler.is_bypass());
+                scaler.set_speed(1.0);
+                assert!(!scaler.is_bypass(), "pending PCM must prevent premature bypass");
+                output.extend(scaler.process_interleaved(&[], true));
+                assert!(scaler.is_bypass());
+                assert!(scaler.process_interleaved(&[], true).is_empty());
+                let expected = (frames as f64 / speed).floor() as usize;
+                assert!((output.len() / 2).abs_diff(expected) <= 1,
+                    "frames={frames}, speed={speed}, actual={}, expected={expected}", output.len() / 2);
+                assert!(output.iter().all(|sample| sample.is_finite()));
+            }
+        }
+    }
+
+    fn assert_spectral_boundary_speed(speed: f64) {
+        const SAMPLE_RATE: u32 = 8000;
+        const INPUT_FRAMES: usize = SAMPLE_RATE as usize * 4;
+        let input = scaler_test_tone(SAMPLE_RATE, INPUT_FRAMES, 220.0);
+        for chunk_frames in [INPUT_FRAMES, 257, 1, 3] {
+            let mut scaler = SpectralTimeScaler::new(SAMPLE_RATE);
+            scaler.set_speed(speed);
+            let mut output = Vec::new();
+            for chunk in input.chunks(chunk_frames * 2) {
+                output.extend(scaler.process_interleaved(chunk, false));
+            }
+            output.extend(scaler.process_interleaved(&[], true));
+            assert_eq!(output.len() % 2, 0);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+            let expected = (INPUT_FRAMES as f64 / speed).floor() as usize;
+            assert!((output.len() / 2).abs_diff(expected) <= 1,
+                "speed={speed}, chunk={chunk_frames}, frames={}, expected={expected}", output.len() / 2);
+            let middle: Vec<_> = output.chunks_exact(2).map(|s| s[0]).skip(1000).take(output.len() / 2 - 2000).collect();
+            let crossings = middle.windows(2).filter(|s| s[0] <= 0.0 && s[1] > 0.0).count();
+            let frequency = crossings as f64 * SAMPLE_RATE as f64 / middle.len() as f64;
+            assert!((frequency - 220.0).abs() < 3.0,
+                "pitch changed: speed={speed}, chunk={chunk_frames}, frequency={frequency}");
+        }
+    }
+
+    #[test]
+    fn spectral_time_scaler_handles_maximum_rate_pitch_ratio() {
+        assert_spectral_boundary_speed(4.0);
+    }
+
+    #[test]
+    fn spectral_time_scaler_handles_minimum_rate_pitch_ratio() {
+        assert_spectral_boundary_speed(0.25);
+        assert_spectral_boundary_speed(0.5 / 1.5);
+        assert_spectral_boundary_speed(0.333);
     }
 
     #[test]
@@ -1410,31 +2065,41 @@ mod tests {
     }
 
     #[test]
-    fn wsola_time_scaler_sanitizes_speed_and_handles_empty_and_odd_input() {
-        let mut wsola = WsolaTimeScaler::new(48000);
-        wsola.set_speed(f64::NAN);
-        assert!(wsola.is_bypass());
-        wsola.set_speed(f64::INFINITY);
-        assert!(wsola.is_bypass());
-        wsola.set_speed(0.0);
-        assert!((wsola.speed_factor - 0.25).abs() < 1e-9);
-        wsola.set_speed(99.0);
-        assert!((wsola.speed_factor - 4.0).abs() < 1e-9);
-        wsola.set_speed(f64::NAN);
-        assert!(wsola.process_interleaved(&[], true).is_empty());
-
-        let mut wsola2 = WsolaTimeScaler::new(48000);
-        wsola2.set_speed(1.5);
-        let src: Vec<f32> = (0..2048)
-            .flat_map(|i| {
-                let s = (i as f32 * 0.01).sin() * 0.3;
-                [s, -s]
-            })
-            .collect();
-        let out = wsola2.process_interleaved(&src, true);
-        assert!(out.iter().all(|v| v.is_finite()));
-        let odd = wsola2.process_interleaved(&[0.1, 0.2, 0.3], true);
-        assert!(odd.iter().all(|v| v.is_finite()));
+    fn spectral_time_scaler_sanitizes_speed_and_handles_empty_and_odd_input() {
+        let mut scaler = SpectralTimeScaler::new(0);
+        assert_eq!(scaler.input_latency, SpectralTimeScaler::new(8000).input_latency);
+        for speed in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            scaler.set_speed(speed);
+            assert!(scaler.is_bypass());
+            assert!(scaler.process_interleaved(&[], false).is_empty());
+            assert!(scaler.process_interleaved(&[], true).is_empty());
+        }
+        scaler.set_speed(0.0);
+        assert_eq!(scaler.speed_factor, 0.25);
+        scaler.set_speed(99.0);
+        assert_eq!(scaler.speed_factor, 4.0);
+        scaler.set_speed(1.0 + 0.00005);
+        let raw = [0.1, -0.2, -0.0, 0.0, 0.3];
+        let output = scaler.process_interleaved(&raw, false);
+        assert_eq!(output.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            raw[..4].iter().map(|s| s.to_bits()).collect::<Vec<_>>());
+        assert_eq!(scaler.process_interleaved(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.2, 0.3], true),
+            [0.0, 0.0, 0.0, 0.2]);
+        for speed in [0.25, 1.04, 4.0] {
+            for frames in [0, 1, 3, 100, 2048] {
+                let mut scaler = SpectralTimeScaler::new(48000);
+                scaler.set_speed(speed);
+                let mut input = scaler_test_tone(48000, frames, 220.0);
+                if !input.is_empty() { input[0] = f32::NAN; }
+                if input.len() > 1 { input[1] = f32::INFINITY; }
+                input.push(f32::NAN); // Always ignore the unmatched sample.
+                let output = scaler.process_interleaved(&input, true);
+                assert_eq!(output.len() % 2, 0);
+                assert!((output.len() / 2).abs_diff((frames as f64 / speed).floor() as usize) <= 1);
+                assert!(output.iter().all(|v| v.is_finite()));
+                assert!(scaler.process_interleaved(&[], true).is_empty());
+            }
+        }
     }
 
     #[test]

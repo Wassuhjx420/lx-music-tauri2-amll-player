@@ -16,7 +16,11 @@
         <div :class="$style.scrubberWrap">
           <div
             ref="scrubberRef"
-            :class="[$style.seg, $style.scrubberSeg, { [$style.scrubDragging]: dragging }]"
+            :class="[
+              $style.seg,
+              $style.scrubberSeg,
+              { [$style.scrubDragging]: dragging, [$style.scrubberAutoMixing]: isAutoMixing },
+            ]"
             role="slider"
             :aria-valuemin="0"
             :aria-valuemax="100"
@@ -37,6 +41,12 @@
               @transitionend="handleTransitionEnd"
             />
             <div
+              :class="[$style.autoMixShimmer, { [$style.autoMixShimmerActive]: isAutoMixing && !dragging }]"
+              aria-hidden="true"
+            >
+              <div :class="$style.autoMixShimmerBeam" />
+            </div>
+            <div
               v-if="dragging"
               :class="[$style.scrubHairline, $style.scrubHairlineDrag]"
               :style="{ transform: `translate3d(${dragX - 1}px, 0, 0)` }"
@@ -49,6 +59,10 @@
             <div :class="$style.scrubberTimes">
               <span :class="$style.timeText">
                 <common-odometer-number :value="displayedElapsedStr" :instant="dragging" />
+              </span>
+              <span v-if="isAutoMixing" :class="$style.autoMixBadge" :title="autoMixTooltip" ignore-tip>
+                <span :class="$style.autoMixDot" aria-hidden="true" />
+                <span>{{ autoMixBadgeLabel }}</span>
               </span>
               <span :class="$style.timeText">
                 <common-odometer-number :value="maxPlayTimeStr" />
@@ -319,7 +333,7 @@ import {
 } from '@lucide/vue'
 import { formatPlayTime2 } from '@common/utils/common'
 import { collectMusic, playNext, playPrev, togglePlay, uncollectMusic } from '@renderer/core/player'
-import { isShowPlayerDetail, status, isPlay, playMusicInfo } from '@renderer/store/player/state'
+import { autoMixState, isShowPlayerDetail, status, isPlay, playMusicInfo } from '@renderer/store/player/state'
 import { setShowPlayerDetail } from '@renderer/store/player/action'
 import { playProgress } from '@renderer/store/player/playProgress'
 import { playbackRate } from '@renderer/store/player/playbackRate'
@@ -343,6 +357,33 @@ defineProps({
 })
 
 defineEmits(['toggle-queue'])
+
+const isAutoMixing = computed(() => autoMixState.phase === 'mixing')
+const autoMixBadgeLabel = computed(() => {
+  const labels = {
+    beatmatchBassSwap: '对拍混音',
+    beatmatchFilterSweep: '滤波对拍',
+    smartReverbFade: '混响过渡',
+    smartEchoFade: '回声过渡',
+    smoothEnergyFade: '柔和过渡',
+  }
+  return labels[autoMixState.strategy] ?? '混音中'
+})
+const autoMixTooltip = computed(() => {
+  const labels = {
+    gapless: '无缝衔接',
+    beatmatchBassSwap: '对拍混音',
+    beatmatchFilterSweep: '对拍滤波混音',
+    smartEchoFade: '回声智能过渡',
+    smartReverbFade: '混响智能过渡',
+    smoothEnergyFade: '柔和智能过渡',
+  }
+  const label = autoMixState.strategy ? labels[autoMixState.strategy] : 'AutoMix 智能混音'
+  const { fromBpm, toBpm } = autoMixState
+  return fromBpm && toBpm
+    ? `${label} · ${Math.round(fromBpm)} → ${Math.round(toBpm)} BPM`
+    : label
+})
 
 const scrubberRef = ref(null)
 const toolsWrapRef = ref(null)
@@ -807,7 +848,23 @@ const handleOpenAddMusic = () => {
   align-items: center;
   user-select: none;
   touch-action: pan-y;
-  transition: background-color 150ms ease;
+  transition: background-color var(--motion-dur-normal) var(--motion-ease-out);
+
+  &::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    border: 1px solid var(--color-primary-light-400-alpha-700);
+    pointer-events: none;
+    z-index: 4;
+    opacity: 0;
+    transition: opacity var(--motion-dur-normal) var(--motion-ease-out);
+  }
+
+  &.scrubberAutoMixing::after {
+    opacity: 1;
+  }
 
   &:hover .scrubberFill,
   &.scrubDragging .scrubberFill {
@@ -896,6 +953,7 @@ const handleOpenAddMusic = () => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   pointer-events: none;
   font-size: 12px;
   font-weight: 600;
@@ -903,8 +961,108 @@ const handleOpenAddMusic = () => {
 }
 
 .timeText {
+  flex: 1 1 0;
   .mixin-tabular-nums();
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+
+  &:last-child {
+    text-align: right;
+  }
+}
+
+.autoMixBadge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.84);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.autoMixDot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--color-primary-light-400);
+  animation: autoMixPulse calc(var(--motion-dur-slow) * 4) var(--motion-ease-in-out) infinite;
+}
+
+.autoMixShimmer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity var(--motion-dur-normal) var(--motion-ease-out);
+}
+
+.autoMixShimmerBeam {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 65%;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.34) 48%, var(--color-primary-light-400) 56%, transparent 100%);
+  opacity: 0.45;
+  transform: translate3d(-110%, 0, 0);
+  will-change: transform;
+  animation: autoMixSweep calc(var(--motion-dur-slow) * 6.5) linear infinite;
+  animation-play-state: paused;
+}
+
+.autoMixShimmerActive {
+  opacity: 1;
+
+  .autoMixShimmerBeam {
+    animation-play-state: running;
+  }
+}
+
+@keyframes autoMixSweep {
+  from {
+    transform: translate3d(-110%, 0, 0);
+  }
+  to {
+    transform: translate3d(210%, 0, 0);
+  }
+}
+
+@keyframes autoMixPulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+:global(:root.disableAnimation) .autoMixDot,
+:global(:root.disableAnimation) .autoMixShimmerBeam {
+  animation: none;
+}
+
+:global(:root.disableAnimation) .autoMixShimmer {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .autoMixDot,
+  .autoMixShimmerBeam {
+    animation: none;
+  }
+
+  .autoMixShimmer {
+    display: none;
+  }
 }
 
 .transportSeg {
@@ -1013,13 +1171,19 @@ const handleOpenAddMusic = () => {
 }
 
 :global(:root.disableAnimation) .pressWrap,
-:global(:root.disableAnimation) .playIconSlot {
+:global(:root.disableAnimation) .playIconSlot,
+:global(:root.disableAnimation) .autoMixShimmer,
+:global(:root.disableAnimation) .scrubberSeg,
+:global(:root.disableAnimation) .scrubberSeg::after {
   transition: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .pressWrap,
-  .playIconSlot {
+  .playIconSlot,
+  .autoMixShimmer,
+  .scrubberSeg,
+  .scrubberSeg::after {
     transition: none;
   }
 }
