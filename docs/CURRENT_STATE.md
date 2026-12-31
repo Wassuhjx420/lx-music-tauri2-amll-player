@@ -20,7 +20,7 @@
    - Rebuilt views & PlayDetail, native Rust downloader, WASAPI exclusive output, unified `wy → tx → native` metadata, quadratic perceptual volume; desktop lyrics (`winLyric`) permanently dropped.
 
 ## Latest Release Artifact
-- `src-tauri/target/release/bundle/nsis/LX Music_2.2.0_x64-setup.exe` (v3.0.0 source tagged; NSIS installer not yet rebuilt).
+- `src-tauri/target/release/bundle/nsis/LX Music_3.0.0_x64-setup.exe` (GitHub Release `v3.0.0`, 12.41 MiB).
 
 ## Open / Pending Items
-- None blocking; optional `v3.0.0` NSIS release build when requested.
+- None blocking; ready for ongoing feature & polish iterations.
