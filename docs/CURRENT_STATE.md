@@ -19,7 +19,7 @@
    - Unified YesPlayMusic v3 UI & 120Hz motion, migrated final Pug SFCs, native Rust downloader, WASAPI exclusive output; desktop lyrics (`winLyric`) permanently dropped.
 
 ## Latest Release Artifact
-- `src-tauri/target/release/bundle/nsis/LX Music_3.0.0_x64-setup.exe` (GitHub Release `v3.0.0`, 12.41 MiB; `v3.1.0` build pending).
+- `src-tauri/target/release/bundle/nsis/LX Music_3.1.0_x64-setup.exe` (GitHub Release `v3.1.0`, 12.48 MiB).
 
 ## Open / Pending Items
 - None blocking; ready for ongoing feature & polish iterations.
