@@ -26,10 +26,10 @@ use crate::audio::analyzer::{analyze_audio_source, merge_vocal_spans, AnalysisCa
 use crate::audio::automix_dsp::{AutoMixPostTail, AutoMixTransitionMixer};
 use crate::audio::automix_planner::{
     plan_automix, plan_automix_from_earliest_start, plan_automix_with_vocals, plan_tempo_glide,
-    update_plan_replay_gain, PlanContext,
+    refresh_plan_arrangement, update_plan_replay_gain, PlanContext,
 };
 use crate::audio::automix_types::{
-    AutoMixConfig, AutoMixPhase, AutoMixPlan, AutoMixStyle, PreloadTrackMeta, SegmentAnalysis,
+    AutoMixConfig, AutoMixPhase, AutoMixPlan, AutoMixStyle, LoopExtensionPlan, PreloadTrackMeta, SegmentAnalysis,
     SegmentKind, TransitionStrategy,
 };
 use crate::audio::dsp::{
@@ -308,6 +308,7 @@ impl ClockedPcm {
     // Retain both already-clocked output and the scaler's unread lookahead. The
     // next decoded packet bridges back to unity; only real EOF flushes it.
     fn finish_tempo(&mut self, pipeline: &mut DspPipeline) {
+        pipeline.set_pitch_override_semitones(0.0);
         pipeline.set_tempo_override(1.0);
     }
 }
@@ -3035,7 +3036,10 @@ struct DspPipeline {
     last_dsp_ver: u64,
     loaded_ir_ptr: Option<(usize, usize)>,
     tempo_override: f64,
+    pitch_override_semitones: f32,
     base_scaler_speed: f64,
+    resampler_frames_in: u64,
+    output_frames_out: u64,
 }
 
 impl DspPipeline {
@@ -3051,7 +3055,10 @@ impl DspPipeline {
             last_dsp_ver: u64::MAX,
             loaded_ir_ptr: None,
             tempo_override: 1.0,
+            pitch_override_semitones: 0.0,
             base_scaler_speed: 1.0,
+            resampler_frames_in: 0,
+            output_frames_out: 0,
         }
     }
 
@@ -3060,7 +3067,15 @@ impl DspPipeline {
         self.scaler.set_speed(self.base_scaler_speed * self.tempo_override);
     }
 
+    fn set_pitch_override_semitones(&mut self, semitones: f32) {
+        self.pitch_override_semitones = if semitones.is_finite() { semitones.clamp(-2.0, 2.0) } else { 0.0 };
+        self.scaler.set_transpose_semitones(self.pitch_override_semitones);
+    }
+
     fn reset(&mut self) {
+        self.resampler_frames_in = 0;
+        self.output_frames_out = 0;
+        self.set_pitch_override_semitones(0.0);
         self.eq.reset();
         self.scaler.reset();
         self.resampler.reset();
@@ -3071,11 +3086,14 @@ impl DspPipeline {
     fn handle_input_sample_rate(&mut self, next_in_sr: u32, engine: &Arc<AudioEngine>) {
         let sr = next_in_sr.max(8000);
         if sr != self.in_sr {
+            self.resampler_frames_in = 0;
+            self.output_frames_out = 0;
             self.in_sr = sr;
             self.eq.set_sample_rate(sr);
             self.scaler = SpectralTimeScaler::new(sr);
             self.last_dsp_ver = u64::MAX; // force re-applying speed/rate settings cleanly
             self.sync_params(engine);
+            self.scaler.set_transpose_semitones(self.pitch_override_semitones);
         }
     }
 
@@ -3084,6 +3102,10 @@ impl DspPipeline {
         let dsp_ver = engine.shared.dsp_dirty.load(Ordering::Acquire);
         if dsp_ver == self.last_dsp_ver && cur_out_sr == self.out_sr {
             return;
+        }
+        if cur_out_sr != self.out_sr {
+            self.resampler_frames_in = 0;
+            self.output_frames_out = 0;
         }
         self.out_sr = cur_out_sr;
         let snapshot = {
@@ -3126,23 +3148,36 @@ impl DspPipeline {
             self.resampler.set_rates(self.in_sr, self.out_sr, rate as f64);
         }
         self.scaler.set_speed(self.base_scaler_speed * self.tempo_override);
+        self.scaler.set_transpose_semitones(self.pitch_override_semitones);
         self.last_dsp_ver = snapshot.10.max(dsp_ver);
     }
 
     fn flush_tail(&mut self) -> Vec<f32> {
         let scaler_tail = self.scaler.process_interleaved(&[], true);
+        self.resampler_frames_in += (scaler_tail.len() / 2) as u64;
         let mut tail = self.resampler.process_interleaved(&scaler_tail, true);
         self.convolver.process_interleaved(&mut tail);
         self.panner.process_interleaved(&mut tail);
+        self.output_frames_out += (tail.len() / 2) as u64;
         tail
+    }
+
+    // Count Rubato input and output separately. At the unity-rate mix entry
+    // this is the exact source duration retained inside the resampler; counting
+    // after the scaler also avoids accumulating an earlier tempo glide's drift.
+    fn buffered_source_sec(&self) -> f64 {
+        (self.resampler_frames_in as f64 / f64::from(self.in_sr)
+            - self.output_frames_out as f64 / f64::from(self.out_sr.max(1))).max(0.0)
     }
 
     fn process_chunk(&mut self, stereo_buf: &mut [f32]) -> Vec<f32> {
         self.eq.process_interleaved(stereo_buf);
         let after_scaler = self.scaler.process_interleaved(stereo_buf, false);
+        self.resampler_frames_in += (after_scaler.len() / 2) as u64;
         let mut out_pcm = self.resampler.process_interleaved(&after_scaler, false);
         self.convolver.process_interleaved(&mut out_pcm);
         self.panner.process_interleaved(&mut out_pcm);
+        self.output_frames_out += (out_pcm.len() / 2) as u64;
         out_pcm
     }
 }
@@ -3223,29 +3258,48 @@ fn first_unpublished_a_sec(decoded_sec: f64, retained_frames: usize, out_sr: u32
     (decoded_sec - retained_frames as f64 / out_sr.max(1) as f64).max(0.0)
 }
 
-fn revalidate_mix_window(plan: &AutoMixPlan, decoded_sec: f64, retained_frames: usize, out_sr: u32, duration_sec: f64) -> Option<AutoMixPlan> {
+fn revalidate_mix_window(
+    plan: &AutoMixPlan, decoded_sec: f64, retained_frames: usize, out_sr: u32, duration_sec: f64,
+    captured_loop: Option<&DeckALoopExtender>,
+) -> Option<AutoMixPlan> {
     let start = first_unpublished_a_sec(decoded_sec, retained_frames, out_sr);
     let end = plan.a_mix_end_sec.min(duration_sec);
     if !start.is_finite() || !end.is_finite() || !plan.mix_duration_sec.is_finite()
         || !plan.b_start_tempo_ratio.is_finite() || plan.b_start_tempo_ratio <= 0.0 { return None; }
-    let available = end - start;
     let mut result = plan.clone();
-    let mut duration = plan.mix_duration_sec.min(available);
-    for _ in 0..12 {
-        if duration < 2.0 { return None; }
+    if result.a_loop_extension.is_some_and(|ext| !retained_a_loop(&ext, start, captured_loop)) {
+        result.a_loop_extension = None;
+    }
+    let available = end - start + result.a_loop_extension.map_or(0.0, |ext| ext.extra_duration_sec());
+    if available <= 0.0 || plan.mix_duration_sec < 2.0 { return None; }
+    let consume_source = |result: &mut AutoMixPlan, duration: f64| {
         (result.a_end_tempo_ratio, result.b_end_tempo_ratio, result.b_post_glide_sec) = plan_tempo_glide(plan.b_start_tempo_ratio, duration);
         result.mix_duration_sec = duration;
         let mean_rate = (0..64).map(|i| result.deck_a_tempo_at((i as f64 + 0.5) / 64.0)).sum::<f64>() / 64.0;
-        let fitting = duration.min(available / mean_rate);
-        if duration - fitting <= 1e-8 { break; }
-        duration = fitting;
+        duration * mean_rate
+    };
+    // A slowing deck can play longer than its source seconds. Start from the
+    // requested output duration, then fit consumption, retaining complete loops.
+    let mut duration = if result.a_loop_extension.is_some() { plan.mix_duration_sec } else { plan.mix_duration_sec.min(available) };
+    if consume_source(&mut result, duration) > available {
+        let (mut low, mut high) = (0.0, duration);
+        for _ in 0..48 {
+            let candidate = (low + high) * 0.5;
+            if consume_source(&mut result, candidate) <= available { low = candidate; } else { high = candidate; }
+        }
+        duration = low;
     }
     if duration < 2.0 { return None; }
-    result.mix_duration_sec = duration;
+    consume_source(&mut result, duration);
     result.a_mix_start_sec = start;
     result.a_mix_end_sec = end;
     result.handoff_ratio = result.handoff_ratio.clamp(0.25, 0.75);
     Some(result)
+}
+
+fn retained_a_loop(plan: &LoopExtensionPlan, start_sec: f64, captured_loop: Option<&DeckALoopExtender>) -> bool {
+    DeckALoopExtender::valid_plan(plan) && (start_sec <= plan.loop_start_sec
+        || captured_loop.is_some_and(|capture| capture.plan == *plan && capture.has_pre_roll()))
 }
 
 fn automix_plan_context(engine: &AudioEngine, spec: &StagedNextSpec) -> PlanContext {
@@ -3315,14 +3369,22 @@ enum StagedMixWindow {
     Gapless(&'static str),
 }
 
-fn staged_mix_window(engine: &AudioEngine, spec: &StagedNextSpec, decoded_sec: f64, retained_frames: usize, out_sr: u32) -> StagedMixWindow {
+fn staged_mix_window(
+    engine: &AudioEngine, spec: &StagedNextSpec, decoded_sec: f64, retained_frames: usize, out_sr: u32,
+    captured_loop: Option<&DeckALoopExtender>,
+) -> StagedMixWindow {
     let Some(plan) = spec.plan.as_ref() else { return StagedMixWindow::Gapless("missing_plan"); };
     let context = automix_plan_context(engine, spec);
     if !engine.automix_config.lock().enabled || (context.user_playback_rate - 1.0).abs() > 0.01
         || (context.user_pitch_factor - 1.0).abs() > 0.01 { return StagedMixWindow::Gapless("playback_settings_changed"); }
     let earliest_sec = first_unpublished_a_sec(decoded_sec, retained_frames, out_sr);
-    let remaining_sec = plan.a_mix_end_sec.min(spec.duration_a_sec) - earliest_sec;
-    let adjusted = revalidate_mix_window(plan, decoded_sec, retained_frames, out_sr, spec.duration_a_sec);
+    let remaining_sec = plan.a_mix_end_sec.min(spec.duration_a_sec) - earliest_sec
+        + plan.a_loop_extension.filter(|ext| retained_a_loop(ext, earliest_sec, captured_loop))
+            .map_or(0.0, |ext| ext.extra_duration_sec());
+    let mut adjusted = revalidate_mix_window(plan, decoded_sec, retained_frames, out_sr, spec.duration_a_sec, captured_loop);
+    if let Some(adjusted) = adjusted.as_mut() {
+        refresh_plan_arrangement(adjusted, spec.a_analysis.as_ref(), spec.b_analysis.as_ref(), &spec.meta.b_vocal_spans, context);
+    }
     if remaining_sec >= plan.mix_duration_sec * 0.70 && remaining_sec >= 4.0 {
         if let Some(adjusted) = adjusted.filter(|adjusted| adjusted.mix_duration_sec >= plan.mix_duration_sec * 0.70 && adjusted.mix_duration_sec >= 4.0) {
             return StagedMixWindow::Start(adjusted);
@@ -3405,6 +3467,7 @@ impl PostMixGlide {
     }
 
     fn start(plan: &AutoMixPlan, pipeline: &mut DspPipeline) -> Option<Self> {
+        pipeline.set_pitch_override_semitones(0.0);
         if !Self::required(plan) { return None; }
         let last_rate = plan.deck_b_post_glide_at(0.0);
         pipeline.set_tempo_override(last_rate);
@@ -3424,6 +3487,7 @@ impl PostMixGlide {
 
     fn clear(glide: &mut Option<Self>, pipeline: &mut DspPipeline) {
         *glide = None;
+        pipeline.set_pitch_override_semitones(0.0);
         pipeline.set_tempo_override(1.0);
     }
 }
@@ -3528,12 +3592,256 @@ fn spawn_automix_analysis(
     rx
 }
 
+// Decode-thread only. Retain at most eight seconds of raw stereo PCM, before
+// EQ/stretch/resampling, so loop wraps never reset any of the deck's DSP state.
+struct DeckALoopExtender {
+    plan: LoopExtensionPlan,
+    pre_roll: Vec<f32>,
+    slice: Vec<f32>,
+    tail_suffix: Vec<f32>,
+    last_source_frame: Option<[f32; 2]>,
+    sample_rate: u32,
+    start_frame: u64,
+    end_frame: u64,
+    xfade_frames: usize,
+    emitted_frames: usize,
+    replay_cursor: usize,
+    replay_frames_left: usize,
+    tempo_guard: bool,
+    eof_guard_emitted: bool,
+    replaying: bool,
+    done: bool,
+}
+
+impl DeckALoopExtender {
+    fn valid_plan(plan: &LoopExtensionPlan) -> bool {
+        plan.loop_start_sec.is_finite() && plan.loop_start_sec >= 0.0 && plan.loop_end_sec.is_finite()
+            && (0.5..=8.0).contains(&(plan.loop_end_sec - plan.loop_start_sec))
+            && (1..=2).contains(&plan.repeat_count)
+    }
+
+    fn new(plan: LoopExtensionPlan) -> Option<Self> {
+        Self::valid_plan(&plan).then(|| Self {
+            plan, pre_roll: Vec::new(), slice: Vec::new(), tail_suffix: Vec::new(),
+            last_source_frame: None,
+            sample_rate: 0, start_frame: 0, end_frame: 0,
+            xfade_frames: 0, emitted_frames: 0, replay_cursor: 0, replay_frames_left: 0,
+            tempo_guard: false, eof_guard_emitted: false, replaying: false, done: false,
+        })
+    }
+
+    fn configure(&mut self, sample_rate: u32) -> Result<(), String> {
+        if self.sample_rate != 0 {
+            return if self.sample_rate == sample_rate { Ok(()) } else { Err("AutoMix loop source sample rate changed".into()) };
+        }
+        self.sample_rate = sample_rate.max(1);
+        self.start_frame = (self.plan.loop_start_sec * f64::from(self.sample_rate)).round() as u64;
+        self.end_frame = (self.plan.loop_end_sec * f64::from(self.sample_rate)).round() as u64;
+        let frames = self.end_frame.saturating_sub(self.start_frame) as usize;
+        if frames < self.sample_rate as usize / 2 || frames > self.sample_rate as usize * 8 {
+            return Err("AutoMix loop exceeds its bounded capture window".into());
+        }
+        let ms = if self.plan.crossfade_ms.is_finite() { self.plan.crossfade_ms.clamp(10.0, 25.0) } else { 16.0 };
+        self.xfade_frames = ((ms * self.sample_rate as f32 / 1000.0).round() as usize).max(2).min(frames / 4);
+        self.pre_roll = Vec::with_capacity(self.xfade_frames * 2);
+        self.slice = Vec::with_capacity(frames * 2);
+        Ok(())
+    }
+
+    fn has_pre_roll(&self) -> bool {
+        self.sample_rate > 0 && self.pre_roll.len() == self.xfade_frames * 2
+    }
+
+    // A's first retained packet may already have passed through DSP before the
+    // overlap is opened. Seed its raw prefix, marking those frames as emitted.
+    fn capture_chunk(&mut self, stereo: &mut Vec<f32>, clock: &SourceClock, sample_rate: u32, already_emitted: bool) -> Result<(), String> {
+        self.configure(sample_rate)?;
+        if let Some(last) = stereo.last_chunk::<2>() { self.last_source_frame = Some(*last); }
+        let first = if clock.decoded_source_sr == sample_rate {
+            ((clock.decoded_base_sec * f64::from(sample_rate)).round() as u64).saturating_add(clock.decoded_source_frames)
+        } else { (clock.seconds() * f64::from(sample_rate)).round() as u64 };
+        let frames = stereo.len() / 2;
+        let pre_start = self.start_frame.saturating_sub(self.xfade_frames as u64);
+        if self.start_frame >= self.xfade_frames as u64 && !self.has_pre_roll() {
+            let expected = pre_start + (self.pre_roll.len() / 2) as u64;
+            if first > expected {
+                return Err("AutoMix loop capture missed its source pre-roll".into());
+            }
+            let from = expected.saturating_sub(first).min(frames as u64) as usize;
+            let to = self.start_frame.saturating_sub(first).min(frames as u64) as usize;
+            self.pre_roll.extend_from_slice(&stereo[from * 2..to * 2]);
+        }
+        if self.slice.is_empty() && first > self.start_frame {
+            return Err("AutoMix loop capture started after its source window".into());
+        }
+        let prefix = self.start_frame.saturating_sub(first).min(frames as u64) as usize;
+        let end = self.end_frame.saturating_sub(first).min(frames as u64) as usize;
+        let count = end.saturating_sub(prefix) * 2;
+        if self.slice.len() + count > (self.end_frame - self.start_frame) as usize * 2
+            || self.slice.len() + count > self.sample_rate as usize * 8 * 2 {
+            return Err("AutoMix loop exceeds its bounded capture window".into());
+        }
+        self.slice.extend_from_slice(&stereo[prefix * 2..prefix * 2 + count]);
+        if end < frames { self.tail_suffix.extend_from_slice(&stereo[end * 2..]); }
+        let captured = self.slice.len() / 2;
+        if already_emitted {
+            self.emitted_frames = captured;
+            if captured > (self.end_frame - self.start_frame) as usize - self.xfade_frames {
+                return Err("AutoMix loop seam was already published".into());
+            }
+            return Ok(());
+        }
+        let safe = captured.saturating_sub(self.xfade_frames).max(self.emitted_frames);
+        let mut output = Vec::with_capacity(prefix * 2 + (safe - self.emitted_frames) * 2);
+        output.extend_from_slice(&stereo[..prefix * 2]);
+        output.extend_from_slice(&self.slice[self.emitted_frames * 2..safe * 2]);
+        self.emitted_frames = safe;
+        *stereo = output;
+        if first.saturating_add(frames as u64) >= self.end_frame { self.begin_replay(); }
+        Ok(())
+    }
+
+    fn begin_replay(&mut self) {
+        let captured = self.slice.len() / 2;
+        self.xfade_frames = self.xfade_frames.min(captured / 4);
+        self.replay_cursor = self.emitted_frames;
+        // Blend into the ORIGINAL pre-roll, then start the next pass at frame
+        // zero. Every full pass is exactly L source frames, including its seam.
+        // A truncated source still has the same bounded nominal supply budget.
+        let nominal = (self.end_frame - self.start_frame) as usize;
+        self.replay_frames_left = (nominal * (1 + usize::from(self.plan.repeat_count))).saturating_sub(self.emitted_frames);
+        self.replaying = true;
+    }
+
+    fn finish_source(&mut self, output: &mut Vec<f32>) {
+        if self.sample_rate > 0 && self.slice.len() / 2 >= self.sample_rate as usize / 2 {
+            self.begin_replay();
+        } else {
+            output.extend_from_slice(&self.slice[self.emitted_frames * 2..]);
+            self.emitted_frames = self.slice.len() / 2;
+            self.done = true;
+        }
+    }
+
+    fn replay_frame(&self, index: usize, wrap: bool) -> [f32; 2] {
+        let seam_start = self.slice.len() / 2 - self.xfade_frames;
+        let dry = [self.slice[index * 2], self.slice[index * 2 + 1]];
+        if !wrap || index < seam_start { return dry; }
+        let head = index - seam_start;
+        let next = if self.has_pre_roll() { &self.pre_roll } else { &self.slice };
+        // Exact endpoints preserve the natural neighbours at both joins.
+        if head == 0 { return dry; }
+        if head + 1 == self.xfade_frames { return [next[head * 2], next[head * 2 + 1]]; }
+        let phase = head as f32 / (self.xfade_frames - 1) as f32 * std::f32::consts::FRAC_PI_2;
+        let (b, a) = phase.sin_cos();
+        [dry[0] * a + next[head * 2] * b, dry[1] * a + next[head * 2 + 1] * b]
+    }
+
+    fn render_repeats(&mut self, output: &mut Vec<f32>, max_frames: usize) {
+        output.clear();
+        let frames = self.replay_frames_left.min(max_frames);
+        let slice_frames = self.slice.len() / 2;
+        for _ in 0..frames {
+            let index = self.replay_cursor;
+            // The final repeat exits dry into loop_end and its retained suffix.
+            output.extend(self.replay_frame(index, self.replay_frames_left > slice_frames - index));
+            self.replay_cursor += 1;
+            self.replay_frames_left -= 1;
+            if self.replay_cursor == slice_frames && self.replay_frames_left > 0 {
+                // Only a loop starting inside the first X frames lacks pre-roll.
+                self.replay_cursor = if self.has_pre_roll() { 0 } else { self.xfade_frames };
+            }
+        }
+        self.done = self.replay_frames_left == 0;
+    }
+
+    fn cancellation_tail(mut self) -> Vec<f32> {
+        let mut output = Vec::new();
+        if !self.replaying {
+            output.extend_from_slice(&self.slice[self.emitted_frames * 2..]);
+        } else if !self.done {
+            let frames = self.slice.len() / 2;
+            let remaining = frames - self.replay_cursor;
+            let wrapping = self.replay_frames_left > remaining;
+            if remaining <= self.xfade_frames && !wrapping {
+                output.extend_from_slice(&self.slice[self.replay_cursor * 2..]);
+            } else {
+                // Start at the exact continuation of the queued replay, even
+                // when cancellation lands inside an already blended wrap.
+                let mut cursor = self.replay_cursor;
+                for frame in 0..self.xfade_frames {
+                    let current = self.replay_frame(cursor, wrapping);
+                    let tail = (frames - self.xfade_frames + frame) * 2;
+                    let phase = frame as f32 / (self.xfade_frames - 1) as f32 * std::f32::consts::FRAC_PI_2;
+                    let (b, a) = phase.sin_cos();
+                    output.extend(if frame == 0 { current }
+                        else if frame + 1 == self.xfade_frames { [self.slice[tail], self.slice[tail + 1]] }
+                        else { [current[0] * a + self.slice[tail] * b, current[1] * a + self.slice[tail + 1] * b] });
+                    cursor += 1;
+                    if cursor == frames { cursor = if self.has_pre_roll() { 0 } else { self.xfade_frames }; }
+                }
+            }
+        }
+        output.append(&mut self.tail_suffix);
+        output
+    }
+
+    fn append_eof_guard(&mut self, output: &mut Vec<f32>) {
+        if self.eof_guard_emitted { return; }
+        self.eof_guard_emitted = true;
+        // Finite EOF allowance for block-tempo/scaler rounding, after the dry
+        // final repeat and the original suffix; it never adds another wrap.
+        let last = self.last_source_frame.as_ref().or_else(|| self.slice.last_chunk::<2>());
+        if let Some(last) = last {
+            let frames = if self.tempo_guard { (self.sample_rate as usize / 50).max(256) + 1 } else { 1 };
+            for _ in 0..frames { output.extend_from_slice(last); }
+        }
+    }
+}
+
 struct MixBlock {
     a: ClockedPcm,
     b: ClockedPcm,
     out: Vec<f32>,
     b_out: Vec<f32>,
     b_position_sec: f64,
+}
+
+fn quantized_loop_mix_frames(plan: &AutoMixPlan, source_sr: u32, out_sr: u32) -> u64 {
+    let requested = (plan.mix_duration_sec * f64::from(out_sr)).round().max(2.0) as u64;
+    let Some(ext) = plan.a_loop_extension else { return requested; };
+    let source_sr = source_sr.max(1);
+    let out_sr = out_sr.max(1);
+    let frame_at = |sec: f64| (sec * f64::from(source_sr)).round() as u64;
+    let loop_frames = frame_at(ext.loop_end_sec).saturating_sub(frame_at(ext.loop_start_sec));
+    let available = frame_at(plan.a_mix_end_sec).saturating_sub(frame_at(plan.a_mix_start_sec))
+        + loop_frames * u64::from(ext.repeat_count);
+    if (plan.a_end_tempo_ratio - 1.0).abs() < 1e-9 {
+        // Integer rational conversion cannot round the output one frame beyond
+        // the quantized source budget (including 44.1 -> 48 kHz).
+        return requested.min((u128::from(available) * u128::from(out_sr) / u128::from(source_sr)) as u64).max(2);
+    }
+    let fits = |total: u64| {
+        let handoff = (total as f64 * plan.handoff_ratio).round().clamp(1.0, total.saturating_sub(1).max(1) as f64) as u64;
+        let mut rendered = 0;
+        let mut source = 0.0;
+        while rendered < total {
+            let boundary = if rendered < handoff { handoff } else { total };
+            let block = ((out_sr as usize / 50).max(256) as u64).min(boundary - rendered);
+            source += block as f64 * f64::from(source_sr) / f64::from(out_sr)
+                * plan.deck_a_tempo_at(rendered as f64 / total as f64);
+            rendered += block;
+        }
+        source.ceil() <= available as f64
+    };
+    // Match prepare_block's actual piecewise tempo, including its handoff
+    // split, rather than rounding the continuous planner duration upward.
+    let (mut low, mut high) = (2, requested);
+    while low < high {
+        let middle = low + (high - low + 1) / 2;
+        if fits(middle) { low = middle; } else { high = middle - 1; }
+    }
+    low
 }
 
 struct DualDeckMix {
@@ -3543,6 +3851,7 @@ struct DualDeckMix {
     deck_b_io: DeckIoCancel,
     deck_b_pipeline: DspPipeline,
     deck_a_q: ClockedPcm,
+    a_loop_extender: Option<DeckALoopExtender>,
     deck_b_q: ClockedPcm,
     b_clock: SourceClock,
     b_eof: bool,
@@ -3587,6 +3896,7 @@ impl DualDeckMix {
         spec: &StagedNextSpec,
         mut plan: AutoMixPlan,
         out_sr: u32,
+        a_sample_rate: u32,
         cancel: &AtomicBool,
     ) -> Result<Self, String> {
         if cancel.load(Ordering::Acquire) { return Err("load canceled".into()); }
@@ -3602,33 +3912,48 @@ impl DualDeckMix {
             cue.position_sec
         } else { 0.0 };
         plan.b_start_sec = effective_b_start_sec;
+        let config = *engine.shared.rg_config.lock();
+        let rg_a = config.gain(a_replay_gain.as_ref());
+        let rg_b = config.gain(b_replay_gain.as_ref());
+        update_plan_replay_gain(&mut plan, rg_a, rg_b);
+        refresh_plan_arrangement(
+            &mut plan, spec.a_analysis.as_ref(), spec.b_analysis.as_ref(), &spec.meta.b_vocal_spans,
+            PlanContext {
+                a_replay_gain_db: 20.0 * rg_a.max(1e-6).log10(),
+                b_replay_gain_db: 20.0 * rg_b.max(1e-6).log10(),
+                ..automix_plan_context(engine, spec)
+            },
+        );
+        // Finalize the actual cue/arrangement before warming any pitched PCM.
         let mut deck_b_pipeline = DspPipeline::new(next.in_sr, out_sr);
         deck_b_pipeline.sync_params(engine);
         deck_b_pipeline.set_tempo_override(plan.deck_b_tempo_at(0.0));
+        deck_b_pipeline.set_pitch_override_semitones(plan.deck_b_pitch_semitones_at(0.0));
         let mut b_clock = SourceClock::new(effective_b_start_sec, next.in_sr);
         b_clock.record(next.first_pcm.len(), next.in_sr);
         let mut deck_b_q = ClockedPcm::default();
         deck_b_q.extend(deck_b_pipeline.process_chunk(&mut next.first_pcm), deck_b_pipeline.tempo_override as f32);
         if next.first_eof { deck_b_q.extend(deck_b_pipeline.flush_tail(), deck_b_pipeline.tempo_override as f32); }
-        let config = *engine.shared.rg_config.lock();
-        let rg_a = config.gain(a_replay_gain.as_ref());
-        let rg_b = config.gain(b_replay_gain.as_ref());
-        update_plan_replay_gain(&mut plan, rg_a, rg_b);
-        let total_frames = (plan.mix_duration_sec * out_sr as f64).round().max(2.0) as u64;
+        let total_frames = quantized_loop_mix_frames(&plan, a_sample_rate, out_sr);
+        if plan.a_loop_extension.is_some() { plan.mix_duration_sec = total_frames as f64 / f64::from(out_sr.max(1)); }
         let handoff_frame = (total_frames as f64 * plan.handoff_ratio).round().clamp(1.0, total_frames.saturating_sub(1).max(1) as f64) as u64;
         // Keep the common A gain in the realtime envelope, never baked into the
         // two-second PCM queue. Only B's relative gain belongs in the deck mixer.
         let mixer = AutoMixTransitionMixer::new(out_sr, plan.clone(), 1.0, 1.0);
         let b_mixer = AutoMixTransitionMixer::new(out_sr, plan.clone(), 1.0, 1.0);
         eprintln!(
-            "[lx-audio] AutoMix exec from_epoch={} to_epoch={} style={} strategy={} a_start={:.3} a_end={:.3} b_start={:.3} exec_dur_sec={:.3} handoff={:.3} level_db={:.2} post_glide_sec={:.3}",
+            "[lx-audio] AutoMix exec from_epoch={} to_epoch={} style={} strategy={} profile={} a_start={:.3} a_end={:.3} b_start={:.3} exec_dur_sec={:.3} handoff={:.3} level_db={:.2} b_low_trim_db={:.2} duck_db={:.2} b_space={:.2} post_glide_sec={:.3} pitch_st={:.2} loop_rep={} beat_roll={}",
             spec.for_epoch, spec.next_epoch, engine.automix_config.lock().style.as_str(), plan.strategy.as_str(),
-            plan.a_mix_start_sec, plan.a_mix_end_sec, plan.b_start_sec, total_frames as f64 / out_sr.max(1) as f64,
-            handoff_frame as f64 / total_frames as f64, plan.b_level_match_db, plan.b_post_glide_sec,
+            plan.handoff_profile.as_str(), plan.a_mix_start_sec, plan.a_mix_end_sec, plan.b_start_sec,
+            total_frames as f64 / out_sr.max(1) as f64, handoff_frame as f64 / total_frames as f64,
+            plan.b_level_match_db, plan.b_low_trim_db, plan.a_vocal_duck_db, plan.b_spatial_entry,
+            plan.b_post_glide_sec, plan.b_pitch_shift_semitones,
+            plan.a_loop_extension.map_or(0, |ext| ext.repeat_count), plan.a_beat_roll.is_some(),
         );
+        let a_loop_extender = plan.a_loop_extension.and_then(DeckALoopExtender::new);
         Ok(Self {
             spec: spec.clone(), plan, deck_b: next.decoder, deck_b_io, deck_b_pipeline,
-            deck_a_q: ClockedPcm::default(), deck_b_q, b_clock, b_eof: next.first_eof,
+            deck_a_q: ClockedPcm::default(), a_loop_extender, deck_b_q, b_clock, b_eof: next.first_eof,
             b_duration_ms: next.duration_ms, a_replay_gain, b_replay_gain,
             effective_b_start_sec, b_consumed_sec: 0.0,
             mixer, b_mixer, b_relative_gain: rg_b / rg_a.max(1e-6), total_frames, handoff_frame, rendered_frames: 0,
@@ -3637,9 +3962,21 @@ impl DualDeckMix {
     }
 
     fn restore_pending(&mut self) {
+        self.deck_b_pipeline.set_pitch_override_semitones(0.0);
         if let Some(block) = self.pending.take() {
             self.deck_a_q.prepend(block.a);
             self.deck_b_q.prepend(block.b);
+        }
+    }
+
+    fn restore_a_loop_tail(&mut self, pipeline: &mut DspPipeline) {
+        if let Some(ext) = self.a_loop_extender.take() {
+            // The replay cursor follows queued raw input even after a full
+            // wrap; emitted_frames only describes the original capture pass.
+            let mut tail = ext.cancellation_tail();
+            if !tail.is_empty() {
+                self.deck_a_q.extend(pipeline.process_chunk(&mut tail), pipeline.tempo_override as f32);
+            }
         }
     }
 
@@ -3659,11 +3996,14 @@ impl DualDeckMix {
         self.deck_b_pipeline.sync_params(engine);
         let p = self.rendered_frames as f64 / self.total_frames as f64;
         pipeline.set_tempo_override(self.plan.deck_a_tempo_at(p));
+        pipeline.set_pitch_override_semitones(0.0);
         self.deck_b_pipeline.set_tempo_override(self.plan.deck_b_tempo_at(p));
+        self.deck_b_pipeline.set_pitch_override_semitones(self.plan.deck_b_pitch_semitones_at(p));
+        if let Some(ext) = self.a_loop_extender.as_mut() { ext.tempo_guard = self.plan.a_end_tempo_ratio < 1.0 - 1e-6; }
         let next_boundary = if self.rendered_frames < self.handoff_frame { self.handoff_frame } else { self.total_frames };
         let frames = ((pipeline.out_sr as usize / 50).max(256) as u64).min(next_boundary - self.rendered_frames) as usize;
-        fill_deck_queue(engine, active, pipeline, &mut self.deck_a_q, a_clock, a_eof, frames * 2, &a_io.flag)?;
-        fill_deck_queue(engine, &mut self.deck_b, &mut self.deck_b_pipeline, &mut self.deck_b_q, &mut self.b_clock, &mut self.b_eof, frames * 2, &self.deck_b_io.flag)?;
+        fill_deck_queue(engine, active, pipeline, &mut self.deck_a_q, a_clock, a_eof, frames * 2, &a_io.flag, self.a_loop_extender.as_mut())?;
+        fill_deck_queue(engine, &mut self.deck_b, &mut self.deck_b_pipeline, &mut self.deck_b_q, &mut self.b_clock, &mut self.b_eof, frames * 2, &self.deck_b_io.flag, None)?;
         if self.deck_a_q.len() < frames * 2 || self.deck_b_q.len() < frames * 2 {
             return Err("AutoMix source ended before its validated window".into());
         }
@@ -3672,6 +4012,18 @@ impl DualDeckMix {
         let a_mix: Vec<_> = a.samples.iter().copied().collect();
         let mut b_mix: Vec<_> = b.samples.iter().copied().collect();
         for sample in &mut b_mix { *sample *= self.b_relative_gain; }
+        // The rollback calibration follows live RG edits. Retain the original
+        // broadband match here: its change is already applied by b_corrections.
+        let trim = {
+            let shadow = engine.shared.mix_rollback.lock();
+            shadow.as_ref()
+                .filter(|shadow| shadow.from_epoch == self.spec.for_epoch && shadow.to_epoch == self.spec.next_epoch)
+                .and_then(|shadow| shadow.replay_gain.as_ref())
+                .map_or(self.plan.b_low_trim_db, |rg| rg.plan.b_low_trim_db)
+        };
+        self.plan.b_low_trim_db = trim;
+        self.mixer.set_b_low_trim_db(trim);
+        self.b_mixer.set_b_low_trim_db(trim);
         self.mixer.set_replay_gains(1.0, 1.0, self.plan.b_level_match_linear());
         self.b_mixer.set_replay_gains(1.0, 1.0, self.plan.b_level_match_linear());
         let mut out = vec![0.0; frames * 2];
@@ -3788,6 +4140,7 @@ impl DualDeckMix {
         }
         let end_rate = if PostMixGlide::required(&self.plan) { self.plan.b_end_tempo_ratio as f32 } else { 1.0 };
         if end_frame == self.total_frames {
+            self.deck_b_pipeline.set_pitch_override_semitones(0.0);
             shared.enqueue_boundary_at(&mut boundaries, tail + frames, BoundaryKind::AutoMixEnd {
                 epoch: self.spec.next_epoch,
                 level_match_linear: self.plan.b_level_match_linear(),
@@ -3904,17 +4257,48 @@ fn fill_deck_queue(
     eof: &mut bool,
     needed: usize,
     cancel: &AtomicBool,
+    mut loop_extender: Option<&mut DeckALoopExtender>,
 ) -> Result<(), String> {
     let mut stereo = Vec::new();
     while queue.len() < needed && !*eof {
         if cancel.load(Ordering::Acquire) || engine.shared.seeking.load(Ordering::Acquire) { return Err("mix interrupted".into()); }
+        if let Some(ext) = loop_extender.as_deref_mut().filter(|ext| ext.replaying && !ext.done) {
+            ext.render_repeats(&mut stereo, (ext.sample_rate as usize / 50).max(256));
+            queue.extend(pipeline.process_chunk(&mut stereo), pipeline.tempo_override as f32);
+            continue;
+        }
+        if let Some(ext) = loop_extender.as_deref_mut().filter(|ext| ext.done && !ext.tail_suffix.is_empty()) {
+            stereo = std::mem::take(&mut ext.tail_suffix);
+            queue.extend(pipeline.process_chunk(&mut stereo), pipeline.tempo_override as f32);
+            continue;
+        }
         match decoder.next_stereo_chunk(&mut stereo, cancel) {
             DecoderRead::Samples { sample_rate, .. } => {
-                clock.record(stereo.len(), sample_rate);
+                let raw_samples = stereo.len();
                 pipeline.handle_input_sample_rate(sample_rate, engine);
+                if let Some(ext) = loop_extender.as_deref_mut() {
+                    if ext.done {
+                        if let Some(last) = stereo.last_chunk::<2>() { ext.last_source_frame = Some(*last); }
+                    } else {
+                        ext.capture_chunk(&mut stereo, clock, sample_rate, false)?;
+                    }
+                }
+                clock.record(raw_samples, sample_rate);
                 queue.extend(pipeline.process_chunk(&mut stereo), pipeline.tempo_override as f32);
             }
-            DecoderRead::Eof => { *eof = true; queue.extend(pipeline.flush_tail(), pipeline.tempo_override as f32); }
+            DecoderRead::Eof => {
+                stereo.clear();
+                if let Some(ext) = loop_extender.as_deref_mut() {
+                    if !ext.done {
+                        ext.finish_source(&mut stereo);
+                        if ext.replaying { continue; }
+                    }
+                    ext.append_eof_guard(&mut stereo);
+                    queue.extend(pipeline.process_chunk(&mut stereo), pipeline.tempo_override as f32);
+                }
+                *eof = true;
+                queue.extend(pipeline.flush_tail(), pipeline.tempo_override as f32);
+            }
             DecoderRead::Interrupted => return Err("mix interrupted".into()),
             DecoderRead::Fatal(message) => return Err(message),
         }
@@ -4024,6 +4408,7 @@ fn run_track_session(
     let mut previous_track: Option<PreviousTrack> = None;
     let mut pending_pcm = ClockedPcm::default();
     let mut mix_entry_pcm: Vec<f32> = Vec::new();
+    let mut mix_entry_loop: Option<DeckALoopExtender> = None;
     let mut pending_cmd = None;
     let mut startup = true;
 
@@ -4067,6 +4452,7 @@ fn run_track_session(
                 previous_track = None;
             } else if owner == mix.spec.for_epoch {
                 mix.deck_a_q.finish_tempo(&mut pipeline);
+                mix.restore_a_loop_tail(&mut pipeline);
                 pending_pcm.append(mix.deck_a_q);
             } else {
                 return drain_latest_control(rx);
@@ -4148,6 +4534,7 @@ fn run_track_session(
                     staged_next = None;
                     analysis_rx = None;
                     mix_entry_pcm.clear();
+                    mix_entry_loop = None;
                     if let Some(clock) = apply_active_seek(engine, rx, epoch, &active_io.flag, &mut active, sec, &mut pipeline, &mut stereo_buf, &mut decode_done) {
                         source_clock = clock;
                         pending_pcm = ClockedPcm::default();
@@ -4170,7 +4557,7 @@ fn run_track_session(
                     staged_next = Some(spec);
                 }
                 DecodeCmd::UpdateNextVocalSpans { next_epoch, b_vocal_spans } => {
-                    let earliest_sec = first_unpublished_a_sec(source_clock.seconds(), (mix_entry_pcm.len() + pending_pcm.len()) / 2, pipeline.out_sr);
+                    let earliest_sec = first_unpublished_a_sec(source_clock.seconds() - pipeline.buffered_source_sec(), (mix_entry_pcm.len() + pending_pcm.len()) / 2, pipeline.out_sr);
                     revise_staged_next_vocals(engine, &mut staged_next, next_epoch, b_vocal_spans, earliest_sec,
                         overlap.is_none() && previous_track.is_none());
                 }
@@ -4183,6 +4570,7 @@ fn run_track_session(
                     if !mix_entry_pcm.is_empty() {
                         pending_pcm.extend(std::mem::take(&mut mix_entry_pcm), 1.0);
                     }
+                    mix_entry_loop = None;
                     staged_next = None;
                     analysis_rx = None;
                     engine.shared.set_decoder_eof(epoch, decode_done && pending_pcm.is_empty());
@@ -4197,7 +4585,7 @@ fn run_track_session(
                     let _boundaries = engine.shared.boundary_queue.lock();
                     if let Some(spec) = staged_next.as_mut().filter(|spec| spec.for_epoch == result.for_epoch && spec.next_epoch == result.next_epoch
                         && engine.shared.next_preload_epoch.load(Ordering::Acquire) == result.next_epoch) {
-                        let earliest_sec = first_unpublished_a_sec(source_clock.seconds(), (mix_entry_pcm.len() + pending_pcm.len()) / 2, pipeline.out_sr);
+                        let earliest_sec = first_unpublished_a_sec(source_clock.seconds() - pipeline.buffered_source_sec(), (mix_entry_pcm.len() + pending_pcm.len()) / 2, pipeline.out_sr);
                         apply_staged_analysis(engine, spec, result, earliest_sec);
                     }
                     analysis_rx = None;
@@ -4251,8 +4639,9 @@ fn run_track_session(
         }
 
         if !mix_entry_pcm.is_empty() && (startup || decode_done || previous_track.is_some() || overlap.is_some()
-            || !staged_next.as_ref().and_then(|spec| spec.plan.as_ref()).is_some_and(|plan| source_clock.seconds() >= plan.a_mix_start_sec)) {
+            || !staged_next.as_ref().and_then(|spec| spec.plan.as_ref()).is_some_and(|plan| source_clock.seconds() - pipeline.buffered_source_sec() >= plan.a_mix_start_sec)) {
             pending_pcm.extend(std::mem::take(&mut mix_entry_pcm), 1.0);
+            mix_entry_loop = None;
             continue;
         }
 
@@ -4275,10 +4664,10 @@ fn run_track_session(
         }
 
         if !startup && !decode_done && previous_track.is_none() && overlap.is_none()
-            && staged_next.as_ref().and_then(|spec| spec.plan.as_ref()).is_some_and(|plan| source_clock.seconds() >= plan.a_mix_start_sec) {
+            && staged_next.as_ref().and_then(|spec| spec.plan.as_ref()).is_some_and(|plan| source_clock.seconds() - pipeline.buffered_source_sec() >= plan.a_mix_start_sec) {
             let mut spec = staged_next.take().unwrap();
             let plan = spec.plan.as_ref().unwrap().clone();
-            let adjusted = match staged_mix_window(engine, &spec, source_clock.seconds(), mix_entry_pcm.len() / 2, pipeline.out_sr) {
+            let adjusted = match staged_mix_window(engine, &spec, source_clock.seconds() - pipeline.buffered_source_sec(), mix_entry_pcm.len() / 2, pipeline.out_sr, mix_entry_loop.as_ref()) {
                 StagedMixWindow::Start(adjusted) => Some(adjusted),
                 StagedMixWindow::Wait(replan) => {
                     set_staged_plan(engine, &mut spec, Some(replan));
@@ -4303,9 +4692,12 @@ fn run_track_session(
                     );
                 }
                 PostMixTailState::clear(&mut post_tail);
-                match DualDeckMix::open(engine, &spec, adjusted, pipeline.out_sr, &cancel) {
+                match DualDeckMix::open(engine, &spec, adjusted, pipeline.out_sr, pipeline.in_sr, &cancel) {
                     Ok(mut mix) => {
                         PostMixGlide::clear(&mut post_glide, &mut pipeline);
+                        if let Some(seed) = mix_entry_loop.take().filter(|seed| Some(seed.plan) == mix.plan.a_loop_extension) {
+                            mix.a_loop_extender = Some(seed);
+                        }
                         if !mix_entry_pcm.is_empty() {
                             mix.deck_a_q.extend(std::mem::take(&mut mix_entry_pcm), 1.0);
                         }
@@ -4321,6 +4713,7 @@ fn run_track_session(
             if !mix_entry_pcm.is_empty() {
                 pending_pcm.extend(std::mem::take(&mut mix_entry_pcm), 1.0);
             }
+            mix_entry_loop = None;
             // Preserve the successor after both late analysis and cue failure.
             spec.plan = None;
             staged_next = Some(spec);
@@ -4343,6 +4736,10 @@ fn run_track_session(
             if !mix.publish_block(engine, &cancel) { continue; }
             if mix.rendered_frames == mix.total_frames {
                 let mut mix = overlap.take().unwrap();
+                // A may still be audible while the completed overlap is queued.
+                // Preserve its exit/suffix in PreviousTrack for a later rollback.
+                mix.restore_a_loop_tail(&mut pipeline);
+                mix.deck_b_pipeline.set_pitch_override_semitones(0.0);
                 post_tail = mix.take_post_tail(engine);
                 post_glide = PostMixGlide::start(&mix.plan, &mut mix.deck_b_pipeline);
                 if post_glide.is_none() {
@@ -4437,9 +4834,26 @@ fn run_track_session(
         }
         match active.next_stereo_chunk(&mut stereo_buf, &active_io.flag) {
             DecoderRead::Samples { sample_rate, .. } => {
+                pipeline.set_pitch_override_semitones(0.0);
+                let raw_clock = source_clock;
                 let prev_sec = source_clock.seconds();
                 source_clock.record(stereo_buf.len(), sample_rate);
                 pipeline.handle_input_sample_rate(sample_rate, engine);
+                let pcm_start_sec = prev_sec - pipeline.buffered_source_sec();
+                if !startup && previous_track.is_none() && overlap.is_none() {
+                    if let Some(plan) = staged_next.as_ref().and_then(|spec| spec.plan.as_ref()) {
+                        if mix_entry_loop.as_ref().map(|capture| capture.plan) != plan.a_loop_extension {
+                            mix_entry_loop = plan.a_loop_extension.and_then(DeckALoopExtender::new);
+                        }
+                        // Capture before crossing mix_start: when mix_start ==
+                        // loop_start the previous packet may contain the pre-roll.
+                        if let Some(capture) = mix_entry_loop.as_mut() {
+                            if capture.capture_chunk(&mut stereo_buf, &raw_clock, sample_rate, true).is_err() {
+                                mix_entry_loop = None;
+                            }
+                        }
+                    }
+                }
                 let pcm_rate = pipeline.tempo_override as f32;
                 let was_gliding = post_glide.is_some();
                 let mut pcm = pipeline.process_chunk(&mut stereo_buf);
@@ -4452,8 +4866,9 @@ fn run_track_session(
                 }
                 if !startup && previous_track.is_none() && overlap.is_none() {
                     if let Some(plan) = staged_next.as_ref().and_then(|spec| spec.plan.as_ref()) {
-                        if prev_sec < plan.a_mix_start_sec && source_clock.seconds() >= plan.a_mix_start_sec {
-                            let split_frames = ((plan.a_mix_start_sec - prev_sec) * pipeline.out_sr as f64)
+                        if pcm_start_sec <= plan.a_mix_start_sec
+                            && pcm_start_sec + (pcm.len() / 2) as f64 / f64::from(pipeline.out_sr) >= plan.a_mix_start_sec {
+                            let split_frames = ((plan.a_mix_start_sec - pcm_start_sec) * pipeline.out_sr as f64)
                                 .round()
                                 .clamp(0.0, (pcm.len() / 2) as f64) as usize;
                             let split_samples = split_frames * 2;
@@ -5117,6 +5532,13 @@ mod tests {
             downbeat_phase: 0, chroma: [0.0; 12], camelot_key: None,
             energy_curve_10hz: vec![0.5; 320],
             energy_curve_db_10hz: Vec::new(),
+            bar_chromas: Vec::new(),
+            drum_activity_10hz: Vec::new(),
+            bass_activity_10hz: Vec::new(),
+            vocal_activity_10hz: Vec::new(),
+            low_band_rms_db: -70.0,
+            phrase_boundaries_sec: Vec::new(),
+            loop_units: Vec::new(),
         }
     }
 
@@ -5137,6 +5559,120 @@ mod tests {
         spec
     }
 
+    fn arrangement_fixture(engine: &AudioEngine) -> StagedNextSpec {
+        let mut spec = staged_analysis_fixture(engine, 120.0, 120.0);
+        for analysis in [spec.a_analysis.as_mut().unwrap(), spec.b_analysis.as_mut().unwrap()] {
+            analysis.bass_activity_10hz = vec![0.9; 320];
+            analysis.drum_activity_10hz = vec![0.9; 320];
+            analysis.low_band_rms_db = -24.0;
+        }
+        spec.b_analysis.as_mut().unwrap().beats_sec = vec![6.0, 7.0];
+        spec.meta.b_vocal_spans = vec![(6.0, 8.0)];
+        let mut plan = AutoMixPlan {
+            strategy: TransitionStrategy::BeatmatchBassSwap,
+            a_mix_start_sec: 40.0, a_mix_end_sec: 50.0, mix_duration_sec: 10.0,
+            b_start_sec: 2.0, handoff_ratio: 0.5,
+            level_match_source_db: Some(0.0), level_match_b_peak: Some(0.7),
+            ..AutoMixPlan::gapless(50.0)
+        };
+        refresh_plan_arrangement(&mut plan, spec.a_analysis.as_ref(), spec.b_analysis.as_ref(), &spec.meta.b_vocal_spans, automix_plan_context(engine, &spec));
+        spec.plan = Some(plan);
+        spec
+    }
+
+    #[test]
+    fn late_window_refresh_reprojects_vocals_bass_swap_and_low_trim_before_start() {
+        let fixture = TestEngine::new();
+        let engine = &fixture.engine;
+        let mut spec = arrangement_fixture(engine);
+        engine.shared.set_track_replay_gain(spec.for_epoch, Some(ReplayGainInfo { track_gain_db: Some(-14.0), ..Default::default() }));
+        engine.set_replay_gain("track".into(), 0.0, false);
+        update_plan_replay_gain(spec.plan.as_mut().unwrap(), 10.0_f32.powf(-14.0 / 20.0), 1.0);
+        let StagedMixWindow::Start(plan) = staged_mix_window(engine, &spec, 43.0, 0, 8000, None) else {
+            panic!("a seven-second retained window must start after re-arrangement");
+        };
+        assert_eq!(plan.a_mix_start_sec, 43.0);
+        assert_eq!(plan.mix_duration_sec, 7.0);
+        assert!((plan.a_vocal_duck_spans[0].0 - 3.92 / 7.0).abs() < 1e-6);
+        assert!((plan.a_vocal_duck_spans[0].1 - 6.16 / 7.0).abs() < 1e-6);
+        assert!((plan.bass_swap_center - 4.0 / 7.0).abs() < 1e-6);
+        assert!((plan.b_low_trim_db + 4.875).abs() < 1e-6);
+    }
+
+    #[test]
+    fn actual_b_cue_refreshes_arrangement_and_live_low_trim_in_both_mixers() {
+        const SR: u32 = 8000;
+        let fixture = TestEngine::new();
+        let engine = &fixture.engine;
+        engine.shared.out_sample_rate.store(SR, Ordering::Release);
+        engine.allocate_ring_buffer(SR);
+        std::fs::create_dir_all(&fixture.cache_dir).unwrap();
+        let b_path = fixture.cache_dir.join("arrangement-cue-b.wav");
+        write_automix_wav(&b_path, 120.0, 0.0);
+        let mut spec = arrangement_fixture(engine);
+        spec.src = b_path.to_string_lossy().into_owned();
+        engine.shared.set_track_replay_gain(spec.for_epoch, Some(ReplayGainInfo { track_gain_db: Some(-14.0), ..Default::default() }));
+        engine.set_replay_gain("track".into(), 0.0, false);
+        let mut plan = spec.plan.take().unwrap();
+        plan.a_mix_start_sec = 43.0;
+        plan.mix_duration_sec = 7.0;
+        let requested_cue = 2.000_08;
+        plan.b_start_sec = requested_cue;
+        let cancel = AtomicBool::new(false);
+        let mut mix = DualDeckMix::open(engine, &spec, plan, SR, SR, &cancel).unwrap();
+        let cue = mix.effective_b_start_sec;
+        assert!((cue - requested_cue).abs() > 1e-6, "the WAV cue must land on an actual sample");
+        assert_eq!(mix.plan.b_start_sec, cue);
+        assert!((f64::from(mix.plan.a_vocal_duck_spans[0].0) - (6.0 - cue - 0.08) / 7.0).abs() < 1e-7);
+        assert!((f64::from(mix.plan.a_vocal_duck_spans[0].1) - (8.0 - cue + 0.16) / 7.0).abs() < 1e-7);
+        assert!((mix.plan.bass_swap_center - (6.0 - cue) / 7.0).abs() < 1e-6);
+        assert_eq!(mix.plan.b_level_match_db, -6.0);
+        assert!((mix.plan.b_low_trim_db + 4.875).abs() < 1e-6);
+
+        // Warm reference mixers with exactly the same B-only block. A silent
+        // deck makes equality of the full mix and rollback B path observable.
+        let mut refreshed = AutoMixTransitionMixer::new(SR, mix.plan.clone(), 1.0, 1.0);
+        let mut stale = AutoMixTransitionMixer::new(SR, mix.plan.clone(), 1.0, 1.0);
+        mix.deck_a_q.extend(vec![0.0; 2048], 1.0);
+        mix.deck_b_q = ClockedPcm::default();
+        mix.deck_b_q.extend(vec![0.1; 2048], 1.0);
+        let mut active = test_seek_decoder();
+        let mut pipeline = DspPipeline::new(SR, SR);
+        let mut clock = SourceClock::new(43.0, SR);
+        let mut eof = false;
+        let a_io = DeckIoCancel::new(spec.for_epoch);
+        mix.prepare_block(engine, &mut active, &mut pipeline, &mut clock, &mut eof, &a_io).unwrap();
+        let samples = mix.pending.as_ref().unwrap().b_out.len();
+        let b_input = vec![0.1 * mix.b_relative_gain; samples];
+        let mut expected = vec![0.0; samples];
+        let mut old_trim = vec![0.0; samples];
+        for reference in [&mut refreshed, &mut stale] {
+            reference.set_replay_gains(1.0, 1.0, mix.plan.b_level_match_linear());
+            reference.mix_interleaved(&[], &b_input, &mut expected, 0.0, 1.0 / mix.total_frames as f64);
+        }
+        assert!(mix.publish_block(engine, &cancel));
+        engine.set_replay_gain("off".into(), 0.0, false);
+        assert_eq!(engine.shared.mix_rollback.lock().as_ref().unwrap().replay_gain.as_ref().unwrap().plan.b_low_trim_db, 0.0);
+        // Resume after bass_swap_center (~0.571) so B owns the bass and calibration is audible.
+        mix.rendered_frames = (mix.total_frames * 65) / 100;
+        let p = mix.rendered_frames as f64 / mix.total_frames as f64;
+        refreshed.set_b_low_trim_db(0.0);
+        refreshed.mix_interleaved(&[], &b_input, &mut expected, p, 1.0 / mix.total_frames as f64);
+        stale.mix_interleaved(&[], &b_input, &mut old_trim, p, 1.0 / mix.total_frames as f64);
+        mix.prepare_block(engine, &mut active, &mut pipeline, &mut clock, &mut eof, &a_io).unwrap();
+        assert_eq!(mix.plan.b_low_trim_db, 0.0);
+        assert_eq!(mix.plan.b_level_match_db, -6.0, "live residual gain is already handled by the rollback correction");
+        let block = mix.pending.as_ref().unwrap();
+        assert!(block.out.iter().zip(&block.b_out).all(|(full, b)| (full - b).abs() < 1e-6));
+        assert!(block.b_out.iter().zip(&expected).all(|(actual, expected)| (actual - expected).abs() < 1e-6));
+        assert!(expected.iter().zip(&old_trim).any(|(new, old)| (new - old).abs() > 1e-4));
+
+        engine.shared.loading.store(false, Ordering::Release);
+        engine.shared.playing.store(true, Ordering::Release);
+        let mut render = StereoRenderState::new(SR);
+        render_and_collect_delayed_pcm(&mut render, &mut vec![0.0; samples], &engine.shared, &engine.event_tx);
+    }
+
     #[test]
     fn automix_late_analysis_replans_later_window_or_falls_back_to_gapless() {
         let fixture = TestEngine::new();
@@ -5151,7 +5687,7 @@ mod tests {
         // obsolete window has only two seconds; a fresh structural window fits.
         let earliest = first_unpublished_a_sec(28.5, 4000, 8000);
         assert_eq!(earliest, 28.0);
-        match staged_mix_window(engine, &spec, 28.5, 4000, 8000) {
+        match staged_mix_window(engine, &spec, 28.5, 4000, 8000, None) {
             StagedMixWindow::Wait(plan) => {
                 assert!(plan.a_mix_start_sec > 28.55, "{plan:?}");
                 assert!(plan.mix_duration_sec >= 4.0, "{plan:?}");
@@ -5168,7 +5704,7 @@ mod tests {
         // Six seconds still exceeds four, but is below 70%: it must be a fresh
         // planner result (possibly Gapless), never the old ten-second plan cut to six.
         let expected = replan_staged_next(engine, &spec, 44.0);
-        match staged_mix_window(engine, &spec, 44.0, 0, 8000) {
+        match staged_mix_window(engine, &spec, 44.0, 0, 8000, None) {
             StagedMixWindow::Start(plan) | StagedMixWindow::Wait(plan) => assert_eq!(plan, expected),
             StagedMixWindow::Gapless(reason) => {
                 assert_eq!(reason, "late_replan_gapless");
@@ -5176,12 +5712,12 @@ mod tests {
             }
         }
         for decoded in [47.0, 49.0, 51.0] {
-            assert!(matches!(staged_mix_window(engine, &spec, decoded, 0, 8000), StagedMixWindow::Gapless("late_replan_gapless")));
+            assert!(matches!(staged_mix_window(engine, &spec, decoded, 0, 8000, None), StagedMixWindow::Gapless("late_replan_gapless")));
         }
         spec.a_analysis = None;
-        assert!(matches!(staged_mix_window(engine, &spec, 44.0, 0, 8000), StagedMixWindow::Gapless("late_replan_gapless")));
+        assert!(matches!(staged_mix_window(engine, &spec, 44.0, 0, 8000, None), StagedMixWindow::Gapless("late_replan_gapless")));
         // Ordinary small lateness still uses the cheap source-time-safe trim.
-        assert!(matches!(staged_mix_window(engine, &spec, 42.0, 0, 8000), StagedMixWindow::Start(plan)
+        assert!(matches!(staged_mix_window(engine, &spec, 42.0, 0, 8000, None), StagedMixWindow::Start(plan)
             if plan.a_mix_start_sec == 42.0 && plan.mix_duration_sec >= 7.0));
     }
 
@@ -5494,7 +6030,7 @@ mod tests {
                     mixer, b_mixer: AutoMixTransitionMixer::new(SR, plan.clone(), 1.0, 1.0),
                     b_relative_gain: b_rg / A_RG, plan: plan.clone(),
                     deck_b: test_seek_decoder(), deck_b_io: DeckIoCancel::new(to_epoch),
-                    deck_b_pipeline: DspPipeline::new(SR, SR), deck_a_q: ClockedPcm::default(), deck_b_q: ClockedPcm::default(),
+                    deck_b_pipeline: DspPipeline::new(SR, SR), deck_a_q: ClockedPcm::default(), a_loop_extender: None, deck_b_q: ClockedPcm::default(),
                     b_clock: SourceClock::new(2.0, SR), b_eof: false, b_duration_ms: 10_000,
                     a_replay_gain: Some(a_info), b_replay_gain: Some(b_info), effective_b_start_sec: 0.0, b_consumed_sec: 2.0,
                     total_frames: u64::from(SR * 2), handoff_frame: u64::from(SR), rendered_frames: u64::from(SR * 2),
@@ -6078,6 +6614,538 @@ mod tests {
     }
 
     #[test]
+    fn automix_pitch_bridge_applies_and_returns_to_unity_by_mix_end() {
+        const SR: u32 = 8000;
+        for cancel_midway in [false, true] {
+            let fixture = TestEngine::new();
+            let engine = &fixture.engine;
+            let shared = &engine.shared;
+            shared.out_sample_rate.store(SR, Ordering::Release);
+            engine.allocate_ring_buffer(SR);
+            std::fs::create_dir_all(&fixture.cache_dir).unwrap();
+            let path = fixture.cache_dir.join("pitch-bridge.wav");
+            write_automix_wav(&path, 120.0, 0.0);
+            let src = path.to_string_lossy().into_owned();
+            let for_epoch = engine.load(src.clone(), None, None, false);
+            let next_epoch = engine.preload_next(src.clone(), None, None);
+            let mut a = cached_test_analysis(SegmentKind::Outro, 120.0);
+            let mut b = cached_test_analysis(SegmentKind::Intro, 120.0);
+            a.chroma[0] = 1.0;
+            b.chroma[11] = 1.0;
+            a.camelot_key = crate::audio::automix_types::CamelotKey::new(8, true);
+            b.camelot_key = crate::audio::automix_types::CamelotKey::new(1, true);
+            let spec = StagedNextSpec {
+                for_epoch, next_epoch, src, a_analysis: Some(a), b_analysis: Some(b),
+                duration_a_sec: 42.0, duration_b_sec: 50.0, ..Default::default()
+            };
+            let plan = AutoMixPlan {
+                strategy: TransitionStrategy::SmoothEnergyFade,
+                a_mix_start_sec: 40.0, a_mix_end_sec: 42.0, mix_duration_sec: 2.0,
+                b_pitch_shift_semitones: 1.0, handoff_ratio: 0.5,
+                ..AutoMixPlan::gapless(42.0)
+            };
+            let cancel = AtomicBool::new(false);
+            let mut mix = DualDeckMix::open(engine, &spec, plan, SR, SR, &cancel).unwrap();
+            assert_eq!(mix.plan.b_pitch_shift_semitones, 1.0);
+            assert_eq!(mix.deck_b_pipeline.pitch_override_semitones, 1.0, "prime B with its bridge pitch");
+            assert!(!mix.deck_b_pipeline.scaler.is_bypass(), "unity tempo must still activate pitch DSP");
+            let mut pipeline = DspPipeline::new(SR, SR);
+            let mut active = test_pcm_decoder(SR, SR * 3, |_| 4096);
+            assert!(active.seek(0.0));
+            let io = DeckIoCancel::new(for_epoch);
+            let mut clock = SourceClock::new(40.0, SR);
+            let mut eof = false;
+            shared.loading.store(false, Ordering::Release);
+            shared.playing.store(true, Ordering::Release);
+            let mut render = StereoRenderState::new(SR);
+            let mut scratch = [0.0; 512];
+            let mut saw_return = false;
+            while mix.rendered_frames < mix.total_frames {
+                let p = mix.rendered_frames as f64 / mix.total_frames as f64;
+                mix.prepare_block(engine, &mut active, &mut pipeline, &mut clock, &mut eof, &io).unwrap();
+                assert_eq!(pipeline.pitch_override_semitones, 0.0, "A's pitch remains independent");
+                assert_eq!(mix.deck_b_pipeline.pitch_override_semitones, mix.plan.deck_b_pitch_semitones_at(p));
+                if p > mix.plan.b_pitch_hold_ratio && p < mix.plan.b_pitch_return_ratio {
+                    saw_return = true;
+                    assert!((0.0..1.0).contains(&mix.deck_b_pipeline.pitch_override_semitones));
+                }
+                if cancel_midway && p >= 0.68 {
+                    engine.clear_pending_handoff_if(Some(next_epoch));
+                    mix.restore_pending();
+                    assert_eq!(mix.deck_b_pipeline.pitch_override_semitones, 0.0);
+                    mix.deck_b_q.finish_tempo(&mut mix.deck_b_pipeline);
+                    assert_eq!(mix.deck_b_pipeline.pitch_override_semitones, 0.0, "cancelled solo B must use natural pitch");
+                    break;
+                }
+                let samples = mix.pending.as_ref().unwrap().out.len();
+                assert!(mix.publish_block(engine, &cancel));
+                render_and_collect_delayed_pcm(&mut render, &mut scratch[..samples], shared, &engine.event_tx);
+            }
+            assert!(saw_return);
+            assert_eq!(mix.deck_b_pipeline.pitch_override_semitones, 0.0);
+            if !cancel_midway {
+                assert_eq!(mix.rendered_frames, mix.total_frames);
+                assert_eq!(mix.plan.deck_b_pitch_semitones_at(1.0), 0.0);
+            }
+
+            let mut rebuilt = DspPipeline::new(SR, SR);
+            rebuilt.set_pitch_override_semitones(1.0);
+            rebuilt.handle_input_sample_rate(16000, engine);
+            rebuilt.sync_params(engine);
+            assert_eq!(rebuilt.pitch_override_semitones, 1.0);
+            rebuilt.reset();
+            assert_eq!(rebuilt.pitch_override_semitones, 0.0);
+            for (requested, expected) in [(9.0, 2.0), (-9.0, -2.0), (f32::NAN, 0.0), (f32::INFINITY, 0.0)] {
+                rebuilt.set_pitch_override_semitones(requested);
+                assert_eq!(rebuilt.pitch_override_semitones, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn automix_deck_a_loop_extension_splices_repeats_seamlessly_and_completes_overlap() {
+        const SR: u32 = 8000;
+        for (seed_first_packet, early_eof, slow_a) in [(false, false, false), (true, false, false), (false, true, false), (true, false, true)] {
+            let fixture = TestEngine::new();
+            let engine = &fixture.engine;
+            let shared = &engine.shared;
+            shared.out_sample_rate.store(SR, Ordering::Release);
+            engine.allocate_ring_buffer(SR);
+            std::fs::create_dir_all(&fixture.cache_dir).unwrap();
+            let path = fixture.cache_dir.join("loop-extension-b.wav");
+            write_automix_wav(&path, 120.0, 0.0);
+            let src = path.to_string_lossy().into_owned();
+            let for_epoch = engine.load("short-outro.wav".into(), None, None, false);
+            let next_epoch = engine.preload_next(src.clone(), None, None);
+            let spec = StagedNextSpec { for_epoch, next_epoch, src, ..Default::default() };
+            let ext = LoopExtensionPlan { loop_start_sec: 40.0, loop_end_sec: 42.0, repeat_count: 2, crossfade_ms: 16.0 };
+            let mut plan = AutoMixPlan {
+                strategy: TransitionStrategy::SmoothEnergyFade,
+                a_mix_start_sec: 40.0, a_mix_end_sec: 42.0, mix_duration_sec: 6.0,
+                handoff_ratio: 0.5, a_loop_extension: Some(ext), ..AutoMixPlan::gapless(42.0)
+            };
+            if slow_a {
+                plan.b_start_tempo_ratio = 1.04;
+                plan.mix_duration_sec = 7.0;
+                plan = revalidate_mix_window(&plan, 40.0, 0, SR, 42.0, None).unwrap();
+                assert!(plan.mix_duration_sec > 6.0, "a slowing deck must retain its full source window");
+            }
+            let cancel = AtomicBool::new(false);
+            let mut mix = DualDeckMix::open(engine, &spec, plan, SR, SR, &cancel).unwrap();
+            assert_eq!(mix.plan.a_loop_extension, Some(ext));
+            let source_frames = if early_eof { SR * 3 / 2 } else { SR * 2 };
+            // A slow PCM ramp has a deliberate 0.125 full-scale wrap step.
+            // Testing premix A makes the seam audible even under its exit fade.
+            let mut active = test_pcm_decoder(SR, source_frames, |frame| 4096 + (frame * 4096 / (SR * 2)) as i16);
+            assert!(active.seek(0.0));
+            let io = DeckIoCancel::new(for_epoch);
+            let mut pipeline = DspPipeline::new(SR, SR);
+            pipeline.sync_params(engine);
+            let mut clock = SourceClock::new(40.0, SR);
+            let mut eof = false;
+            let pre_frames = (SR as f64 * 0.016).round() as usize;
+            let mut pre_roll: Vec<_> = (0..pre_frames).flat_map(|frame| {
+                let value = (4096.0 - (pre_frames - frame) as f32 * 4096.0 / (SR * 2) as f32) / 32768.0;
+                [value, value]
+            }).collect();
+            mix.a_loop_extender.as_mut().unwrap().capture_chunk(
+                &mut pre_roll, &SourceClock::new(40.0 - pre_frames as f64 / f64::from(SR), SR), SR, true,
+            ).unwrap();
+            pipeline.process_chunk(&mut pre_roll);
+            if seed_first_packet {
+                let mut raw = Vec::new();
+                assert!(matches!(active.next_stereo_chunk(&mut raw, &cancel), DecoderRead::Samples { sample_rate: SR, .. }));
+                mix.a_loop_extender.as_mut().unwrap().capture_chunk(&mut raw, &clock, SR, true).unwrap();
+                clock.record(raw.len(), SR);
+                mix.deck_a_q.extend(pipeline.process_chunk(&mut raw), 1.0);
+            }
+            shared.loading.store(false, Ordering::Release);
+            shared.playing.store(true, Ordering::Release);
+            let mut render = StereoRenderState::new(SR);
+            let mut scratch = [0.0; 512];
+            let mut a_pcm = Vec::new();
+            while mix.rendered_frames < mix.total_frames {
+                mix.prepare_block(engine, &mut active, &mut pipeline, &mut clock, &mut eof, &io)
+                    .expect("OLA frame consumption must not starve the validated extended overlap");
+                let block = mix.pending.as_ref().unwrap();
+                a_pcm.extend(block.a.samples.iter().copied());
+                let samples = block.out.len();
+                assert!(mix.publish_block(engine, &cancel));
+                // This helper measures alloc/realloc/dealloc inside the real callback.
+                render_and_collect_delayed_pcm(&mut render, &mut scratch[..samples], shared, &engine.event_tx);
+            }
+            assert_eq!(mix.rendered_frames, mix.total_frames);
+            assert_eq!(a_pcm.len(), mix.total_frames as usize * 2);
+            if !slow_a { assert_eq!(mix.total_frames, u64::from(SR * 6)); }
+            assert!(clock.seconds() <= ext.loop_end_sec);
+            let extender = mix.a_loop_extender.as_ref().unwrap();
+            if !slow_a { assert!(extender.done); }
+            assert_eq!(extender.slice.len(), source_frames as usize * 2);
+            assert!(extender.slice.capacity() <= SR as usize * 8 * 2);
+            assert!(a_pcm.iter().all(|sample| sample.is_finite()));
+            if !slow_a { assert!(a_pcm.iter().all(|sample| *sample > 0.12)); }
+            let max_step = a_pcm.chunks_exact(2).map(|frame| frame[0]).collect::<Vec<_>>()
+                .windows(2).map(|frame| (frame[1] - frame[0]).abs()).fold(0.0_f32, f32::max);
+            assert!(max_step < if slow_a { 0.05 } else { 0.01 }, "loop wrap clicked: {max_step}");
+            assert_eq!(RENDER_HEAP_OPERATIONS.with(|count| count.get()), 0);
+        }
+        assert!(DeckALoopExtender::new(LoopExtensionPlan {
+            loop_start_sec: 0.0, loop_end_sec: 8.01, repeat_count: 2, crossfade_ms: 16.0,
+        }).is_none(), "reject oversized capture without allocating");
+    }
+
+    #[test]
+    fn automix_deck_a_pre_roll_preserves_exact_period_and_final_dry_tail() {
+        const SR: u32 = 48000;
+        let plan = LoopExtensionPlan { loop_start_sec: 1.0, loop_end_sec: 3.0, repeat_count: 2, crossfade_ms: 16.0 };
+        let mut ext = DeckALoopExtender::new(plan).unwrap();
+        ext.configure(SR).unwrap();
+        let (length, xfade, suffix) = ((SR * 2) as usize, ext.xfade_frames, 911);
+        let source: Vec<_> = (0..xfade + length + suffix).flat_map(|frame| {
+            let value = 0.1 + frame as f32 * 0.000_001;
+            [value, -value]
+        }).collect();
+        let mut first = source.clone();
+        ext.capture_chunk(&mut first, &SourceClock::new(1.0 - xfade as f64 / f64::from(SR), SR), SR, false).unwrap();
+        assert_eq!(ext.pre_roll, source[..xfade * 2]);
+        assert_eq!(ext.tail_suffix, source[(xfade + length) * 2..]);
+        let mut output = first;
+        let mut block = Vec::new();
+        while !ext.done {
+            ext.render_repeats(&mut block, 1152);
+            output.extend_from_slice(&block);
+        }
+        output.extend(ext.cancellation_tail());
+        assert_eq!(output.len() / 2, xfade + length * 3 + suffix);
+        for repeat in 1..=2 {
+            let at = xfade + repeat * length;
+            assert_eq!(output[at * 2..at * 2 + 2], source[xfade * 2..xfade * 2 + 2], "wrap must land on exact L-frame grid");
+            assert_eq!(output[(at - 1) * 2..at * 2], source[(xfade - 1) * 2..xfade * 2]);
+        }
+        let final_tail = xfade + length * 3 - xfade;
+        assert_eq!(output[final_tail * 2..], source[length * 2..], "last repeat must exit dry into the exact suffix");
+        let step = output.chunks_exact(2).map(|frame| frame[0]).collect::<Vec<_>>()
+            .windows(2).map(|pair| (pair[1] - pair[0]).abs()).fold(0.0_f32, f32::max);
+        assert!(step < 0.001, "pre-roll join clicked: {step}");
+    }
+
+    fn run_loop_frame_budget_regression(source_sr: u32, out_sr: u32, a_end_rate: f64) -> u64 {
+        let fixture = TestEngine::new();
+        let engine = &fixture.engine;
+        engine.shared.out_sample_rate.store(out_sr, Ordering::Release);
+        engine.allocate_ring_buffer(out_sr);
+        std::fs::create_dir_all(&fixture.cache_dir).unwrap();
+        let path = fixture.cache_dir.join("quantized-loop-b.wav");
+        write_automix_wav(&path, 120.0, 0.0);
+        let src = path.to_string_lossy().into_owned();
+        let for_epoch = engine.load("quantized-loop-a.wav".into(), None, None, false);
+        let next_epoch = engine.preload_next(src.clone(), None, None);
+        let spec = StagedNextSpec { for_epoch, next_epoch, src, ..Default::default() };
+        let ext = LoopExtensionPlan {
+            loop_start_sec: 235.8871655328798, loop_end_sec: 237.9073015873016,
+            repeat_count: 2, crossfade_ms: 16.0,
+        };
+        let mut plan = AutoMixPlan {
+            strategy: TransitionStrategy::SmoothEnergyFade, a_mix_start_sec: 233.86702947845805,
+            a_mix_end_sec: ext.loop_end_sec, a_end_tempo_ratio: a_end_rate,
+            handoff_ratio: 0.5, a_loop_extension: Some(ext), ..AutoMixPlan::gapless(ext.loop_end_sec)
+        };
+        let mean_rate = (0..64).map(|i| plan.deck_a_tempo_at((i as f64 + 0.5) / 64.0)).sum::<f64>() / 64.0;
+        plan.mix_duration_sec = (plan.a_mix_end_sec - plan.a_mix_start_sec + ext.extra_duration_sec()) / mean_rate;
+        let source_start = (plan.a_mix_start_sec * f64::from(source_sr)).round() as u64;
+        let source_end = (plan.a_mix_end_sec * f64::from(source_sr)).round() as u64;
+        let source_frames = (source_end - source_start) as u32;
+        let cancel = AtomicBool::new(false);
+        let mut mix = DualDeckMix::open(engine, &spec, plan, out_sr, source_sr, &cancel).unwrap();
+        let mut active = test_pcm_decoder(source_sr, source_frames + source_sr / 20, |frame| 4096 + (frame * 2048 / source_frames) as i16);
+        assert!(active.seek(0.0));
+        let io = DeckIoCancel::new(for_epoch);
+        let mut pipeline = DspPipeline::new(source_sr, out_sr);
+        let mut clock = SourceClock::new(source_start as f64 / f64::from(source_sr), source_sr);
+        let mut eof = false;
+        engine.shared.loading.store(false, Ordering::Release);
+        engine.shared.playing.store(true, Ordering::Release);
+        let mut render = StereoRenderState::new(out_sr);
+        let mut scratch = vec![0.0; (out_sr as usize / 50).max(256) * 2];
+        while mix.rendered_frames < mix.total_frames {
+            mix.prepare_block(engine, &mut active, &mut pipeline, &mut clock, &mut eof, &io)
+                .expect("quantized source budget must complete every output frame");
+            let samples = mix.pending.as_ref().unwrap().out.len();
+            assert!(mix.publish_block(engine, &cancel));
+            render_and_collect_delayed_pcm(&mut render, &mut scratch[..samples], &engine.shared, &engine.event_tx);
+        }
+        assert_eq!(mix.rendered_frames, mix.total_frames);
+        let capture = mix.a_loop_extender.as_ref().unwrap();
+        assert!(capture.has_pre_roll());
+        assert_eq!(capture.slice.len() / 2, (capture.end_frame - capture.start_frame) as usize);
+        if a_end_rate == 1.0 {
+            let supply = source_frames as u64 + (capture.end_frame - capture.start_frame) * 2;
+            assert_eq!(mix.total_frames, supply * u64::from(out_sr) / u64::from(source_sr));
+            assert!(capture.done);
+        }
+        assert_eq!(RENDER_HEAP_OPERATIONS.with(|count| count.get()), 0);
+        mix.total_frames
+    }
+
+    #[test]
+    fn automix_loop_output_budget_is_bounded_by_integer_source_frames() {
+        let ext = LoopExtensionPlan {
+            loop_start_sec: 235.8871655328798, loop_end_sec: 237.9073015873016,
+            repeat_count: 2, crossfade_ms: 16.0,
+        };
+        let plan = AutoMixPlan { a_mix_start_sec: 233.86702947845805, a_mix_end_sec: ext.loop_end_sec,
+            mix_duration_sec: ext.loop_end_sec - 233.86702947845805 + ext.extra_duration_sec(),
+            a_loop_extension: Some(ext), ..AutoMixPlan::gapless(ext.loop_end_sec) };
+        assert_eq!((plan.mix_duration_sec * 48000.0).round() as u64, 387_866, "original floating-point overrun");
+        assert_eq!(quantized_loop_mix_frames(&plan, 48000, 48000), 387_865);
+        for (source_sr, out_sr) in [(44100, 48000), (48000, 44100), (48000, 48000)] {
+            let frame_at = |sec: f64| (sec * f64::from(source_sr)).round() as u64;
+            let supply = frame_at(plan.a_mix_end_sec) - frame_at(plan.a_mix_start_sec)
+                + 2 * (frame_at(ext.loop_end_sec) - frame_at(ext.loop_start_sec));
+            let output = quantized_loop_mix_frames(&plan, source_sr, out_sr);
+            assert!(u128::from(output) * u128::from(source_sr) <= u128::from(supply) * u128::from(out_sr));
+        }
+    }
+
+    #[test]
+    fn automix_deck_a_loop_48k_fractional_source_budget_completes_total_frames() {
+        assert_eq!(run_loop_frame_budget_regression(48000, 48000, 1.0), 387_865);
+    }
+
+    #[test]
+    fn automix_deck_a_loop_resampled_and_tempo_budgets_complete_total_frames() {
+        for (source_sr, rate) in [(44100, 1.0), (44100, 0.96), (44100, 1.04), (48000, 0.96), (48000, 1.04)] {
+            assert!(run_loop_frame_budget_regression(source_sr, 48000, rate) > 300_000);
+        }
+    }
+
+    #[test]
+    fn automix_loop_cancellation_bridge_has_bounded_continuous_endpoints() {
+        const SR: u32 = 8000;
+        const LENGTH: usize = 16000;
+        for repeat in 1..=2 {
+            for cursor in [0, 1, 127, LENGTH / 5, LENGTH - 129, LENGTH - 128, LENGTH - 127, LENGTH - 2, LENGTH - 1] {
+                let mut ext = DeckALoopExtender::new(LoopExtensionPlan {
+                    loop_start_sec: 1.0, loop_end_sec: 3.0, repeat_count: 2, crossfade_ms: 16.0,
+                }).unwrap();
+                let mut raw: Vec<_> = (0..128 + LENGTH + 311).flat_map(|frame| {
+                    let sample = 0.1 + frame as f32 * 0.000_001;
+                    [sample, sample]
+                }).collect();
+                ext.capture_chunk(&mut raw, &SourceClock::new(0.984, SR), SR, false).unwrap();
+                ext.render_repeats(&mut raw, 128 + (repeat - 1) * LENGTH + cursor);
+                assert_eq!(ext.replay_cursor, cursor);
+                let previous = raw[raw.len() - 2];
+                let next = ext.replay_frame(cursor, ext.replay_frames_left > LENGTH - cursor);
+                let suffix = ext.tail_suffix.clone();
+                let dry_end = ext.slice[LENGTH * 2 - 2];
+                let exit = ext.cancellation_tail();
+                let bridge = exit.len() - suffix.len();
+                assert!(bridge <= 128 * 2);
+                assert_eq!(exit[..2], next);
+                assert_eq!(exit[bridge - 2], dry_end);
+                assert_eq!(exit[bridge..], suffix);
+                let step = std::iter::once(previous).chain(exit.chunks_exact(2).map(|frame| frame[0])).collect::<Vec<_>>()
+                    .windows(2).map(|pair| (pair[1] - pair[0]).abs()).fold(0.0_f32, f32::max);
+                assert!(step < 0.01, "repeat {repeat}, cursor {cursor}: exit step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn automix_clear_next_mid_loop_replay_smoothly_restores_suffix_and_decoder() {
+        const SR: u32 = 8000;
+        const LENGTH: usize = 16000;
+        for (repeat, cursor) in [(1, LENGTH / 5), (2, LENGTH / 5), (1, LENGTH - 64), (2, LENGTH - 64)] {
+            let fixture = TestEngine::new();
+            let engine = &fixture.engine;
+            engine.shared.out_sample_rate.store(SR, Ordering::Release);
+            std::fs::create_dir_all(&fixture.cache_dir).unwrap();
+            let path = fixture.cache_dir.join("cancel-loop-b.wav");
+            write_automix_wav(&path, 120.0, 0.0);
+            let src = path.to_string_lossy().into_owned();
+            let for_epoch = engine.load("cancel-loop-a.wav".into(), None, None, false);
+            let next_epoch = engine.preload_next(src.clone(), None, None);
+            let spec = StagedNextSpec { for_epoch, next_epoch, src, ..Default::default() };
+            let ext_plan = LoopExtensionPlan { loop_start_sec: 1.0, loop_end_sec: 3.0, repeat_count: 2, crossfade_ms: 16.0 };
+            let plan = AutoMixPlan { strategy: TransitionStrategy::SmoothEnergyFade, a_mix_start_sec: 1.0,
+                a_mix_end_sec: 3.0, mix_duration_sec: 6.0, handoff_ratio: 0.75, a_loop_extension: Some(ext_plan),
+                ..AutoMixPlan::gapless(3.0) };
+            let cancel = AtomicBool::new(false);
+            let mut mix = DualDeckMix::open(engine, &spec, plan, SR, SR, &cancel).unwrap();
+            let mut ext = mix.a_loop_extender.take().unwrap();
+            let mut pre_roll = vec![0.125; 128 * 2];
+            ext.capture_chunk(&mut pre_roll, &SourceClock::new(0.984, SR), SR, true).unwrap();
+            let sample_at = |frame: u32| 4096 + (frame / 4) as i16;
+            let mut decoder = test_pcm_decoder(SR, (LENGTH + 4000) as u32, sample_at);
+            assert!(decoder.seek(0.0));
+            let mut clock = SourceClock::new(1.0, SR);
+            let mut raw = Vec::new();
+            while !ext.replaying {
+                assert!(matches!(decoder.next_stereo_chunk(&mut raw, &cancel), DecoderRead::Samples { sample_rate: SR, .. }));
+                let samples = raw.len();
+                ext.capture_chunk(&mut raw, &clock, SR, false).unwrap();
+                clock.record(samples, SR);
+            }
+            let suffix = ext.tail_suffix.clone();
+            assert!(!suffix.is_empty(), "fixture must straddle loop_end");
+            ext.render_repeats(&mut raw, ext.xfade_frames + (repeat - 1) * LENGTH + cursor);
+            assert_eq!(ext.replay_cursor, cursor);
+            let previous = *raw.last().unwrap();
+            let wrapping = ext.replay_frames_left > LENGTH - cursor;
+            let next = ext.replay_frame(cursor, wrapping);
+            let exit_frames = if !wrapping && LENGTH - cursor <= ext.xfade_frames { LENGTH - cursor } else { ext.xfade_frames };
+            mix.a_loop_extender = Some(ext);
+            assert_eq!(engine.clear_next(), for_epoch);
+            mix.restore_pending();
+            let mut pipeline = DspPipeline::new(SR, SR);
+            pipeline.sync_params(engine);
+            mix.restore_a_loop_tail(&mut pipeline);
+            let restored: Vec<_> = mix.deck_a_q.samples.iter().copied().collect();
+            assert_eq!(restored.len() / 2, exit_frames + suffix.len() / 2);
+            assert_eq!(restored[..2], next);
+            assert_eq!(restored[exit_frames * 2..], suffix);
+            assert_eq!(restored[exit_frames * 2 - 2], f32::from(sample_at(LENGTH as u32 - 1)) / 32768.0);
+            let decoded_frames = clock.decoded_source_frames as u32;
+            assert!(matches!(decoder.next_stereo_chunk(&mut raw, &cancel), DecoderRead::Samples { sample_rate: SR, .. }));
+            assert_eq!(raw[0], f32::from(sample_at(decoded_frames)) / 32768.0, "resume after every retained suffix frame");
+            let mut joined = vec![previous, previous];
+            joined.extend_from_slice(&restored);
+            joined.extend(pipeline.process_chunk(&mut raw));
+            let step = joined.chunks_exact(2).map(|frame| frame[0]).collect::<Vec<_>>()
+                .windows(2).map(|pair| (pair[1] - pair[0]).abs()).fold(0.0_f32, f32::max);
+            assert!(step < 0.01, "repeat {repeat}, cursor {cursor}: cancellation clicked by {step}");
+            assert!(exit_frames <= SR as usize * 16 / 1000);
+        }
+    }
+
+    #[test]
+    fn automix_44100_to_48000_loop_entry_1152_frame_seed_retains_and_executes_loop() {
+        const SOURCE_SR: u32 = 44100;
+        const OUT_SR: u32 = 48000;
+        const PACKET: usize = 1152;
+        let fixture = TestEngine::new();
+        let engine = &fixture.engine;
+        engine.shared.out_sample_rate.store(OUT_SR, Ordering::Release);
+        engine.allocate_ring_buffer(OUT_SR);
+        engine.automix_config.lock().enabled = true;
+        std::fs::create_dir_all(&fixture.cache_dir).unwrap();
+        let path = fixture.cache_dir.join("resampled-loop-b.wav");
+        write_automix_wav(&path, 120.0, 0.0);
+        let src = path.to_string_lossy().into_owned();
+        let for_epoch = engine.load("resampled-loop-a.wav".into(), None, None, false);
+        let next_epoch = engine.preload_next(src.clone(), None, None);
+        let ext_plan = LoopExtensionPlan { loop_start_sec: 236.0, loop_end_sec: 238.0, repeat_count: 2, crossfade_ms: 16.0 };
+        let plan = AutoMixPlan { strategy: TransitionStrategy::SmoothEnergyFade, a_mix_start_sec: 236.0,
+            a_mix_end_sec: 238.0, mix_duration_sec: 6.0, handoff_ratio: 0.5, a_loop_extension: Some(ext_plan),
+            ..AutoMixPlan::gapless(238.0) };
+        let spec = StagedNextSpec { for_epoch, next_epoch, src, plan: Some(plan.clone()), duration_a_sec: 240.0, ..Default::default() };
+        let mut pipeline = DspPipeline::new(SOURCE_SR, OUT_SR);
+        pipeline.sync_params(engine);
+        let mut clock = SourceClock::new(235.0, SOURCE_SR);
+        let mut seed = DeckALoopExtender::new(ext_plan).unwrap();
+        let mut entry = Vec::new();
+        for packet in 0..64 {
+            let mut raw: Vec<_> = (0..PACKET).flat_map(|frame| {
+                let value = f32::from(4096 + ((packet * PACKET + frame) / 32) as i16) / 32768.0;
+                [value, value]
+            }).collect();
+            let pcm_start = clock.seconds() - pipeline.buffered_source_sec();
+            seed.capture_chunk(&mut raw, &clock, SOURCE_SR, true).unwrap();
+            clock.record(raw.len(), SOURCE_SR);
+            let mut pcm = pipeline.process_chunk(&mut raw);
+            if pcm_start + (pcm.len() / 2) as f64 / f64::from(OUT_SR) >= 236.0 {
+                let split = ((236.0 - pcm_start) * f64::from(OUT_SR)).round() as usize;
+                entry = pcm.split_off(split * 2);
+                break;
+            }
+        }
+        assert!(!entry.is_empty());
+        assert!(seed.has_pre_roll());
+        assert_eq!(seed.pre_roll.len() / 2, 706);
+        assert!(pipeline.buffered_source_sec() > 0.0);
+        let rough_start = first_unpublished_a_sec(clock.seconds(), entry.len() / 2, OUT_SR);
+        assert!(rough_start > 236.0, "reproduce Rubato's unpublished source backlog");
+        assert!(revalidate_mix_window(&plan, clock.seconds(), entry.len() / 2, OUT_SR, 240.0, None)
+            .is_none_or(|revalidated| revalidated.a_loop_extension.is_none()));
+        assert_eq!(revalidate_mix_window(&plan, clock.seconds(), entry.len() / 2, OUT_SR, 240.0, Some(&seed)).unwrap().a_loop_extension, Some(ext_plan));
+        let output_end = clock.seconds() - pipeline.buffered_source_sec();
+        let StagedMixWindow::Start(adjusted) = staged_mix_window(engine, &spec, output_end, entry.len() / 2, OUT_SR, Some(&seed)) else {
+            panic!("the captured 236-second loop must stay executable");
+        };
+        assert!((adjusted.a_mix_start_sec - 236.0).abs() < 1e-10);
+        assert_eq!(adjusted.a_loop_extension, Some(ext_plan));
+        let cancel = AtomicBool::new(false);
+        let mut mix = DualDeckMix::open(engine, &spec, adjusted, OUT_SR, SOURCE_SR, &cancel).unwrap();
+        mix.a_loop_extender = Some(seed);
+        mix.deck_a_q.extend(entry, 1.0);
+        let offset = clock.decoded_source_frames as u32;
+        let remaining = SOURCE_SR * 3 - offset;
+        let mut active = test_pcm_decoder(SOURCE_SR, remaining + SOURCE_SR / 10, |frame| 4096 + ((offset + frame) / 32) as i16);
+        assert!(active.seek(0.0));
+        let io = DeckIoCancel::new(for_epoch);
+        let mut eof = false;
+        engine.shared.loading.store(false, Ordering::Release);
+        engine.shared.playing.store(true, Ordering::Release);
+        let mut render = StereoRenderState::new(OUT_SR);
+        let mut scratch = vec![0.0; (OUT_SR as usize / 50) * 2];
+        while mix.rendered_frames < mix.total_frames {
+            mix.prepare_block(engine, &mut active, &mut pipeline, &mut clock, &mut eof, &io).unwrap();
+            let samples = mix.pending.as_ref().unwrap().out.len();
+            assert!(mix.publish_block(engine, &cancel));
+            render_and_collect_delayed_pcm(&mut render, &mut scratch[..samples], &engine.shared, &engine.event_tx);
+        }
+        assert_eq!(mix.total_frames, 288_000);
+        assert_eq!(mix.rendered_frames, 288_000);
+        let capture = mix.a_loop_extender.as_ref().unwrap();
+        assert_eq!(capture.slice.len() / 2, 88_200);
+        assert!(capture.done);
+        assert_eq!(RENDER_HEAP_OPERATIONS.with(|count| count.get()), 0);
+    }
+
+    #[test]
+    fn automix_deck_a_loop_without_pre_roll_is_only_allowed_at_source_origin() {
+        const SR: u32 = 8000;
+        let mut ext = DeckALoopExtender::new(LoopExtensionPlan {
+            loop_start_sec: 1.0, loop_end_sec: 2.0, repeat_count: 2, crossfade_ms: 16.0,
+        }).unwrap();
+        assert!(ext.capture_chunk(&mut vec![0.1; 1152 * 2], &SourceClock::new(1.0, SR), SR, true).is_err());
+        let mut origin = DeckALoopExtender::new(LoopExtensionPlan {
+            loop_start_sec: 0.0, loop_end_sec: 1.0, repeat_count: 2, crossfade_ms: 16.0,
+        }).unwrap();
+        let mut source = vec![0.1; SR as usize * 2];
+        origin.capture_chunk(&mut source, &SourceClock::new(0.0, SR), SR, false).unwrap();
+        let mut count = source.len() / 2;
+        while !origin.done {
+            origin.render_repeats(&mut source, 1152);
+            count += source.len() / 2;
+        }
+        assert_eq!(count, SR as usize * 3);
+    }
+
+    #[test]
+    fn automix_late_window_past_loop_start_drops_loop_extension() {
+        let plan = AutoMixPlan {
+            strategy: TransitionStrategy::SmoothEnergyFade, a_mix_start_sec: 90.0,
+            a_mix_end_sec: 100.0, mix_duration_sec: 22.0, handoff_ratio: 0.5,
+            a_loop_extension: Some(LoopExtensionPlan {
+                loop_start_sec: 94.0, loop_end_sec: 100.0, repeat_count: 2, crossfade_ms: 16.0,
+            }), ..AutoMixPlan::gapless(100.0)
+        };
+        let early = revalidate_mix_window(&plan, 90.0, 0, 8000, 100.0, None).unwrap();
+        assert_eq!(early.a_loop_extension, plan.a_loop_extension);
+        assert_eq!(early.mix_duration_sec, 22.0);
+        let on_start = revalidate_mix_window(&plan, 94.0, 0, 8000, 100.0, None).unwrap();
+        assert!(on_start.a_loop_extension.is_some());
+        assert!((on_start.mix_duration_sec - 18.0).abs() < 1e-8);
+        let late = revalidate_mix_window(&plan, 96.0, 0, 8000, 100.0, None).unwrap();
+        assert!(late.a_loop_extension.is_none());
+        assert_eq!((late.a_mix_start_sec, late.a_mix_end_sec, late.mix_duration_sec), (96.0, 100.0, 4.0));
+        assert!(revalidate_mix_window(&plan, 99.0, 0, 8000, 100.0, None).is_none());
+        assert!(revalidate_mix_window(&plan, 101.0, 0, 8000, 100.0, None).is_none());
+    }
+
+    #[test]
     fn automix_post_mix_glide_smoothly_returns_deck_b_to_unity_without_stalling() {
         const SAMPLE_RATE: u32 = 8000;
         for endpoint in [0.96, 1.04] {
@@ -6118,7 +7186,7 @@ mod tests {
                 proxy: None, headers: None, meta: PreloadTrackMeta::default(), plan: None,
                 ..Default::default()
             };
-            let mut mix = DualDeckMix::open(engine, &spec, plan.clone(), SAMPLE_RATE, &cancel).unwrap_or_else(|error| panic!("{error}"));
+            let mut mix = DualDeckMix::open(engine, &spec, plan.clone(), SAMPLE_RATE, SAMPLE_RATE, &cancel).unwrap_or_else(|error| panic!("{error}"));
             mix.deck_a_q.extend(pipeline.process_chunk(&mut opened.first_pcm), 1.0);
             while mix.rendered_frames < mix.total_frames {
                 mix.prepare_block(engine, &mut active, &mut pipeline, &mut clock, &mut eof, &active_io).unwrap();
@@ -6435,8 +7503,11 @@ mod tests {
         test_seek_decoder_with_samples(|_| 8192)
     }
 
-    fn test_seek_decoder_with_samples(mut sample: impl FnMut(u32) -> i16) -> ActiveDecoder {
-        let frames = 8192_u32;
+    fn test_seek_decoder_with_samples(sample: impl FnMut(u32) -> i16) -> ActiveDecoder {
+        test_pcm_decoder(48000, 8192, sample)
+    }
+
+    fn test_pcm_decoder(sample_rate: u32, frames: u32, mut sample: impl FnMut(u32) -> i16) -> ActiveDecoder {
         let data_len = frames * 2 * 2;
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"RIFF");
@@ -6445,8 +7516,8 @@ mod tests {
         bytes.extend_from_slice(&16_u32.to_le_bytes());
         bytes.extend_from_slice(&1_u16.to_le_bytes());
         bytes.extend_from_slice(&2_u16.to_le_bytes());
-        bytes.extend_from_slice(&48000_u32.to_le_bytes());
-        bytes.extend_from_slice(&(48000_u32 * 4).to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 4).to_le_bytes());
         bytes.extend_from_slice(&4_u16.to_le_bytes());
         bytes.extend_from_slice(&16_u16.to_le_bytes());
         bytes.extend_from_slice(b"data");
@@ -6539,7 +7610,7 @@ mod tests {
         plan.mix_duration_sec = 10.0;
         plan.handoff_ratio = 0.5;
         plan.b_start_tempo_ratio = 0.94;
-        let adjusted = revalidate_mix_window(&plan, 95.0, 8000, 8000, 99.0).unwrap();
+        let adjusted = revalidate_mix_window(&plan, 95.0, 8000, 8000, 99.0, None).unwrap();
         assert_eq!(adjusted.a_mix_start_sec, 94.0);
         assert!(adjusted.mix_duration_sec >= 2.0 && adjusted.mix_duration_sec < 5.0);
         assert!(adjusted.a_end_tempo_ratio.ln().abs() <= 0.01 * adjusted.mix_duration_sec + 1e-8);
@@ -6554,8 +7625,8 @@ mod tests {
         let mut plan = AutoMixPlan::gapless(100.0);
         plan.mix_duration_sec = 8.0;
         plan.a_mix_start_sec = 92.0;
-        assert!(revalidate_mix_window(&plan, 99.0, 0, 8000, 100.0).is_none());
-        assert!(revalidate_mix_window(&plan, 98.5, 0, 8000, 99.0).is_none());
+        assert!(revalidate_mix_window(&plan, 99.0, 0, 8000, 100.0, None).is_none());
+        assert!(revalidate_mix_window(&plan, 98.5, 0, 8000, 99.0, None).is_none());
     }
 
     #[test]
@@ -6625,7 +7696,7 @@ mod tests {
         plan.mix_duration_sec = 4.0;
         plan.b_start_sec = 60.0;
         let cancel = AtomicBool::new(false);
-        assert!(DualDeckMix::open(engine, &spec, plan, 8000, &cancel).is_err());
+        assert!(DualDeckMix::open(engine, &spec, plan, 8000, 8000, &cancel).is_err());
         assert!(engine.shared.boundary_queue.lock().is_empty());
         assert_eq!(engine.shared.load_epoch.load(Ordering::Acquire), from_epoch);
         assert_eq!(engine.shared.next_preload_epoch.load(Ordering::Acquire), to_epoch);
@@ -6806,7 +7877,7 @@ mod tests {
                 b_mixer: AutoMixTransitionMixer::new(SR, plan.clone(), 1.0, 1.0), b_relative_gain: 1.0, plan,
                 deck_b: test_seek_decoder(), deck_b_io: DeckIoCancel::new(to_epoch),
                 deck_b_pipeline: DspPipeline::new(SR, SR),
-                deck_a_q: ClockedPcm::default(), deck_b_q: ClockedPcm::default(),
+                deck_a_q: ClockedPcm::default(), a_loop_extender: None, deck_b_q: ClockedPcm::default(),
                 b_clock: SourceClock::new(MIX as f64 / SR as f64, SR), b_eof: false, b_duration_ms: 10_000,
                 a_replay_gain: Some(info), b_replay_gain: Some(b_info),
                 effective_b_start_sec: 0.0, b_consumed_sec: 0.0,
@@ -6997,7 +8068,7 @@ mod tests {
                                 b_mixer: AutoMixTransitionMixer::new(48000, plan.clone(), 1.0, 1.0), b_relative_gain: 1.0, plan,
                                 deck_b: test_seek_decoder(), deck_b_io: DeckIoCancel::new(to_epoch),
                                 deck_b_pipeline: DspPipeline::new(48000, 48000),
-                                deck_a_q: ClockedPcm::default(), deck_b_q: ClockedPcm::default(),
+                                deck_a_q: ClockedPcm::default(), a_loop_extender: None, deck_b_q: ClockedPcm::default(),
                                 b_clock: SourceClock::new(0.0, 48000), b_eof: false, b_duration_ms: 20_000,
                                 a_replay_gain: None, b_replay_gain: None,
                                                 effective_b_start_sec: 0.0, b_consumed_sec: 0.0,

@@ -31,6 +31,16 @@ impl CamelotKey {
         }
     }
 
+    /// Transpose this Camelot key by `semitones` (`+1` semitone = `+7` steps on the Camelot wheel).
+    pub fn transposed(self, semitones: i8) -> Self {
+        let delta = i16::from(semitones) * 7;
+        let zero_based = (i16::from(self.number - 1) + delta).rem_euclid(12) as u8;
+        Self {
+            number: zero_based + 1,
+            is_major: self.is_major,
+        }
+    }
+
     /// Harmonic compatibility score in `[0.0, 1.0]` based on Camelot wheel distance.
     pub fn compatibility_score(self, other: Self) -> f32 {
         let diff = ((self.number as i16 - other.number as i16).rem_euclid(12)) as u8;
@@ -80,6 +90,54 @@ pub enum MixEndingKind {
     RingOut,
     /// Long gentle fade-out (`>= 5.0s`, slope `<= 8 dB/s`).
     FadeOut,
+}
+
+/// A clean, repeatable instrumental loop unit detected inside an outro window.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopUnit {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    /// Musical length in beats (typically `4` or `8`).
+    pub beats: u8,
+    /// Structural cleanliness and loop-seam continuity score in `[0.0, 1.0]`.
+    pub confidence: f32,
+}
+
+/// Planned seamless Deck A outro loop extension to create clean mixing runway.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopExtensionPlan {
+    /// Absolute Track A start timestamp of the looped instrumental slice.
+    pub loop_start_sec: f64,
+    /// Absolute Track A end timestamp of the looped instrumental slice.
+    pub loop_end_sec: f64,
+    /// Extra repetitions played after the original slice (`1..=2`).
+    pub repeat_count: u8,
+    /// Equal-power crossfade duration at loop wrap seams in milliseconds (`10.0..=25.0`).
+    pub crossfade_ms: f32,
+}
+
+impl LoopExtensionPlan {
+    #[inline]
+    pub fn extra_duration_sec(&self) -> f64 {
+        let len = (self.loop_end_sec - self.loop_start_sec).max(0.0);
+        len * f64::from(self.repeat_count)
+    }
+}
+
+/// DJ-mode beat-locked rhythmic roll accent on Deck A's non-vocal exit tail.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeatRollPlan {
+    /// Normalized overlap progress where the beat-locked roll begins (`0.70..=0.86`).
+    pub start_p: f64,
+    /// Normalized overlap progress where the roll finishes fading out (`0.88..=0.96`).
+    pub end_p: f64,
+    /// Base beat duration in seconds (`0.30..=0.85`).
+    pub beat_sec: f64,
+    /// Progressive subdivision stages (`1` = 1/2 beat, `2` = 1/2 -> 1/4 beat).
+    pub subdivisions: u8,
 }
 
 /// Extracted musical & structural features for a track's outro (last <= 32s) or intro (first <= 32s).
@@ -145,6 +203,27 @@ pub struct SegmentAnalysis {
     /// 10 Hz (100 ms/step) absolute multi-channel RMS energy envelope in dBFS (`[-90.0, 0.0]`).
     #[serde(default)]
     pub energy_curve_db_10hz: Vec<f32>,
+    /// Per-bar (or 2-second fallback block) L2-normalized 12-semitone chroma `(start_sec, chroma)`.
+    #[serde(default)]
+    pub bar_chromas: Vec<(f64, [f32; 12])>,
+    /// 10 Hz (100 ms/step) percussion/transient activity envelope in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub drum_activity_10hz: Vec<f32>,
+    /// 10 Hz (100 ms/step) low-band (`35..180 Hz`) activity envelope in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub bass_activity_10hz: Vec<f32>,
+    /// 10 Hz (100 ms/step) vocal/mid-band harmonic activity envelope in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub vocal_activity_10hz: Vec<f32>,
+    /// Gated active low-band (`< 200 Hz`) multi-channel RMS in dBFS (`-70.0` if silent).
+    #[serde(default = "default_silent_lufs")]
+    pub low_band_rms_db: f32,
+    /// Musical phrase boundary timestamps (absolute track seconds, sorted ascending).
+    #[serde(default)]
+    pub phrase_boundaries_sec: Vec<f64>,
+    /// Clean repeatable instrumental loop candidates inside an Outro window.
+    #[serde(default)]
+    pub loop_units: Vec<LoopUnit>,
 }
 
 fn default_silent_lufs() -> f32 {
@@ -239,6 +318,32 @@ impl TransitionStrategy {
     }
 }
 
+/// Staged DSP handoff timeline profile selected from track activity characteristics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HandoffTimelineProfile {
+    /// Standard smooth staggered blend (upper preview -> body/bass handoff -> graceful exit).
+    #[default]
+    Balanced,
+    /// Track B enters with clean percussion/groove first, then crisp on-beat bass swap.
+    DrumFirst,
+    /// Track A holds low-end groove longer until B's bass enters; B upper texture previews gently.
+    BassLast,
+    /// Gentle atmospheric blend with B spatial entry bed for ring-out / fade-out / ambient intros.
+    AmbientBed,
+}
+
+impl HandoffTimelineProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::DrumFirst => "drumFirst",
+            Self::BassLast => "bassLast",
+            Self::AmbientBed => "ambientBed",
+        }
+    }
+}
+
 #[inline]
 fn smoothstep01(p: f64) -> f64 {
     let t = p.clamp(0.0, 1.0);
@@ -288,6 +393,43 @@ pub struct AutoMixPlan {
     pub bass_swap_center: f64,
     /// Width in normalized progress `p` for Bass Swap ramp (`0.04..=0.25`).
     pub bass_swap_width: f64,
+    /// Staged handoff timeline profile governing upper/mid/bass stagger during overlap.
+    #[serde(default)]
+    pub handoff_profile: HandoffTimelineProfile,
+    /// Normalized progress intervals `(p_start, p_end)` in `[0.0, 1.0]` where Deck B is vocally active,
+    /// driving Deck A's dynamic 2.5 kHz peaking vocal ducking (and ducking B's own spatial entry bed).
+    #[serde(default)]
+    pub a_vocal_duck_spans: Vec<(f32, f32)>,
+    /// Maximum 2.5 kHz peaking duck depth on Deck A when Deck B sings (`-9.0..=0.0 dB`).
+    #[serde(default)]
+    pub a_vocal_duck_db: f32,
+    /// Intensity of Deck B's "distant -> clear" spatial entry bed (`0.0..=1.0`, closes cleanly before `MixEnd`).
+    #[serde(default)]
+    pub b_spatial_entry: f32,
+    /// Low-band (`< 200 Hz`) overlap calibration trim on Deck B (`-6.0..=0.0 dB`, releases before `MixEnd`).
+    #[serde(default)]
+    pub b_low_trim_db: f32,
+    /// Uncompensated low-band RMS difference (`b.low_band_rms_db - a.low_band_rms_db`), retained for live RG updates.
+    #[serde(default)]
+    pub low_band_source_diff_db: Option<f32>,
+    /// Stereo echo feedback coefficient for `SmartEchoFade` (`0.20..=0.52`, default `0.36`).
+    #[serde(default = "default_echo_feedback")]
+    pub echo_feedback: f32,
+    /// Optional harmonic pitch bridge shift on Deck B in semitones (`-1.0..=1.0`, `0.0` disabled).
+    #[serde(default)]
+    pub b_pitch_shift_semitones: f32,
+    /// Normalized progress up to which Deck B holds `b_pitch_shift_semitones` (`0.0..=0.95`).
+    #[serde(default = "default_pitch_hold_ratio")]
+    pub b_pitch_hold_ratio: f64,
+    /// Normalized progress by which Deck B finishes gliding back to `0.0` semitones (`0.0..=1.0`).
+    #[serde(default = "default_pitch_return_ratio")]
+    pub b_pitch_return_ratio: f64,
+    /// Optional seamless Deck A outro loop extension for short/abrupt instrumental tails.
+    #[serde(default)]
+    pub a_loop_extension: Option<LoopExtensionPlan>,
+    /// Optional DJ-mode beat-locked rhythmic roll accent on Deck A's non-vocal exit tail.
+    #[serde(default)]
+    pub a_beat_roll: Option<BeatRollPlan>,
 }
 
 fn default_unity_f64() -> f64 {
@@ -296,6 +438,18 @@ fn default_unity_f64() -> f64 {
 
 fn default_level_release_sec() -> f64 {
     4.0
+}
+
+fn default_echo_feedback() -> f32 {
+    0.36
+}
+
+fn default_pitch_hold_ratio() -> f64 {
+    0.50
+}
+
+fn default_pitch_return_ratio() -> f64 {
+    0.90
 }
 
 impl AutoMixPlan {
@@ -321,6 +475,18 @@ impl AutoMixPlan {
             echo_delay_sec: 0.32,
             bass_swap_center: 0.5,
             bass_swap_width: 0.1,
+            handoff_profile: HandoffTimelineProfile::Balanced,
+            a_vocal_duck_spans: Vec::new(),
+            a_vocal_duck_db: 0.0,
+            b_spatial_entry: 0.0,
+            b_low_trim_db: 0.0,
+            low_band_source_diff_db: None,
+            echo_feedback: default_echo_feedback(),
+            b_pitch_shift_semitones: 0.0,
+            b_pitch_hold_ratio: default_pitch_hold_ratio(),
+            b_pitch_return_ratio: default_pitch_return_ratio(),
+            a_loop_extension: None,
+            a_beat_roll: None,
         }
     }
 
@@ -360,6 +526,37 @@ impl AutoMixPlan {
         }
         let t = smoothstep01(post_sec / self.b_post_glide_sec);
         (end.ln() * (1.0 - t)).exp()
+    }
+
+    /// Deck B instantaneous harmonic pitch shift in semitones at normalized mix progress `p` in `[0.0, 1.0]`.
+    /// Holds `b_pitch_shift_semitones` through `b_pitch_hold_ratio`, then glides smoothly back to `0.0`
+    /// by `b_pitch_return_ratio` so Deck B reaches natural pitch before vocals / `MixEnd`.
+    #[inline]
+    pub fn deck_b_pitch_semitones_at(&self, p: f64) -> f32 {
+        let shift = self.b_pitch_shift_semitones;
+        if !shift.is_finite() || shift.abs() < 1e-3 {
+            return 0.0;
+        }
+        let shift = shift.clamp(-2.0, 2.0);
+        let hold = if self.b_pitch_hold_ratio.is_finite() {
+            self.b_pitch_hold_ratio.clamp(0.0, 0.95)
+        } else {
+            default_pitch_hold_ratio()
+        };
+        let ret = if self.b_pitch_return_ratio.is_finite() {
+            self.b_pitch_return_ratio.clamp((hold + 0.05).min(1.0), 1.0)
+        } else {
+            default_pitch_return_ratio()
+        };
+        let p = p.clamp(0.0, 1.0);
+        if p <= hold {
+            shift
+        } else if p >= ret || ret <= hold + 1e-6 {
+            0.0
+        } else {
+            let t = smoothstep01((p - hold) / (ret - hold));
+            (f64::from(shift) * (1.0 - t)) as f32
+        }
     }
 
     /// Linear loudness-match multiplier for Track B during overlap (`10^(b_level_match_db / 20)`).

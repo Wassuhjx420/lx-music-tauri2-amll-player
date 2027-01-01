@@ -3,8 +3,8 @@
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 use crate::audio::automix_types::{
-    AutoMixConfig, AutoMixPlan, AutoMixStyle, CamelotKey, MixEndingKind, SegmentAnalysis,
-    SegmentKind, TransitionStrategy,
+    AutoMixConfig, AutoMixPlan, AutoMixStyle, BeatRollPlan, CamelotKey, HandoffTimelineProfile,
+    LoopExtensionPlan, MixEndingKind, SegmentAnalysis, SegmentKind, TransitionStrategy,
 };
 
 pub const MIN_TRACK_DURATION_SEC: f64 = 45.0;
@@ -131,14 +131,30 @@ fn best_tempo_match_ratio_with_limit(
 }
 
 pub fn harmonic_compatibility(a: &SegmentAnalysis, b: &SegmentAnalysis) -> f32 {
+    harmonic_compatibility_shifted(a, b, 0)
+}
+
+fn shifted_chroma(chroma: &[f32; 12], semitones: i8) -> [f32; 12] {
+    std::array::from_fn(|i| chroma[(i as i8 - semitones).rem_euclid(12) as usize])
+}
+
+fn shifted_key(key: CamelotKey, shift: i8) -> CamelotKey {
+    if shift == 0 || !(1..=12).contains(&key.number) {
+        key
+    } else {
+        key.transposed(shift)
+    }
+}
+
+fn harmonic_compatibility_shifted(a: &SegmentAnalysis, b: &SegmentAnalysis, shift: i8) -> f32 {
     if let (Some(ka), Some(kb)) = (a.camelot_key, b.camelot_key) {
-        return CamelotKey::compatibility_score(ka, kb);
+        return CamelotKey::compatibility_score(ka, shifted_key(kb, shift));
     }
 
     let mut dot = 0.0_f64;
     let mut norm_a = 0.0_f64;
     let mut norm_b = 0.0_f64;
-    for (&ca, &cb) in a.chroma.iter().zip(b.chroma.iter()) {
+    for (&ca, &cb) in a.chroma.iter().zip(shifted_chroma(&b.chroma, shift).iter()) {
         if !ca.is_finite() || !cb.is_finite() {
             return 0.5;
         }
@@ -152,6 +168,36 @@ pub fn harmonic_compatibility(a: &SegmentAnalysis, b: &SegmentAnalysis) -> f32 {
         0.5
     } else {
         (dot / (norm_a.sqrt() * norm_b.sqrt())).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// Prefer the pulse actually present in the overlap to a rounded/window-wide BPM.
+/// Sparse, unordered or locally unstable grids retain the conservative estimate.
+fn local_overlap_bpm(analysis: &SegmentAnalysis, start_sec: f64, end_sec: f64) -> Option<f32> {
+    let fallback = known_bpm(analysis.bpm);
+    if !start_sec.is_finite() || !end_sec.is_finite() || end_sec <= start_sec {
+        return fallback;
+    }
+    let beats: Vec<_> = analysis
+        .beats_sec
+        .iter()
+        .copied()
+        .filter(|t| t.is_finite() && *t >= start_sec - 1.0 && *t <= end_sec + 1.0)
+        .collect();
+    if beats.len() < 4 || beats.windows(2).any(|pair| pair[1] <= pair[0]) {
+        return fallback;
+    }
+    let median = |values: &mut [f64]| {
+        values.sort_by(f64::total_cmp);
+        (values[(values.len() - 1) / 2] + values[values.len() / 2]) * 0.5
+    };
+    let mut intervals: Vec<_> = beats.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    let ibi = median(&mut intervals);
+    let mut deviations: Vec<_> = intervals.iter().map(|t| (t - ibi).abs()).collect();
+    if ibi <= 0.0 || median(&mut deviations) > 0.025 {
+        fallback
+    } else {
+        known_bpm((60.0 / ibi) as f32).or(fallback)
     }
 }
 
@@ -278,14 +324,24 @@ pub fn plan_automix_from_earliest_start(
         && permits_beatmatching(a, duration_a)
         && permits_beatmatching(b, duration_b)
     {
-        if let Some((b_start_ratio, _)) =
-            best_tempo_match_ratio_for_style(a.bpm, b.bpm, config.style)
+        if let Some((b_start_ratio, _)) = local_overlap_bpm(
+            a,
+            search.a_eff_end - profile.max_outro_entry_sec,
+            search.a_eff_end,
+        )
+        .zip(local_overlap_bpm(
+            b,
+            search.b_intro_floor,
+            search.b_intro_floor + profile.max_mix_duration_sec,
+        ))
+        .and_then(|(a, b)| best_tempo_match_ratio_for_style(a, b, config.style))
         {
             search.beatmatch_candidates(b_start_ratio);
         }
     }
     // Fades compete with beatmatches, rather than only rescuing a failed snap.
     search.fade_candidates();
+    search.loop_extension_candidates();
     let Some((score, plan)) = search.best else {
         return gapless();
     };
@@ -362,7 +418,10 @@ fn cue_candidates(
         return legal;
     }
     let mut result = Vec::with_capacity(limit);
-    for &target in targets {
+    for target in phrase_boundaries_in(analysis, floor, ceiling)
+        .into_iter()
+        .chain(targets.iter().copied())
+    {
         if let Some(&cue) = legal
             .iter()
             .min_by(|&&x, &&y| (x - target).abs().total_cmp(&(y - target).abs()))
@@ -383,6 +442,585 @@ fn cue_candidates(
     }
     result.sort_by(f64::total_cmp);
     result
+}
+
+fn phrase_boundaries_in(analysis: &SegmentAnalysis, floor: f64, ceiling: f64) -> Vec<f64> {
+    let floor = floor.max(analysis.window_offset_sec).max(0.0);
+    let ceiling = ceiling.min(analysis.window_offset_sec + analysis.window_duration_sec);
+    let mut boundaries: Vec<_> = analysis
+        .phrase_boundaries_sec
+        .iter()
+        .copied()
+        .filter(|t| t.is_finite() && *t >= floor && *t <= ceiling)
+        .collect();
+    boundaries.sort_by(f64::total_cmp);
+    boundaries.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    boundaries
+}
+
+/// Integrate the actual synchronized log-rate glides once, then reuse the
+/// monotone source clock for local harmony, activity, beats and vocal intervals.
+/// Simpson integration inside each cell avoids assuming an average deck speed.
+struct OverlapTimeline {
+    a: [f64; 33],
+    b: [f64; 33],
+}
+
+impl OverlapTimeline {
+    fn new(plan: &AutoMixPlan) -> Self {
+        let mut timeline = Self {
+            a: [plan.a_mix_start_sec; 33],
+            b: [plan.b_start_sec; 33],
+        };
+        for i in 1..=32 {
+            let start = (i - 1) as f64 / 32.0;
+            let end = i as f64 / 32.0;
+            timeline.a[i] = timeline.a[i - 1] + Self::advance(plan, false, start, end);
+            timeline.b[i] = timeline.b[i - 1] + Self::advance(plan, true, start, end);
+        }
+        timeline
+    }
+
+    fn advance(plan: &AutoMixPlan, deck_b: bool, start: f64, end: f64) -> f64 {
+        let tempo = |p| {
+            if deck_b {
+                plan.deck_b_tempo_at(p)
+            } else {
+                plan.deck_a_tempo_at(p)
+            }
+        };
+        (end - start) * plan.mix_duration_sec / 6.0
+            * (tempo(start) + 4.0 * tempo((start + end) * 0.5) + tempo(end))
+    }
+
+    fn source_at(&self, plan: &AutoMixPlan, deck_b: bool, p: f64) -> f64 {
+        let source = self.unfolded_at(plan, deck_b, p);
+        if deck_b {
+            source
+        } else {
+            a_loop_source_at(plan, source)
+        }
+    }
+
+    fn unfolded_at(&self, plan: &AutoMixPlan, deck_b: bool, p: f64) -> f64 {
+        let p = p.clamp(0.0, 1.0);
+        let i = ((p * 32.0).floor() as usize).min(32);
+        let times = if deck_b { &self.b } else { &self.a };
+        times[i] + Self::advance(plan, deck_b, i as f64 / 32.0, p)
+    }
+
+    fn progress_at(&self, plan: &AutoMixPlan, deck_b: bool, source_sec: f64) -> f64 {
+        let times = if deck_b { &self.b } else { &self.a };
+        if source_sec <= times[0] {
+            return 0.0;
+        }
+        if source_sec >= times[32] {
+            return 1.0;
+        }
+        let i = times.partition_point(|&t| t <= source_sec) - 1;
+        let (mut low, mut high) = (i as f64 / 32.0, (i + 1) as f64 / 32.0);
+        for _ in 0..20 {
+            let mid = (low + high) * 0.5;
+            if self.unfolded_at(plan, deck_b, mid) < source_sec {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        (low + high) * 0.5
+    }
+}
+
+/// The integral remains monotone; feature lookup wraps only the clean source slice.
+fn a_loop_source_at(plan: &AutoMixPlan, unfolded: f64) -> f64 {
+    let Some(loop_plan) = plan.a_loop_extension else {
+        return unfolded;
+    };
+    let len = loop_plan.loop_end_sec - loop_plan.loop_start_sec;
+    if len <= 0.0 || unfolded <= loop_plan.loop_end_sec {
+        unfolded
+    } else if unfolded >= loop_plan.loop_end_sec + loop_plan.extra_duration_sec() - 1e-7 {
+        unfolded - loop_plan.extra_duration_sec()
+    } else {
+        loop_plan.loop_start_sec + (unfolded - loop_plan.loop_end_sec).rem_euclid(len)
+    }
+}
+
+fn chroma_cosine(a: &[f32; 12], b: &[f32; 12]) -> Option<f64> {
+    let (mut dot, mut norm_a, mut norm_b) = (0.0, 0.0, 0.0);
+    for (&a, &b) in a.iter().zip(b) {
+        if !a.is_finite() || !b.is_finite() || a < 0.0 || b < 0.0 {
+            return None;
+        }
+        let (a, b) = (f64::from(a), f64::from(b));
+        dot += a * b;
+        norm_a += a * a;
+        norm_b += b * b;
+    }
+    (norm_a > 1e-12 && norm_b > 1e-12).then(|| (dot / (norm_a * norm_b).sqrt()).clamp(0.0, 1.0))
+}
+
+fn local_harmonic_compatibility(
+    a: &SegmentAnalysis,
+    b: &SegmentAnalysis,
+    plan: &AutoMixPlan,
+) -> Option<f32> {
+    local_harmonic_compatibility_shifted(a, b, plan, plan.b_pitch_shift_semitones as i8)
+}
+
+fn local_harmonic_compatibility_shifted(
+    a: &SegmentAnalysis,
+    b: &SegmentAnalysis,
+    plan: &AutoMixPlan,
+    shift: i8,
+) -> Option<f32> {
+    if a.bar_chromas.is_empty() || b.bar_chromas.is_empty() {
+        return None;
+    }
+    let timeline = OverlapTimeline::new(plan);
+    let mut cuts = vec![0.0, 1.0];
+    for (analysis, deck_b, times) in [(a, false, &timeline.a), (b, true, &timeline.b)] {
+        let bars = &analysis.bar_chromas;
+        let window_end = analysis.window_offset_sec + analysis.window_duration_sec;
+        if !analysis.window_offset_sec.is_finite()
+            || !window_end.is_finite()
+            || bars[0].0 > times[0] + 1e-6
+            || times[0] < analysis.window_offset_sec - 1e-6
+            || (if !deck_b && plan.a_loop_extension.is_some() {
+                plan.a_mix_end_sec
+            } else {
+                times[32]
+            }) > window_end + 1e-6
+            || bars
+                .iter()
+                .any(|(t, _)| !t.is_finite() || *t < analysis.window_offset_sec || *t >= window_end)
+            || bars.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        {
+            return None;
+        }
+        cuts.extend(
+            bars.iter()
+                .filter(|(t, _)| *t > times[0] && *t < times[32])
+                .map(|(t, _)| timeline.progress_at(plan, deck_b, *t)),
+        );
+        if !deck_b {
+            if let Some(loop_plan) = plan.a_loop_extension {
+                let len = loop_plan.loop_end_sec - loop_plan.loop_start_sec;
+                for repeat in 1..=loop_plan.repeat_count {
+                    cuts.push(timeline.progress_at(
+                        plan,
+                        false,
+                        loop_plan.loop_end_sec + f64::from(repeat - 1) * len,
+                    ));
+                    cuts.extend(
+                        bars.iter()
+                            .filter(|(t, _)| {
+                                *t >= loop_plan.loop_start_sec && *t < loop_plan.loop_end_sec
+                            })
+                            .map(|(t, _)| {
+                                timeline.progress_at(plan, false, *t + f64::from(repeat) * len)
+                            }),
+                    );
+                }
+            }
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-8);
+    let mut similarity = 0.0;
+    for pair in cuts.windows(2) {
+        let p = (pair[0] + pair[1]) * 0.5;
+        let a_time = timeline.source_at(plan, false, p);
+        let b_time = timeline.source_at(plan, true, p);
+        let a_index = a
+            .bar_chromas
+            .partition_point(|(t, _)| *t <= a_time)
+            .checked_sub(1)?;
+        let b_index = b
+            .bar_chromas
+            .partition_point(|(t, _)| *t <= b_time)
+            .checked_sub(1)?;
+        // Duration weighting prevents a tiny partial bar from outweighing
+        // several seconds of consonant (or dissonant) overlap.
+        similarity += chroma_cosine(
+            &a.bar_chromas[a_index].1,
+            &shifted_chroma(&b.bar_chromas[b_index].1, shift),
+        )? * (pair[1] - pair[0]);
+    }
+    Some(similarity.clamp(0.0, 1.0) as f32)
+}
+
+fn blended_harmony(a: &SegmentAnalysis, b: &SegmentAnalysis, local: Option<f32>) -> f32 {
+    let global = harmonic_compatibility(a, b);
+    local.map_or(global, |local| 0.35 * global + 0.65 * local)
+}
+
+fn plan_harmony(
+    a: &SegmentAnalysis,
+    b: &SegmentAnalysis,
+    plan: &AutoMixPlan,
+    local: Option<f32>,
+) -> f32 {
+    if plan.b_pitch_shift_semitones.abs() < 0.01 {
+        return blended_harmony(a, b, local);
+    }
+    let global = harmonic_compatibility_shifted(a, b, plan.b_pitch_shift_semitones as i8);
+    local.map_or(global, |local| 0.35 * global + 0.65 * local)
+}
+
+fn activity_at(analysis: &SegmentAnalysis, curve: &[f32], source_sec: f64) -> Option<f64> {
+    let relative = source_sec - analysis.window_offset_sec;
+    let coverage = (curve.len() as f64 * 0.1).min(analysis.window_duration_sec);
+    if curve.is_empty()
+        || !relative.is_finite()
+        || !coverage.is_finite()
+        || relative < -1e-6
+        || relative > coverage + 1e-6
+    {
+        return None;
+    }
+    let position = (relative * 10.0).clamp(0.0, (curve.len() - 1) as f64);
+    let low = position.floor() as usize;
+    let high = (low + 1).min(curve.len() - 1);
+    let (a, b) = (f64::from(curve[low]), f64::from(curve[high]));
+    (a.is_finite() && b.is_finite()).then(|| {
+        a.clamp(0.0, 1.0) + (b.clamp(0.0, 1.0) - a.clamp(0.0, 1.0)) * (position - low as f64)
+    })
+}
+
+fn activity_mean(
+    analysis: &SegmentAnalysis,
+    curve: &[f32],
+    plan: &AutoMixPlan,
+    timeline: &OverlapTimeline,
+    deck_b: bool,
+    range: (f64, f64),
+) -> Option<f64> {
+    if curve.is_empty() {
+        return None;
+    }
+    let (start, end) = range;
+    let steps = (((end - start) * plan.mix_duration_sec * 10.0).ceil() as usize).clamp(1, 240);
+    let mut total = 0.0;
+    for i in 0..steps {
+        let p = start + (end - start) * (i as f64 + 0.5) / steps as f64;
+        total += activity_at(analysis, curve, timeline.source_at(plan, deck_b, p))?;
+    }
+    Some(total / steps as f64)
+}
+
+fn resolved_vocal_spans(analysis: &SegmentAnalysis, lyrics: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let spans = if lyrics.is_empty() {
+        &analysis.vocal_spans
+    } else {
+        lyrics
+    };
+    if !spans.is_empty() {
+        return spans
+            .iter()
+            .copied()
+            .filter(|(start, end)| start.is_finite() && end.is_finite() && end > start)
+            .collect();
+    }
+    let mut spans = Vec::new();
+    let mut active_start = None;
+    for (i, &activity) in analysis.vocal_activity_10hz.iter().enumerate() {
+        let t = i as f64 * 0.1;
+        let active = activity.is_finite() && activity > 0.55 && t < analysis.window_duration_sec;
+        if active {
+            active_start.get_or_insert(t);
+        } else if let Some(start) = active_start.take() {
+            spans.push((
+                analysis.window_offset_sec + start,
+                analysis.window_offset_sec + t.min(analysis.window_duration_sec),
+            ));
+        }
+    }
+    if let Some(start) = active_start {
+        spans.push((
+            analysis.window_offset_sec + start,
+            analysis.window_offset_sec
+                + (analysis.vocal_activity_10hz.len() as f64 * 0.1)
+                    .min(analysis.window_duration_sec),
+        ));
+    }
+    spans
+}
+
+fn first_b_vocal_progress(
+    b: &SegmentAnalysis,
+    lyrics: &[(f64, f64)],
+    plan: &AutoMixPlan,
+    timeline: &OverlapTimeline,
+) -> Option<f64> {
+    let mut spans = resolved_vocal_spans(b, lyrics);
+    // A bridge cannot transpose even a short ad-lib missed by the lyric source.
+    spans.extend(b.vocal_spans.iter().copied());
+    spans.retain(|(start, end)| start.is_finite() && end.is_finite() && end > start);
+    if spans.is_empty() && b.vocal_boundary_sec.is_finite() {
+        spans.push((b.vocal_boundary_sec, timeline.b[32]));
+    }
+    spans
+        .into_iter()
+        .filter_map(|(start, end)| {
+            (start.is_finite()
+                && end.is_finite()
+                && start < end
+                && end > timeline.b[0]
+                && start < timeline.b[32])
+                .then(|| timeline.progress_at(plan, true, start))
+        })
+        .min_by(f64::total_cmp)
+}
+
+fn reset_pitch_bridge(plan: &mut AutoMixPlan) {
+    plan.b_pitch_shift_semitones = 0.0;
+    plan.b_pitch_hold_ratio = 0.50;
+    plan.b_pitch_return_ratio = 0.90;
+}
+
+fn arrange_pitch_bridge(
+    plan: &mut AutoMixPlan,
+    a: &SegmentAnalysis,
+    b: &SegmentAnalysis,
+    lyrics: &[(f64, f64)],
+) {
+    reset_pitch_bridge(plan);
+    if plan.strategy == TransitionStrategy::Gapless || plan.mix_duration_sec <= 0.0 {
+        return;
+    }
+    let timeline = OverlapTimeline::new(plan);
+    let first_vocal = first_b_vocal_progress(b, lyrics, plan, &timeline).unwrap_or(1.0);
+    if first_vocal < 0.52 {
+        return;
+    }
+    let keys = a
+        .camelot_key
+        .zip(b.camelot_key)
+        .filter(|(a, b)| (1..=12).contains(&a.number) && (1..=12).contains(&b.number));
+    let local = local_harmonic_compatibility_shifted(a, b, plan, 0);
+    // Without keys, demand actual local bars rather than guessing from a whole-song profile.
+    let conflict = keys.map_or(local.is_some_and(|v| v < 0.55), |(a, b)| {
+        a.wheel_distance(b) >= 3
+    });
+    if !conflict {
+        return;
+    }
+    let has_local = !a.bar_chromas.is_empty() || !b.bar_chromas.is_empty();
+    if has_local && local.is_none() {
+        return;
+    }
+    let Some(original) = local
+        .map(f64::from)
+        .or_else(|| chroma_cosine(&a.chroma, &b.chroma))
+    else {
+        return;
+    };
+    let mut best = None;
+    for shift in [-1, 1] {
+        if keys.is_some_and(|(a, b)| a.wheel_distance(b.transposed(shift)) > 1) {
+            continue;
+        }
+        let shifted = local_harmonic_compatibility_shifted(a, b, plan, shift)
+            .map(f64::from)
+            .or_else(|| {
+                (!has_local)
+                    .then(|| chroma_cosine(&a.chroma, &shifted_chroma(&b.chroma, shift)))
+                    .flatten()
+            });
+        let Some(shifted) =
+            shifted.filter(|v| *v >= original + 0.12 && (keys.is_some() || *v >= 0.80))
+        else {
+            continue;
+        };
+        if best.is_none_or(|(score, _)| shifted > score) {
+            best = Some((shifted, shift));
+        }
+    }
+    if let Some((_, shift)) = best {
+        plan.b_pitch_shift_semitones = f32::from(shift);
+        plan.b_pitch_return_ratio = (first_vocal - 0.04).min(0.90);
+        plan.b_pitch_hold_ratio = (plan.b_pitch_return_ratio - 0.22).min(0.50).max(0.0);
+    }
+}
+
+fn a_vocal_free_range(
+    a: &SegmentAnalysis,
+    lyrics: &[(f64, f64)],
+    plan: &AutoMixPlan,
+    timeline: &OverlapTimeline,
+    range: (f64, f64),
+) -> bool {
+    let mut spans = resolved_vocal_spans(a, lyrics);
+    spans.extend(a.vocal_spans.iter().copied());
+    // Capture must honor activity evidence even when lyrics or proxy spans exist.
+    for (i, &activity) in a.vocal_activity_10hz.iter().enumerate() {
+        let start = i as f64 * 0.1;
+        if activity.is_finite() && activity > 0.55 && start < a.window_duration_sec {
+            spans.push((
+                a.window_offset_sec + start,
+                a.window_offset_sec + (start + 0.1).min(a.window_duration_sec),
+            ));
+        }
+    }
+    spans.retain(|(start, end)| start.is_finite() && end.is_finite() && end > start);
+    if spans.is_empty() && a.vocal_boundary_sec.is_finite() {
+        spans.push((a.window_offset_sec, a.vocal_boundary_sec));
+    }
+    let start = timeline.unfolded_at(plan, false, range.0);
+    let end = timeline.unfolded_at(plan, false, range.1);
+    for (s, e) in spans {
+        if !s.is_finite() || !e.is_finite() || e <= s {
+            continue;
+        }
+        if s < end && e > start {
+            return false;
+        }
+        if let Some(loop_plan) = plan.a_loop_extension {
+            let len = loop_plan.loop_end_sec - loop_plan.loop_start_sec;
+            let (s, e) = (
+                s.max(loop_plan.loop_start_sec),
+                e.min(loop_plan.loop_end_sec),
+            );
+            if s < e
+                && (1..=loop_plan.repeat_count)
+                    .any(|r| s + f64::from(r) * len < end && e + f64::from(r) * len > start)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn arrange_beat_roll(plan: &mut AutoMixPlan, a: &SegmentAnalysis, lyrics: &[(f64, f64)]) {
+    plan.a_beat_roll = None;
+    if !plan.strategy.is_beatmatched()
+        || a.ending_kind != MixEndingKind::Hard
+        || plan.mix_duration_sec < 6.0
+    {
+        return;
+    }
+    let timeline = OverlapTimeline::new(plan);
+    if !activity_mean(
+        a,
+        &a.drum_activity_10hz,
+        plan,
+        &timeline,
+        false,
+        (0.65, 1.0),
+    )
+    .is_some_and(|d| d > f64::from(0.55_f32))
+    {
+        return;
+    }
+    let Some(bpm) = local_overlap_bpm(a, plan.a_mix_start_sec, plan.a_mix_end_sec) else {
+        return;
+    };
+    let eff_a_bpm = f64::from(bpm) * plan.deck_a_tempo_at(0.82);
+    let beat_sec = (60.0 / eff_a_bpm).clamp(0.30, 0.85);
+    let end_p = 0.93;
+    let target = (end_p - 2.0 * beat_sec / plan.mix_duration_sec).clamp(0.72, 0.84);
+    let mut beats: Vec<_> = a
+        .beats_sec
+        .iter()
+        .copied()
+        .filter(|t| t.is_finite())
+        .collect();
+    if let Some(loop_plan) = plan.a_loop_extension {
+        let len = loop_plan.loop_end_sec - loop_plan.loop_start_sec;
+        for r in 1..=loop_plan.repeat_count {
+            beats.extend(
+                a.beats_sec
+                    .iter()
+                    .filter(|t| **t >= loop_plan.loop_start_sec && **t < loop_plan.loop_end_sec)
+                    .map(|t| *t + f64::from(r) * len),
+            );
+        }
+    }
+    let start_p = beats
+        .into_iter()
+        .map(|t| timeline.progress_at(plan, false, t))
+        .filter(|p| (0.72..=0.84).contains(p))
+        .min_by(|a, b| (a - target).abs().total_cmp(&(b - target).abs()));
+    if let Some(start_p) = start_p {
+        // DSP locks the preceding half-beat; allow 20ms for frame rounding and seams.
+        let capture_start_p = (start_p - (0.5 * beat_sec + 0.02) / plan.mix_duration_sec).max(0.0);
+        if !a_vocal_free_range(a, lyrics, plan, &timeline, (capture_start_p, end_p)) {
+            return;
+        }
+        plan.a_beat_roll = Some(BeatRollPlan {
+            start_p,
+            end_p,
+            beat_sec,
+            subdivisions: 2,
+        });
+    }
+}
+
+fn refresh_loop_window(plan: &mut AutoMixPlan) {
+    let Some(loop_plan) = plan.a_loop_extension else {
+        return;
+    };
+    let source_end = plan.a_mix_end_sec.min(loop_plan.loop_end_sec);
+    let source_length = source_end - plan.a_mix_start_sec;
+    let advance = OverlapTimeline::new(plan).a[32] - plan.a_mix_start_sec;
+    if plan.a_mix_start_sec > loop_plan.loop_start_sec + 1e-6
+        || (plan.a_mix_end_sec - loop_plan.loop_end_sec).abs() > 1e-6
+        || advance <= source_length + 1e-6
+        || (advance - source_length - loop_plan.extra_duration_sec()).abs() > 1e-5
+    {
+        plan.a_loop_extension = None;
+        plan.mix_duration_sec = plan.mix_duration_sec.min(source_length.max(0.0));
+        plan.a_mix_end_sec = plan.a_mix_start_sec + plan.mix_duration_sec;
+        if plan.mix_duration_sec < 2.5 {
+            *plan = AutoMixPlan::gapless(plan.a_mix_end_sec);
+        }
+    }
+}
+
+fn vocal_duck_spans(
+    spans: &[(f64, f64)],
+    plan: &AutoMixPlan,
+    timeline: &OverlapTimeline,
+) -> Vec<(f32, f32)> {
+    if plan.strategy == TransitionStrategy::Gapless || plan.mix_duration_sec <= 0.0 {
+        return Vec::new();
+    }
+    let mut intervals: Vec<_> = spans
+        .iter()
+        .filter_map(|&(start, end)| {
+            if !start.is_finite()
+                || !end.is_finite()
+                || end <= start
+                || end <= timeline.b[0]
+                || start >= timeline.b[32]
+            {
+                return None;
+            }
+            let start =
+                (timeline.progress_at(plan, true, start) - 0.08 / plan.mix_duration_sec).max(0.0);
+            let end =
+                (timeline.progress_at(plan, true, end) + 0.16 / plan.mix_duration_sec).min(1.0);
+            Some((start, end))
+        })
+        .collect();
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f32, f32)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        let (start, end) = (start as f32, end as f32);
+        if end <= start {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
 }
 
 /// Clip and union intervals before intersecting decks, so duplicate/overlapping
@@ -524,18 +1162,244 @@ fn plan_level_match(
     )
 }
 
+/// Calibrate only excessive incoming bass; never boost an unknown or quieter band.
+pub fn compute_b_low_trim_db(
+    raw_low_diff_db: Option<f32>,
+    rg_a_db: f32,
+    rg_b_db: f32,
+    b_level_match_db: f32,
+) -> f32 {
+    let Some(raw_low_diff_db) = raw_low_diff_db else {
+        return 0.0;
+    };
+    if ![raw_low_diff_db, rg_a_db, rg_b_db, b_level_match_db]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        return 0.0;
+    }
+    let excess = f64::from(raw_low_diff_db) + f64::from(rg_b_db) + f64::from(b_level_match_db)
+        - f64::from(rg_a_db);
+    -((excess - 1.5) * 0.75).clamp(0.0, 6.0) as f32
+}
+
 pub fn update_plan_replay_gain(plan: &mut AutoMixPlan, rg_a: f32, rg_b: f32) {
-    if plan.level_match_source_db.is_none() {
+    let rg_a_db = 20.0 * rg_a.max(1e-6).log10();
+    let rg_b_db = 20.0 * rg_b.max(1e-6).log10();
+    if plan.level_match_source_db.is_some() {
+        let (gain, release) = level_match_from_raw(
+            plan.level_match_source_db,
+            plan.level_match_b_peak,
+            rg_a_db,
+            rg_b_db,
+        );
+        plan.b_level_match_db = gain;
+        plan.b_level_release_sec = release;
+    }
+    plan.b_low_trim_db = compute_b_low_trim_db(
+        plan.low_band_source_diff_db,
+        rg_a_db,
+        rg_b_db,
+        plan.b_level_match_db,
+    );
+}
+
+/// Reproject arrangement after the execution window, tempo ramp or decoded B
+/// cue changes. Keep the finalized loudness match; only arrangement is refreshed.
+pub fn refresh_plan_arrangement(
+    plan: &mut AutoMixPlan,
+    a: Option<&SegmentAnalysis>,
+    b: Option<&SegmentAnalysis>,
+    b_lyric_spans: &[(f64, f64)],
+    ctx: PlanContext,
+) {
+    refresh_loop_window(plan);
+    if plan.strategy == TransitionStrategy::Gapless || plan.mix_duration_sec <= 0.0 {
+        reset_pitch_bridge(plan);
+        plan.a_loop_extension = None;
+        plan.a_beat_roll = None;
         return;
     }
-    let (gain, release) = level_match_from_raw(
-        plan.level_match_source_db,
-        plan.level_match_b_peak,
-        20.0 * rg_a.max(1e-6).log10(),
-        20.0 * rg_b.max(1e-6).log10(),
+    let pitch_requested = plan.b_pitch_shift_semitones.abs() > 0.01;
+    let roll_requested = plan.a_beat_roll.is_some();
+    let (Some(a), Some(b)) = (a, b) else {
+        reset_pitch_bridge(plan);
+        plan.a_beat_roll = None;
+        if !b_lyric_spans.is_empty() {
+            let timeline = OverlapTimeline::new(plan);
+            plan.a_vocal_duck_spans = vocal_duck_spans(b_lyric_spans, plan, &timeline);
+            if plan.a_vocal_duck_spans.is_empty() {
+                plan.a_vocal_duck_db = 0.0;
+            }
+        }
+        plan.b_low_trim_db = compute_b_low_trim_db(
+            plan.low_band_source_diff_db,
+            ctx.a_replay_gain_db,
+            ctx.b_replay_gain_db,
+            plan.b_level_match_db,
+        );
+        return;
+    };
+    if pitch_requested {
+        arrange_pitch_bridge(plan, a, b, b_lyric_spans);
+    }
+    let timeline = OverlapTimeline::new(plan);
+    let a_mean = |curve: &[f32], range| activity_mean(a, curve, plan, &timeline, false, range);
+    let b_mean = |curve: &[f32], range| activity_mean(b, curve, plan, &timeline, true, range);
+    let a_bass_tail = a_mean(&a.bass_activity_10hz, (0.55, 1.0));
+    let a_drums_tail = a_mean(&a.drum_activity_10hz, (0.65, 1.0));
+    let b_bass_head = b_mean(&b.bass_activity_10hz, (0.0, 0.25));
+    let b_drums_head = b_mean(&b.drum_activity_10hz, (0.0, 0.25));
+    let b_drums_opening = b_mean(
+        &b.drum_activity_10hz,
+        (0.0, (0.75 / plan.mix_duration_sec).min(0.25)),
     );
-    plan.b_level_match_db = gain;
-    plan.b_level_release_sec = release;
+    let b_bass_tail = b_mean(&b.bass_activity_10hz, (0.65, 1.0));
+    let late_bass = b_bass_head
+        .zip(b_bass_tail)
+        .is_some_and(|(head, tail)| head < 0.35 && tail > 0.45 && tail - head > 0.25);
+    let handoff_profile = if matches!(
+        a.ending_kind,
+        MixEndingKind::RingOut | MixEndingKind::FadeOut
+    ) {
+        HandoffTimelineProfile::AmbientBed
+    } else if late_bass || a_bass_tail.is_some_and(|bass| bass > 0.65) {
+        HandoffTimelineProfile::BassLast
+    } else if b_drums_head.is_some_and(|drums| drums > 0.55)
+        && b_bass_head.is_some_and(|bass| bass < 0.50)
+    {
+        HandoffTimelineProfile::DrumFirst
+    } else if b_drums_head.is_some_and(|drums| drums < 0.25)
+        && b_bass_head.is_some_and(|bass| bass < 0.30)
+    {
+        HandoffTimelineProfile::AmbientBed
+    } else {
+        HandoffTimelineProfile::Balanced
+    };
+
+    // Derive fresh seeds so repeated refreshes never retain stale progress
+    // coordinates or repeatedly narrow/widen an already arranged ramp.
+    let mut bass_swap_center = plan.handoff_ratio.clamp(0.35, 0.65);
+    let mut bass_swap_width = if plan.strategy.is_beatmatched() {
+        known_bpm(b.bpm).map_or(0.18, |bpm| {
+            (60.0 / (f64::from(bpm) * plan.b_start_tempo_ratio * plan.mix_duration_sec))
+                .clamp(0.05, 0.20)
+        })
+    } else {
+        0.18
+    };
+    if plan.strategy == TransitionStrategy::BeatmatchBassSwap && !b.bass_activity_10hz.is_empty() {
+        let mut best = None;
+        for &beat in &b.beats_sec {
+            if !beat.is_finite() || beat <= timeline.b[0] || beat >= timeline.b[32] {
+                continue;
+            }
+            let p = timeline.progress_at(plan, true, beat);
+            if !(0.38..=0.64).contains(&p) {
+                continue;
+            }
+            let range = (p, (p + 0.18 / plan.mix_duration_sec).min(1.0));
+            let Some(bass) = b_mean(&b.bass_activity_10hz, range).filter(|bass| *bass >= 0.35)
+            else {
+                continue;
+            };
+            if !activity_at(b, &b.bass_activity_10hz, beat).is_some_and(|bass| bass >= 0.35) {
+                continue;
+            }
+            let drums = b_mean(&b.drum_activity_10hz, range).unwrap_or(0.5);
+            let score = bass + 0.15 * drums - 0.25 * (p - 0.5).abs();
+            if best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, p));
+            }
+        }
+        if let Some((_, center)) = best {
+            bass_swap_center = center;
+        }
+        let range = (
+            (bass_swap_center - 0.06).max(0.0),
+            (bass_swap_center + 0.10).min(1.0),
+        );
+        if let Some((a_bass, b_bass)) =
+            a_mean(&a.bass_activity_10hz, range).zip(b_mean(&b.bass_activity_10hz, range))
+        {
+            let dense = a_bass > 0.55
+                && b_bass > 0.55
+                && a_mean(&a.drum_activity_10hz, range).is_some_and(|d| d > 0.50)
+                && b_mean(&b.drum_activity_10hz, range).is_some_and(|d| d > 0.50);
+            bass_swap_width = if dense {
+                (bass_swap_width * 0.65).clamp(0.045, 0.095)
+            } else {
+                (bass_swap_width * 1.15).clamp(0.10, 0.16)
+            };
+        }
+    }
+    plan.handoff_profile = handoff_profile;
+    plan.bass_swap_center = bass_swap_center;
+    plan.bass_swap_width = bass_swap_width;
+
+    let b_vocals = resolved_vocal_spans(b, b_lyric_spans);
+    plan.a_vocal_duck_spans = vocal_duck_spans(&b_vocals, plan, &timeline);
+    plan.a_vocal_duck_db = if plan.a_vocal_duck_spans.is_empty() {
+        0.0
+    } else {
+        let harmony = plan_harmony(a, b, plan, local_harmonic_compatibility(a, b, plan));
+        let distance = a
+            .camelot_key
+            .zip(b.camelot_key)
+            .map(|(a, b)| a.wheel_distance(shifted_key(b, plan.b_pitch_shift_semitones as i8)));
+        if harmony < 0.5 || distance.is_some_and(|d| d >= 3) {
+            -8.0
+        } else if harmony >= 0.8 && distance.is_none_or(|d| d <= 1) {
+            -4.5
+        } else {
+            -6.5
+        }
+    };
+    plan.echo_feedback = a_drums_tail.map_or(0.36, |density| {
+        let decay_bonus = if matches!(
+            a.ending_kind,
+            MixEndingKind::RingOut | MixEndingKind::FadeOut
+        ) {
+            0.02
+        } else {
+            0.0
+        };
+        (0.43 - 0.17 * density + decay_bonus).clamp(0.24, 0.44) as f32
+    });
+    let immediate_vocal = plan
+        .a_vocal_duck_spans
+        .first()
+        .is_some_and(|&(start, _)| f64::from(start) * plan.mix_duration_sec <= 0.65);
+    plan.b_spatial_entry = if b_drums_head
+        .zip(b_drums_opening)
+        .is_some_and(|(head, opening)| head.max(opening) <= 0.62)
+        && !immediate_vocal
+    {
+        match plan.strategy {
+            TransitionStrategy::SmoothEnergyFade => 0.50,
+            TransitionStrategy::SmartReverbFade => 0.60,
+            TransitionStrategy::SmartEchoFade => 0.45,
+            TransitionStrategy::BeatmatchFilterSweep => 0.32,
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+    plan.low_band_source_diff_db = (a.low_band_rms_db.is_finite()
+        && b.low_band_rms_db.is_finite()
+        && a.low_band_rms_db > -55.0
+        && b.low_band_rms_db > -55.0)
+        .then_some(b.low_band_rms_db - a.low_band_rms_db);
+    plan.b_low_trim_db = compute_b_low_trim_db(
+        plan.low_band_source_diff_db,
+        ctx.a_replay_gain_db,
+        ctx.b_replay_gain_db,
+        plan.b_level_match_db,
+    );
+    if roll_requested {
+        // Window or tempo changes must recheck the complete pre-roll capture, too.
+        arrange_beat_roll(plan, a, &[]);
+    }
 }
 
 /// Synchronized log-rate endpoints; any shift that cannot fit gently in the
@@ -723,7 +1587,43 @@ impl MixSearch<'_> {
             echo_delay_sec: echo_delay(self.a),
             bass_swap_center: 0.5,
             bass_swap_width: 0.18,
+            handoff_profile: HandoffTimelineProfile::Balanced,
+            a_vocal_duck_spans: Vec::new(),
+            a_vocal_duck_db: 0.0,
+            b_spatial_entry: 0.0,
+            b_low_trim_db: 0.0,
+            low_band_source_diff_db: None,
+            echo_feedback: 0.36,
+            b_pitch_shift_semitones: 0.0,
+            b_pitch_hold_ratio: 0.50,
+            b_pitch_return_ratio: 0.90,
+            a_loop_extension: None,
+            a_beat_roll: None,
         }
+    }
+
+    fn arrange(&self, plan: &mut AutoMixPlan) {
+        if self.style != AutoMixStyle::Smooth {
+            arrange_pitch_bridge(plan, self.a, self.b, self.b_lyric_spans);
+        } else {
+            reset_pitch_bridge(plan);
+        }
+        if self.style == AutoMixStyle::Dj {
+            arrange_beat_roll(plan, self.a, self.a_lyric_spans);
+        } else {
+            plan.a_beat_roll = None;
+        }
+        refresh_plan_arrangement(
+            plan,
+            Some(self.a),
+            Some(self.b),
+            self.b_lyric_spans,
+            PlanContext {
+                a_replay_gain_db: self.replay_gain_a_db,
+                b_replay_gain_db: self.replay_gain_b_db,
+                ..PlanContext::default()
+            },
+        );
     }
 
     fn max_tail_trim(&self) -> f64 {
@@ -734,9 +1634,8 @@ impl MixSearch<'_> {
         }
     }
 
-    fn consider(&mut self, plan: AutoMixPlan, phrase_beats: Option<u8>, octave_match: bool) {
-        let b_end = plan.b_start_sec
-            + plan.mix_duration_sec * (plan.b_start_tempo_ratio + plan.b_end_tempo_ratio) * 0.5;
+    fn consider(&mut self, mut plan: AutoMixPlan, phrase_beats: Option<u8>, octave_match: bool) {
+        let b_end = OverlapTimeline::new(&plan).b[32];
         if !plan_is_safe(&plan, self.duration_a)
             || plan.a_mix_start_sec < self.min_a_mix_start_sec - 1e-6
             || b_end > self.duration_b
@@ -774,16 +1673,28 @@ impl MixSearch<'_> {
             // high prior to promote a prolonged two-vocal collision.
             return;
         }
+        if self.style != AutoMixStyle::Smooth {
+            arrange_pitch_bridge(&mut plan, self.a, self.b, self.b_lyric_spans);
+        }
         let score = self
             .score(&plan, vocal_overlap, phrase_beats, octave_match)
             .total();
         if score.is_finite() && self.best.as_ref().is_none_or(|(best, _)| score > *best) {
-            self.best = Some((score, plan));
+            self.arrange(&mut plan);
+            if plan_is_safe(&plan, self.duration_a) {
+                self.best = Some((score, plan));
+            }
         }
     }
 
     fn beatmatch_candidates(&mut self, b_start_ratio: f64) {
-        let beat_sec = 60.0 / (f64::from(self.b.bpm) * b_start_ratio);
+        let seed_bpm = local_overlap_bpm(
+            self.b,
+            self.b_intro_floor,
+            self.b_intro_floor + self.profile.max_mix_duration_sec,
+        )
+        .unwrap_or(self.b.bpm);
+        let beat_sec = 60.0 / (f64::from(seed_bpm) * b_start_ratio);
         let max_dur = self.profile.max_mix_duration_sec;
         let phrase_duration = |beats: f64| (beats * beat_sec).clamp(4.0, max_dur);
         let earliest_start = (self.a_eff_end - self.profile.max_outro_entry_sec)
@@ -825,13 +1736,23 @@ impl MixSearch<'_> {
             6,
             &b_targets,
         );
-        let octave_match =
-            (f64::from(self.a.bpm) / f64::from(self.b.bpm) - b_start_ratio).abs() > 1e-6;
         for a_start in a_cues {
             for &b_start in &b_cues {
+                let Some((local_a, local_b)) = local_overlap_bpm(self.a, a_start, self.a_eff_end)
+                    .zip(local_overlap_bpm(self.b, b_start, b_start + max_dur))
+                else {
+                    continue;
+                };
+                let Some((local_ratio, _)) =
+                    best_tempo_match_ratio_for_style(local_a, local_b, self.style)
+                else {
+                    continue;
+                };
+                let local_beat_sec = 60.0 / (f64::from(local_b) * local_ratio);
                 for &phrase_beats in self.profile.phrase_beats {
-                    let a_end =
-                        (a_start + phrase_duration(f64::from(phrase_beats))).min(self.a_eff_end);
+                    let a_end = (a_start
+                        + (f64::from(phrase_beats) * local_beat_sec).clamp(4.0, max_dur))
+                    .min(self.a_eff_end);
                     for strategy in [
                         TransitionStrategy::BeatmatchBassSwap,
                         TransitionStrategy::BeatmatchFilterSweep,
@@ -840,23 +1761,167 @@ impl MixSearch<'_> {
                         if plan.mix_duration_sec < 3.5 {
                             continue;
                         }
-                        let (a_end_ratio, b_end_ratio, post_glide_sec) = plan_tempo_glide_for_limit(
-                            b_start_ratio,
-                            plan.mix_duration_sec,
-                            self.profile.max_stretch,
-                        );
-                        plan.b_start_tempo_ratio = b_start_ratio;
-                        plan.a_end_tempo_ratio = a_end_ratio;
-                        plan.b_end_tempo_ratio = b_end_ratio;
-                        plan.b_post_glide_sec = post_glide_sec;
+                        let Some(octave_match) = self.configure_beatmatch_tempo(&mut plan) else {
+                            continue;
+                        };
                         plan.handoff_ratio = downbeats(self.a)
                             .map(|beat| (beat - a_start) / plan.mix_duration_sec)
                             .filter(|p| (0.38..=0.62).contains(p))
                             .min_by(|x, y| (x - 0.5).abs().total_cmp(&(y - 0.5).abs()))
                             .unwrap_or(0.5);
                         plan.bass_swap_center = plan.handoff_ratio;
-                        plan.bass_swap_width = (beat_sec / plan.mix_duration_sec).clamp(0.05, 0.20);
+                        plan.bass_swap_width =
+                            (local_beat_sec / plan.mix_duration_sec).clamp(0.05, 0.20);
                         self.consider(plan, Some(phrase_beats), octave_match);
+                    }
+                }
+            }
+        }
+    }
+
+    fn configure_beatmatch_tempo(&self, plan: &mut AutoMixPlan) -> Option<bool> {
+        let a_bpm = local_overlap_bpm(self.a, plan.a_mix_start_sec, plan.a_mix_end_sec)?;
+        let mut b_bpm = self.b.bpm;
+        for _ in 0..3 {
+            let b_end = OverlapTimeline::new(plan).b[32];
+            b_bpm = local_overlap_bpm(self.b, plan.b_start_sec, b_end)?;
+            let (ratio, _) = best_tempo_match_ratio_for_style(a_bpm, b_bpm, self.style)?;
+            plan.b_start_tempo_ratio = ratio;
+            // A loop's extra source seconds are consumed at the actual glide speed.
+            let source_length = plan.a_mix_end_sec - plan.a_mix_start_sec
+                + plan
+                    .a_loop_extension
+                    .map_or(0.0, |l| l.extra_duration_sec());
+            for _ in 0..12 {
+                let (a_end, b_end, post) = plan_tempo_glide_for_limit(
+                    ratio,
+                    plan.mix_duration_sec,
+                    self.profile.max_stretch,
+                );
+                plan.a_end_tempo_ratio = a_end;
+                plan.b_end_tempo_ratio = b_end;
+                plan.b_post_glide_sec = post;
+                if plan.a_loop_extension.is_none() {
+                    break;
+                }
+                let advance = OverlapTimeline::new(plan).a[32] - plan.a_mix_start_sec;
+                let duration = plan.mix_duration_sec * source_length / advance;
+                if (duration - plan.mix_duration_sec).abs() < 1e-10 {
+                    break;
+                }
+                plan.mix_duration_sec = duration;
+            }
+        }
+        plan.a_bpm = Some(a_bpm);
+        plan.b_bpm = Some(b_bpm);
+        Some((f64::from(a_bpm) / f64::from(b_bpm) - plan.b_start_tempo_ratio).abs() > 1e-6)
+    }
+
+    fn loop_extension_candidates(&mut self) {
+        if self.style == AutoMixStyle::Smooth {
+            return;
+        }
+        let last_vocal = self.a_last_vocal_end();
+        let earliest = (self.a_eff_end - self.profile.max_outro_entry_sec)
+            .max(self.duration_a * 0.5)
+            .max(self.min_a_mix_start_sec);
+        let clean_runway = self.a_eff_end - last_vocal.max(earliest);
+        if self.a_eff_end - last_vocal >= 7.0
+            && !(self.a.ending_kind == MixEndingKind::Hard && clean_runway < 7.0)
+        {
+            return;
+        }
+        let beats_allowed = self.a.bpm_confidence.is_finite()
+            && self.b.bpm_confidence.is_finite()
+            && self.a.bpm_confidence >= MIN_BPM_CONFIDENCE
+            && self.b.bpm_confidence >= MIN_BPM_CONFIDENCE
+            && has_usable_beat_grid(self.a, self.duration_a)
+            && has_usable_beat_grid(self.b, self.duration_b)
+            && permits_beatmatching(self.a, self.duration_a)
+            && permits_beatmatching(self.b, self.duration_b);
+        let mut protected = resolved_vocal_spans(self.a, self.a_lyric_spans);
+        protected.extend(self.a.vocal_spans.iter().copied());
+        protected.extend(self.a_lyric_spans.iter().copied());
+        let units: Vec<_> = self
+            .a
+            .loop_units
+            .iter()
+            .copied()
+            .filter(|unit| {
+                let len = unit.end_sec - unit.start_sec;
+                unit.start_sec.is_finite()
+                    && unit.end_sec.is_finite()
+                    && unit.confidence.is_finite()
+                    && unit.confidence >= 0.55
+                    && (1.2..=5.0).contains(&len)
+                    && unit.start_sec >= last_vocal
+                    && unit.start_sec >= earliest
+                    && unit.end_sec <= self.a_eff_end
+                    && !protected.iter().any(|&(s, e)| {
+                        s.is_finite() && e.is_finite() && s < unit.end_sec && e > unit.start_sec
+                    })
+            })
+            .collect();
+        let entries = self.b_entries();
+        let b_cues = cue_candidates(
+            self.b,
+            (self.b_intro_floor - 0.15).max(0.0),
+            self.b_safe_intro_cap(),
+            6,
+            &entries,
+        );
+        for unit in units {
+            let mut starts = cue_candidates(
+                self.a,
+                earliest.max(last_vocal),
+                unit.start_sec,
+                5,
+                &[last_vocal, unit.start_sec],
+            );
+            if starts.iter().all(|s| (*s - unit.start_sec).abs() > 1e-6) {
+                starts.push(unit.start_sec);
+            }
+            for repeats in 1..=2 {
+                let extension = LoopExtensionPlan {
+                    loop_start_sec: unit.start_sec,
+                    loop_end_sec: unit.end_sec,
+                    repeat_count: repeats,
+                    crossfade_ms: 16.0,
+                };
+                if extension.extra_duration_sec() > 8.0 {
+                    continue;
+                }
+                for &a_start in &starts {
+                    for strategy in [
+                        TransitionStrategy::BeatmatchBassSwap,
+                        TransitionStrategy::BeatmatchFilterSweep,
+                        TransitionStrategy::SmartReverbFade,
+                        TransitionStrategy::SmoothEnergyFade,
+                    ] {
+                        let beatmatched = strategy.is_beatmatched();
+                        if beatmatched
+                            && (!beats_allowed
+                                || !downbeats(self.a).any(|beat| (beat - a_start).abs() < 1e-6))
+                        {
+                            continue;
+                        }
+                        for &b_start in if beatmatched { &b_cues } else { &entries } {
+                            let mut plan = self.candidate(strategy, a_start, unit.end_sec, b_start);
+                            plan.a_loop_extension = Some(extension);
+                            plan.mix_duration_sec += extension.extra_duration_sec();
+                            let octave = if beatmatched {
+                                let Some(octave) = self.configure_beatmatch_tempo(&mut plan) else {
+                                    continue;
+                                };
+                                octave
+                            } else {
+                                false
+                            };
+                            if plan.mix_duration_sec < 4.5 {
+                                continue;
+                            }
+                            self.consider(plan, None, octave);
+                        }
                     }
                 }
             }
@@ -907,6 +1972,9 @@ impl MixSearch<'_> {
                     }
                 }
             }
+        }
+        for boundary in phrase_boundaries_in(self.b, self.b_intro_floor, cap) {
+            push_unique(&mut entries, boundary);
         }
         entries.sort_by(f64::total_cmp);
         entries
@@ -986,6 +2054,17 @@ impl MixSearch<'_> {
                         }
                     }
                 }
+                for boundary in phrase_boundaries_in(self.a, earliest_start, self.a_eff_end) {
+                    for start in [boundary, boundary - duration] {
+                        if start >= earliest_start
+                            && start + min_duration <= self.a_eff_end + 1e-6
+                            && start + duration >= self.a_eff_end - self.max_tail_trim() - 1e-6
+                            && a_starts.iter().all(|&s| (s - start).abs() > 0.05)
+                        {
+                            a_starts.push(start);
+                        }
+                    }
+                }
                 for a_start in a_starts {
                     let a_end = (a_start + duration).min(self.a_eff_end);
                     if a_start < self.min_a_mix_start_sec - 1e-6
@@ -1005,9 +2084,8 @@ impl MixSearch<'_> {
         }
     }
 
-    fn preferred_duration(&self, plan: &AutoMixPlan) -> f64 {
+    fn preferred_duration(&self, plan: &AutoMixPlan, harmony: f32) -> f64 {
         if plan.strategy.is_beatmatched() {
-            let harmony = harmonic_compatibility(self.a, self.b);
             let vocal_start = self.b_first_vocal_start().unwrap_or(self.duration_b);
             let vocal_room = vocal_start - plan.b_start_sec;
             let beats = if self.style == AutoMixStyle::Dj && harmony >= 0.8 && vocal_room >= 12.0 {
@@ -1019,7 +2097,8 @@ impl MixSearch<'_> {
             } else {
                 8.0
             };
-            return (beats * 60.0 / (f64::from(self.b.bpm) * plan.b_start_tempo_ratio))
+            return (beats * 60.0
+                / (f64::from(plan.b_bpm.unwrap_or(self.b.bpm)) * plan.b_start_tempo_ratio))
                 .clamp(4.0, self.profile.max_mix_duration_sec);
         }
         let (min_duration, max_duration) = self.fade_duration_range(plan.strategy);
@@ -1109,7 +2188,8 @@ impl MixSearch<'_> {
                         + 4.0 * plan.deck_b_tempo_at(mid_p)
                         + plan.deck_b_tempo_at(p));
             }
-            let a_db = energy_curve_db_at(self.a, a_source_sec)? + f64::from(self.replay_gain_a_db);
+            let a_db = energy_curve_db_at(self.a, a_loop_source_at(plan, a_source_sec))?
+                + f64::from(self.replay_gain_a_db);
             let b_db = energy_curve_db_at(self.b, b_source_sec)?
                 + f64::from(self.replay_gain_b_db)
                 + f64::from(plan.b_level_match_db);
@@ -1157,6 +2237,12 @@ impl MixSearch<'_> {
         octave_match: bool,
     ) -> MixScore {
         let beatmatched = plan.strategy.is_beatmatched();
+        let local_harmony = local_harmonic_compatibility(self.a, self.b, plan);
+        let harmony = plan_harmony(self.a, self.b, plan, local_harmony);
+        let effective_b_key = self
+            .b
+            .camelot_key
+            .map(|key| shifted_key(key, plan.b_pitch_shift_semitones as i8));
         let a_last_vocal = self.a_last_vocal_end();
         let has_long_outro =
             self.profile.allow_early_outro_exit && self.a_eff_end - a_last_vocal > 10.0;
@@ -1221,11 +2307,14 @@ impl MixSearch<'_> {
             0.12
         };
         let clashing_fade = !beatmatched
-            && self
-                .a
-                .camelot_key
-                .zip(self.b.camelot_key)
-                .is_some_and(|(a, b)| a.wheel_distance(b) >= 3);
+            && if local_harmony.is_some() {
+                harmony < 0.5
+            } else {
+                self.a
+                    .camelot_key
+                    .zip(effective_b_key)
+                    .is_some_and(|(a, b)| a.wheel_distance(b) >= 3)
+            };
         // Spacious fades are a soft preference once two audible keys conflict;
         // their mild exposure cost must be able to shorten the overlap.
         let duration_fit_weight = if clashing_fade { 0.04 } else { 0.12 };
@@ -1245,7 +2334,7 @@ impl MixSearch<'_> {
             intro_skip,
             ending_match: self.ending_score(plan.strategy),
             duration_fit: -duration_fit_weight
-                * (plan.mix_duration_sec - self.preferred_duration(plan)).abs(),
+                * (plan.mix_duration_sec - self.preferred_duration(plan, harmony)).abs(),
             tail_preservation: -tail_penalty * (self.a_eff_end - plan.a_mix_end_sec).max(0.0),
             ..MixScore::default()
         };
@@ -1263,7 +2352,19 @@ impl MixSearch<'_> {
             } else {
                 0.6
             };
-            if let (Some(ka), Some(kb)) = (self.a.camelot_key, self.b.camelot_key) {
+            if local_harmony.is_some() {
+                let distance_cost = ((0.9 - f64::from(harmony)) * 6.0).clamp(0.0, 5.0);
+                score.harmonic_clash =
+                    -(0.03 * distance_cost * plan.mix_duration_sec * weight).min(4.0);
+                let threshold = if self.style == AutoMixStyle::Dj {
+                    0.25
+                } else {
+                    0.55
+                };
+                if weight == 1.0 && harmony < threshold {
+                    score.harmonic_clash -= 1.0;
+                }
+            } else if let (Some(ka), Some(kb)) = (self.a.camelot_key, effective_b_key) {
                 let distance = ka.wheel_distance(kb);
                 if distance > 1 {
                     score.harmonic_clash =
@@ -1271,7 +2372,6 @@ impl MixSearch<'_> {
                 }
             } else {
                 // Retain a conservative chroma fallback when no key was detected.
-                let harmony = harmonic_compatibility(self.a, self.b);
                 score.harmonic_clash =
                     -0.08 * f64::from(1.0 - harmony) * plan.mix_duration_sec * weight;
                 let threshold = if self.style == AutoMixStyle::Dj {
@@ -1287,15 +2387,22 @@ impl MixSearch<'_> {
                 -self.profile.stretch_penalty * (plan.b_start_tempo_ratio - 1.0).abs() * 100.0;
             score.octave_match = if octave_match { -0.5 } else { 0.0 };
             if let Some(beats) = phrase_beats {
-                let phrase_sec =
-                    f64::from(beats) * 60.0 / (f64::from(self.b.bpm) * plan.b_start_tempo_ratio);
+                let phrase_sec = f64::from(beats) * 60.0
+                    / (f64::from(plan.b_bpm.unwrap_or(self.b.bpm)) * plan.b_start_tempo_ratio);
                 if beats >= 12 && (plan.mix_duration_sec - phrase_sec).abs() < 1e-9 {
                     score.phrase_fit = 0.4;
                 }
             }
-        } else if let (Some(a), Some(b)) = (self.a.camelot_key, self.b.camelot_key) {
-            let distance = a.wheel_distance(b);
-            if distance >= 3 {
+        } else {
+            let distance_cost = if local_harmony.is_some() {
+                (harmony < 0.5).then_some(f64::from(1.0 - harmony) * 5.0)
+            } else {
+                self.a.camelot_key.zip(effective_b_key).and_then(|(a, b)| {
+                    let distance = a.wheel_distance(b);
+                    (distance >= 3).then_some(f64::from(distance.saturating_sub(1)))
+                })
+            };
+            if let Some(distance_cost) = distance_cost {
                 // Fade EQ/tails reduce simultaneous dry-key audibility compared
                 // with a bass swap, but a long dissonant overlap still costs.
                 let audibility_weight = match plan.strategy {
@@ -1305,9 +2412,60 @@ impl MixSearch<'_> {
                     _ => 0.0,
                 };
                 score.harmonic_clash =
-                    -(0.03 * f64::from(distance - 1) * plan.mix_duration_sec * audibility_weight)
-                        .min(1.6);
+                    -(0.03 * distance_cost * plan.mix_duration_sec * audibility_weight).min(1.6);
             }
+        }
+        if !self.a.phrase_boundaries_sec.is_empty() || !self.b.phrase_boundaries_sec.is_empty() {
+            let timeline = OverlapTimeline::new(plan);
+            for (analysis, times) in [
+                (self.a, [plan.a_mix_start_sec, plan.a_mix_end_sec]),
+                (self.b, [plan.b_start_sec, timeline.b[32]]),
+            ] {
+                for time in times {
+                    if !phrase_boundaries_in(analysis, time - 0.35, time + 0.35).is_empty() {
+                        score.phrase_fit += 0.14;
+                    }
+                }
+            }
+        }
+        if !self.a.drum_activity_10hz.is_empty() || !self.b.bass_activity_10hz.is_empty() {
+            let timeline = OverlapTimeline::new(plan);
+            if matches!(
+                plan.strategy,
+                TransitionStrategy::SmartEchoFade | TransitionStrategy::SmartReverbFade
+            ) {
+                if let Some(density) = activity_mean(
+                    self.a,
+                    &self.a.drum_activity_10hz,
+                    plan,
+                    &timeline,
+                    false,
+                    (0.65, 1.0),
+                ) {
+                    score.ending_match -= ((density - 0.62) / 0.38).clamp(0.0, 1.0) * 0.65;
+                }
+            }
+            if plan.strategy == TransitionStrategy::BeatmatchBassSwap
+                && activity_mean(
+                    self.b,
+                    &self.b.bass_activity_10hz,
+                    plan,
+                    &timeline,
+                    true,
+                    (0.38, 0.64),
+                )
+                .is_some_and(|bass| bass < 0.25)
+            {
+                // Prefer a filtered handoff when the entire legal swap window
+                // has no incoming bass; moving the swap cannot create a bassline.
+                score.strategy_prior -= 0.8;
+            }
+        }
+        if plan.b_pitch_shift_semitones.abs() > 0.01 {
+            score.harmonic_clash -= 0.22;
+        }
+        if let Some(loop_plan) = plan.a_loop_extension {
+            score.duration_fit -= 0.35 * f64::from(loop_plan.repeat_count);
         }
         score
     }
@@ -1401,10 +2559,17 @@ fn plan_is_safe(plan: &AutoMixPlan, duration_a: f64) -> bool {
             plan.echo_delay_sec,
             plan.bass_swap_center,
             plan.bass_swap_width,
+            plan.b_pitch_hold_ratio,
+            plan.b_pitch_return_ratio,
         ]
         .iter()
         .all(|value| value.is_finite())
         && plan.b_level_match_db.is_finite()
+        && plan.a_vocal_duck_db.is_finite()
+        && plan.b_spatial_entry.is_finite()
+        && plan.b_low_trim_db.is_finite()
+        && plan.echo_feedback.is_finite()
+        && plan.b_pitch_shift_semitones.is_finite()
         && plan.a_bpm.is_none_or(|bpm| bpm.is_finite() && bpm > 0.0)
         && plan.b_bpm.is_none_or(|bpm| bpm.is_finite() && bpm > 0.0);
     finite
@@ -1421,13 +2586,61 @@ fn plan_is_safe(plan: &AutoMixPlan, duration_a: f64) -> bool {
         && (0.22..=0.48).contains(&plan.echo_delay_sec)
         && (0.35..=0.65).contains(&plan.bass_swap_center)
         && (0.04..=0.25).contains(&plan.bass_swap_width)
+        && (-8.5..=0.0).contains(&plan.a_vocal_duck_db)
+        && (0.0..=0.70).contains(&plan.b_spatial_entry)
+        && (-6.0..=0.0).contains(&plan.b_low_trim_db)
+        && (0.24..=0.44).contains(&plan.echo_feedback)
+        && (-1.0..=1.0).contains(&plan.b_pitch_shift_semitones)
+        && (0.0..=0.95).contains(&plan.b_pitch_hold_ratio)
+        && (plan.b_pitch_hold_ratio..=0.90).contains(&plan.b_pitch_return_ratio)
+        && (plan.b_pitch_shift_semitones.abs() < 0.01
+            || (plan.strategy != TransitionStrategy::Gapless
+                && plan.b_pitch_return_ratio - plan.b_pitch_hold_ratio >= 0.18 - 1e-9))
+        && plan.a_beat_roll.is_none_or(|roll| {
+            plan.strategy.is_beatmatched()
+                && plan.mix_duration_sec >= 6.0
+                && roll.start_p.is_finite()
+                && roll.end_p.is_finite()
+                && roll.beat_sec.is_finite()
+                && (0.70..roll.end_p).contains(&roll.start_p)
+                && roll.end_p <= 0.96
+                && (0.30..=0.85).contains(&roll.beat_sec)
+                && (1..=2).contains(&roll.subdivisions)
+        })
+        && plan.a_loop_extension.is_none_or(|loop_plan| {
+            let len = loop_plan.loop_end_sec - loop_plan.loop_start_sec;
+            plan.strategy != TransitionStrategy::Gapless
+                && loop_plan.loop_start_sec.is_finite()
+                && loop_plan.loop_end_sec.is_finite()
+                && loop_plan.crossfade_ms.is_finite()
+                && (1..=2).contains(&loop_plan.repeat_count)
+                && (1.2..=5.0).contains(&len)
+                && loop_plan.extra_duration_sec() <= 8.0
+                && loop_plan.loop_start_sec >= plan.a_mix_start_sec
+                && loop_plan.loop_end_sec <= duration_a
+                && (loop_plan.loop_end_sec - plan.a_mix_end_sec).abs() < 1e-6
+                && (10.0..=25.0).contains(&loop_plan.crossfade_ms)
+                && ((OverlapTimeline::new(plan).a[32] - plan.a_mix_start_sec)
+                    - (plan.a_mix_end_sec - plan.a_mix_start_sec + loop_plan.extra_duration_sec()))
+                .abs()
+                    < 1e-5
+        })
+        && plan.a_vocal_duck_spans.iter().all(|&(start, end)| {
+            start.is_finite() && end.is_finite() && start >= 0.0 && start < end && end <= 1.0
+        })
+        && plan
+            .a_vocal_duck_spans
+            .windows(2)
+            .all(|pair| pair[0].1 < pair[1].0)
         && (plan.strategy == TransitionStrategy::Gapless
             || ((2.5..=MAX_MIX_DURATION_SEC).contains(&plan.mix_duration_sec)
                 && plan.a_mix_start_sec >= 0.0
                 && plan.a_mix_start_sec < plan.a_mix_end_sec
                 && plan.a_mix_end_sec <= duration_a
-                && (plan.mix_duration_sec - (plan.a_mix_end_sec - plan.a_mix_start_sec)).abs()
-                    < 1e-6
+                && (plan.a_loop_extension.is_some()
+                    || (plan.mix_duration_sec - (plan.a_mix_end_sec - plan.a_mix_start_sec))
+                        .abs()
+                        < 1e-6)
                 && (0.0..=MAX_INTRO_SKIP_SEC_DJ).contains(&plan.b_start_sec)
                 && (0.25..=0.75).contains(&plan.handoff_ratio)
                 && (plan.b_end_tempo_ratio - plan.b_start_tempo_ratio * plan.a_end_tempo_ratio)
@@ -1495,6 +2708,13 @@ mod tests {
             camelot_key: CamelotKey::new(number, is_major),
             energy_curve_10hz: vec![0.5; 320],
             energy_curve_db_10hz: Vec::new(),
+            bar_chromas: Vec::new(),
+            drum_activity_10hz: Vec::new(),
+            bass_activity_10hz: Vec::new(),
+            vocal_activity_10hz: Vec::new(),
+            low_band_rms_db: -70.0,
+            phrase_boundaries_sec: Vec::new(),
+            loop_units: Vec::new(),
         }
     }
 
@@ -1555,6 +2775,18 @@ mod tests {
         assert!((plan.b_end_tempo_ratio - 1.0).abs() <= MAX_BEATMATCH_STRETCH_DJ + 1e-6);
         assert!(plan.a_bpm.is_none_or(|bpm| bpm.is_finite()));
         assert!(plan.b_bpm.is_none_or(|bpm| bpm.is_finite()));
+        assert!((-8.5..=0.0).contains(&plan.a_vocal_duck_db));
+        assert!((0.0..=0.70).contains(&plan.b_spatial_entry));
+        assert!((-6.0..=0.0).contains(&plan.b_low_trim_db));
+        assert!((0.24..=0.44).contains(&plan.echo_feedback));
+        for &(start, end) in &plan.a_vocal_duck_spans {
+            assert!(start.is_finite() && end.is_finite());
+            assert!(0.0 <= start && start < end && end <= 1.0);
+        }
+        assert!(plan
+            .a_vocal_duck_spans
+            .windows(2)
+            .all(|pair| pair[0].1 < pair[1].0));
         if plan.strategy != TransitionStrategy::Gapless {
             assert!(plan.mix_duration_sec >= 2.5);
             assert!(0.0 <= plan.a_mix_start_sec);
@@ -1568,9 +2800,25 @@ mod tests {
                 (plan.b_end_tempo_ratio - plan.b_start_tempo_ratio * plan.a_end_tempo_ratio).abs()
                     < 1e-9
             );
-            assert!(
-                (plan.mix_duration_sec - (plan.a_mix_end_sec - plan.a_mix_start_sec)).abs() < 1e-9
-            );
+            if let Some(loop_plan) = plan.a_loop_extension {
+                let source_length =
+                    plan.a_mix_end_sec - plan.a_mix_start_sec + loop_plan.extra_duration_sec();
+                assert!(
+                    (reference_source_time(plan, false, 1.0)
+                        - plan.a_mix_start_sec
+                        - source_length)
+                        .abs()
+                        < 1e-5
+                );
+                assert!((1..=2).contains(&loop_plan.repeat_count));
+                assert!(loop_plan.loop_start_sec >= plan.a_mix_start_sec);
+                assert_eq!(loop_plan.loop_end_sec, plan.a_mix_end_sec);
+            } else {
+                assert!(
+                    (plan.mix_duration_sec - (plan.a_mix_end_sec - plan.a_mix_start_sec)).abs()
+                        < 1e-9
+                );
+            }
         }
     }
 
@@ -2952,5 +4200,1230 @@ mod tests {
             assert_eq!(plan(&a, &b), expected);
         }
         assert_eq!((a, b), before);
+    }
+
+    fn pitch(index: usize) -> [f32; 12] {
+        let mut chroma = [0.0; 12];
+        chroma[index] = 1.0;
+        chroma
+    }
+
+    // Independent fine midpoint integration checks both source clocks and
+    // their inversions without deriving expected timestamps from the planner.
+    fn reference_source_time(plan: &AutoMixPlan, deck_b: bool, p: f64) -> f64 {
+        let steps = 4096;
+        let source = if deck_b {
+            plan.b_start_sec
+        } else {
+            plan.a_mix_start_sec
+        };
+        source
+            + (0..steps)
+                .map(|i| {
+                    let p_mid = p * (i as f64 + 0.5) / steps as f64;
+                    if deck_b {
+                        plan.deck_b_tempo_at(p_mid)
+                    } else {
+                        plan.deck_a_tempo_at(p_mid)
+                    }
+                })
+                .sum::<f64>()
+                * p
+                * plan.mix_duration_sec
+                / steps as f64
+    }
+
+    #[test]
+    fn local_chroma_follows_modulations_on_both_integrated_source_clocks() {
+        let (mut a, mut b) = pair();
+        let mut candidate =
+            search(&a, &b).candidate(TransitionStrategy::BeatmatchBassSwap, 224.0, 238.0, 2.0);
+        candidate.b_start_tempo_ratio = 0.95;
+        candidate.a_end_tempo_ratio = 1.0 / 0.95;
+        candidate.b_end_tempo_ratio = 1.0;
+        a.bar_chromas = vec![
+            (208.0, pitch(0)),
+            (reference_source_time(&candidate, false, 0.47), pitch(7)),
+        ];
+        b.bar_chromas = vec![
+            (0.0, pitch(0)),
+            (reference_source_time(&candidate, true, 0.47), pitch(7)),
+        ];
+        assert!((local_harmonic_compatibility(&a, &b, &candidate).unwrap() - 1.0).abs() < 1e-6);
+        b.bar_chromas[1].0 = reference_source_time(&candidate, true, 0.70);
+        let similarity = local_harmonic_compatibility(&a, &b, &candidate).unwrap();
+        assert!((similarity - 0.77).abs() < 1e-6, "{similarity}");
+        let timeline = OverlapTimeline::new(&candidate);
+        for deck_b in [false, true] {
+            for p in [0.0, 0.13, 0.5, 0.81, 1.0] {
+                let source = reference_source_time(&candidate, deck_b, p);
+                assert!((timeline.source_at(&candidate, deck_b, p) - source).abs() < 1e-7);
+                assert!((timeline.progress_at(&candidate, deck_b, source) - p).abs() < 1e-7);
+            }
+        }
+    }
+
+    #[test]
+    fn local_modulation_shortens_fades_even_when_global_keys_match() {
+        let mut a = segment(SegmentKind::Outro, 90.0, 8, false);
+        let mut b = segment(SegmentKind::Intro, 130.0, 8, false);
+        a.bar_chromas = vec![(208.0, pitch(0))];
+        b.bar_chromas = vec![(0.0, pitch(0))];
+        let clean = plan(&a, &b);
+        assert!(clean.mix_duration_sec >= 8.0);
+        b.bar_chromas[0].1 = pitch(6);
+        assert_eq!(harmonic_compatibility(&a, &b), 1.0);
+        let clash = plan(&a, &b);
+        assert_ne!(clash.strategy, TransitionStrategy::Gapless);
+        assert!(clash.mix_duration_sec < clean.mix_duration_sec, "{clash:?}");
+        assert!(clash.mix_duration_sec <= 6.5, "{clash:?}");
+        assert_safe(&clash, DURATION);
+    }
+
+    #[test]
+    fn locally_matching_bars_reduce_global_key_clash_cost() {
+        let mut a = segment(SegmentKind::Outro, 120.0, 8, false);
+        let mut b = segment(SegmentKind::Intro, 120.0, 2, false);
+        let candidate =
+            search(&a, &b).candidate(TransitionStrategy::BeatmatchBassSwap, 230.0, 238.0, 2.0);
+        let global_cost = search(&a, &b)
+            .score(&candidate, 0.0, None, false)
+            .harmonic_clash;
+        a.bar_chromas = vec![(208.0, pitch(0))];
+        b.bar_chromas = vec![(0.0, pitch(0))];
+        let local_cost = search(&a, &b)
+            .score(&candidate, 0.0, None, false)
+            .harmonic_clash;
+        assert!(local_cost > global_cost, "{local_cost} <= {global_cost}");
+    }
+
+    #[test]
+    fn uncovered_or_invalid_local_chromas_preserve_legacy_plan() {
+        let (a, b) = pair();
+        let legacy = plan(&a, &b);
+        for case in 0..6 {
+            let (mut a, mut b) = (a.clone(), b.clone());
+            a.bar_chromas = vec![(208.0, pitch(0))];
+            b.bar_chromas = vec![(0.0, pitch(6))];
+            match case {
+                0 => b.bar_chromas[0].0 = 31.0,
+                1 => b.bar_chromas[0].0 = f64::NAN,
+                2 => a.bar_chromas[0].1 = [0.0; 12],
+                3 => a.bar_chromas[0].1[0] = f32::NAN,
+                4 => b.bar_chromas.push((0.0, pitch(1))),
+                _ => a.bar_chromas.clear(),
+            }
+            assert_eq!(plan(&a, &b), legacy, "case {case}");
+        }
+    }
+
+    #[test]
+    fn phrase_boundaries_add_fade_cues_and_reward_aligned_entries() {
+        let mut a = segment(SegmentKind::Outro, 90.0, 8, false);
+        let mut b = segment(SegmentKind::Intro, 130.0, 8, false);
+        let legacy = plan(&a, &b);
+        let a_phrase = legacy.a_mix_start_sec + 0.6;
+        let b_phrase = legacy.b_start_sec + 0.6;
+        a.phrase_boundaries_sec = vec![a_phrase];
+        b.phrase_boundaries_sec = vec![b_phrase];
+        let aligned = plan(&a, &b);
+        assert!(
+            (aligned.a_mix_start_sec - a_phrase).abs() < 1e-6,
+            "{aligned:?}"
+        );
+        assert!((aligned.b_start_sec - b_phrase).abs() < 1e-6, "{aligned:?}");
+        assert_eq!(aligned.a_mix_end_sec, a.effective_boundary_sec);
+        assert_safe(&aligned, DURATION);
+        let search = search(&a, &b);
+        assert!(search.score(&aligned, 0.0, None, false).phrase_fit >= 0.28 - 1e-9);
+    }
+
+    #[test]
+    fn phrase_targets_keep_downbeats_late_start_tail_and_vocal_guards() {
+        let (mut a, mut b) = pair();
+        a.phrase_boundaries_sec = vec![f64::NAN, -1.0, 210.0, 228.3, 232.1, 234.0, 237.0, 245.0];
+        b.phrase_boundaries_sec = vec![-1.0, 0.1, 4.1, 19.0, 21.0, f64::INFINITY];
+        let earliest = 233.1;
+        let result = plan_automix_from_earliest_start(
+            Some(&a),
+            Some(&b),
+            DURATION,
+            DURATION,
+            config(),
+            context(),
+            &[],
+            &[],
+            earliest,
+        );
+        assert_ne!(result.strategy, TransitionStrategy::Gapless);
+        assert!(result.a_mix_start_sec >= earliest);
+        assert!(a.effective_boundary_sec - result.a_mix_end_sec <= 8.0);
+        assert!(result.b_start_sec <= search(&a, &b).b_safe_intro_cap());
+        if result.strategy.is_beatmatched() {
+            assert_downbeat(&a, result.a_mix_start_sec);
+            assert_downbeat(&b, result.b_start_sec);
+        }
+        assert_safe(&result, DURATION);
+        a.vocal_spans = vec![(208.0, DURATION)];
+        a.vocal_boundary_sec = 238.0;
+        b.vocal_spans = vec![(0.0, 32.0)];
+        b.vocal_boundary_sec = 0.0;
+        assert_eq!(plan(&a, &b), AutoMixPlan::gapless(DURATION));
+    }
+
+    #[test]
+    fn bass_swap_waits_for_an_active_incoming_beat_on_the_true_source_clock() {
+        let (mut a, mut b) = pair();
+        a.bass_activity_10hz = vec![0.9; 320];
+        a.drum_activity_10hz = vec![0.9; 320];
+        b.drum_activity_10hz = vec![0.9; 320];
+        b.bass_activity_10hz = (0..320).map(|i| if i < 64 { 0.0 } else { 0.9 }).collect();
+        let search = search(&a, &b);
+        let mut candidate =
+            search.candidate(TransitionStrategy::BeatmatchBassSwap, 230.0, 238.0, 2.0);
+        candidate.b_start_tempo_ratio = 120.0 / 124.0;
+        candidate.a_end_tempo_ratio = 124.0 / 120.0;
+        search.arrange(&mut candidate);
+        let source = reference_source_time(&candidate, true, candidate.bass_swap_center);
+        assert!((0.38..=0.64).contains(&candidate.bass_swap_center));
+        assert!(source >= 6.4, "{candidate:?}");
+        assert!(b.beats_sec.iter().any(|beat| (beat - source).abs() < 1e-6));
+        assert!((0.045..=0.095).contains(&candidate.bass_swap_width));
+        assert_eq!(candidate.handoff_profile, HandoffTimelineProfile::BassLast);
+        assert_safe(&candidate, DURATION);
+    }
+
+    #[test]
+    fn activity_selects_sparse_width_and_all_four_handoff_profiles() {
+        for (a_bass, b_bass, b_drums, ending, expected) in [
+            (
+                0.3,
+                0.4,
+                0.8,
+                MixEndingKind::Unknown,
+                HandoffTimelineProfile::DrumFirst,
+            ),
+            (
+                0.8,
+                0.7,
+                0.8,
+                MixEndingKind::Unknown,
+                HandoffTimelineProfile::BassLast,
+            ),
+            (
+                0.3,
+                0.1,
+                0.1,
+                MixEndingKind::Unknown,
+                HandoffTimelineProfile::AmbientBed,
+            ),
+            (
+                0.3,
+                0.7,
+                0.5,
+                MixEndingKind::Unknown,
+                HandoffTimelineProfile::Balanced,
+            ),
+            (
+                0.8,
+                0.8,
+                0.8,
+                MixEndingKind::RingOut,
+                HandoffTimelineProfile::AmbientBed,
+            ),
+            (
+                0.8,
+                0.8,
+                0.8,
+                MixEndingKind::FadeOut,
+                HandoffTimelineProfile::AmbientBed,
+            ),
+        ] {
+            let (mut a, mut b) = pair();
+            a.bass_activity_10hz = vec![a_bass; 320];
+            a.drum_activity_10hz = vec![0.3; 320];
+            b.bass_activity_10hz = vec![b_bass; 320];
+            b.drum_activity_10hz = vec![b_drums; 320];
+            a.ending_kind = ending;
+            let search = search(&a, &b);
+            let mut candidate =
+                search.candidate(TransitionStrategy::BeatmatchBassSwap, 230.0, 238.0, 2.0);
+            search.arrange(&mut candidate);
+            assert_eq!(candidate.handoff_profile, expected);
+            assert!((0.10..=0.16).contains(&candidate.bass_swap_width));
+            assert_safe(&candidate, DURATION);
+        }
+    }
+
+    #[test]
+    fn bassless_incoming_window_favors_filter_sweep() {
+        let (mut a, mut b) = pair();
+        a.bass_activity_10hz = vec![0.8; 320];
+        a.drum_activity_10hz = vec![0.8; 320];
+        b.bass_activity_10hz = vec![0.0; 320];
+        b.drum_activity_10hz = vec![0.8; 320];
+        let result = plan(&a, &b);
+        assert_eq!(
+            result.strategy,
+            TransitionStrategy::BeatmatchFilterSweep,
+            "{result:?}"
+        );
+        assert_safe(&result, DURATION);
+    }
+
+    #[test]
+    fn vocal_duck_unions_lyrics_and_maps_padding_through_tempo_integral() {
+        let (a, mut b) = pair();
+        b.vocal_spans = vec![(0.0, 32.0)];
+        let mut candidate =
+            search(&a, &b).candidate(TransitionStrategy::BeatmatchFilterSweep, 230.0, 238.0, 2.0);
+        candidate.b_start_tempo_ratio = 0.95;
+        candidate.a_end_tempo_ratio = 1.0 / 0.95;
+        let time = |p| reference_source_time(&candidate, true, p);
+        let lyrics = [
+            (time(0.30), time(0.40)),
+            (time(0.20), time(0.35)),
+            (time(0.75), time(1.0) + 2.0),
+            (f64::NAN, 3.0),
+            (9.0, 8.0),
+        ];
+        let mut search = search(&a, &b);
+        search.b_lyric_spans = &lyrics;
+        search.arrange(&mut candidate);
+        assert_eq!(candidate.a_vocal_duck_spans.len(), 2);
+        for (&actual, expected) in candidate
+            .a_vocal_duck_spans
+            .iter()
+            .zip([(0.19, 0.42), (0.74, 1.0)])
+        {
+            assert!((f64::from(actual.0) - expected.0).abs() < 1e-6);
+            assert!((f64::from(actual.1) - expected.1).abs() < 1e-6);
+        }
+        assert_eq!(candidate.a_vocal_duck_db, -4.5);
+        assert_safe(&candidate, DURATION);
+    }
+
+    #[test]
+    fn vocal_activity_fallback_uses_window_offset_and_proxy_precedence() {
+        let (a, mut b) = pair();
+        b.window_offset_sec = 4.0;
+        b.vocal_spans.clear();
+        b.vocal_activity_10hz = vec![0.0; 320];
+        b.vocal_activity_10hz[30..40].fill(0.8);
+        b.vocal_activity_10hz[65..80].fill(0.9);
+        b.vocal_activity_10hz[10] = 0.55;
+        let mut candidate =
+            search(&a, &b).candidate(TransitionStrategy::SmoothEnergyFade, 230.0, 238.0, 6.0);
+        search(&a, &b).arrange(&mut candidate);
+        assert_eq!(candidate.a_vocal_duck_spans.len(), 2);
+        for (&actual, expected) in candidate
+            .a_vocal_duck_spans
+            .iter()
+            .zip([(0.115, 0.27), (0.5525, 0.77)])
+        {
+            assert!((f64::from(actual.0) - expected.0).abs() < 1e-6);
+            assert!((f64::from(actual.1) - expected.1).abs() < 1e-6);
+        }
+        b.vocal_spans = vec![(6.0, 7.0)];
+        search(&a, &b).arrange(&mut candidate);
+        assert_eq!(candidate.a_vocal_duck_spans.len(), 1);
+        assert_eq!(candidate.a_vocal_duck_spans[0].0, 0.0);
+        assert!((candidate.a_vocal_duck_spans[0].1 - 0.145).abs() < 1e-6);
+        b.vocal_spans = vec![(20.0, 30.0)];
+        search(&a, &b).arrange(&mut candidate);
+        assert!(candidate.a_vocal_duck_spans.is_empty());
+        assert_eq!(candidate.a_vocal_duck_db, 0.0);
+        let mut gapless = AutoMixPlan::gapless(DURATION);
+        search(&a, &b).arrange(&mut gapless);
+        assert_eq!(gapless, AutoMixPlan::gapless(DURATION));
+    }
+
+    #[test]
+    fn vocal_duck_depth_tracks_near_medium_distant_keys_and_local_clashes() {
+        let (mut a, mut b) = pair();
+        b.vocal_spans = vec![(2.0, 4.0)];
+        for (key, depth) in [(8, -4.5), (10, -6.5), (2, -8.0)] {
+            b.camelot_key = CamelotKey::new(key, false);
+            let mut candidate =
+                search(&a, &b).candidate(TransitionStrategy::SmoothEnergyFade, 230.0, 238.0, 0.0);
+            search(&a, &b).arrange(&mut candidate);
+            assert_eq!(candidate.a_vocal_duck_db, depth);
+            assert_safe(&candidate, DURATION);
+        }
+        b.camelot_key = a.camelot_key;
+        a.bar_chromas = vec![(208.0, pitch(0))];
+        b.bar_chromas = vec![(0.0, pitch(6))];
+        let mut candidate =
+            search(&a, &b).candidate(TransitionStrategy::SmoothEnergyFade, 230.0, 238.0, 0.0);
+        search(&a, &b).arrange(&mut candidate);
+        assert_eq!(candidate.a_vocal_duck_db, -8.0);
+    }
+
+    #[test]
+    fn dense_drums_reduce_spatial_fade_scores_and_echo_feedback() {
+        let (mut a, b) = pair();
+        let candidate =
+            search(&a, &b).candidate(TransitionStrategy::SmartEchoFade, 230.0, 238.0, 0.2);
+        let legacy = search(&a, &b)
+            .score(&candidate, 0.0, None, false)
+            .ending_match;
+        a.drum_activity_10hz = vec![0.95; 320];
+        let dense = search(&a, &b)
+            .score(&candidate, 0.0, None, false)
+            .ending_match;
+        assert!((0.0..=0.65).contains(&(legacy - dense)));
+        assert!(dense < legacy - 0.5);
+        for strategy in [
+            TransitionStrategy::SmartEchoFade,
+            TransitionStrategy::SmartReverbFade,
+        ] {
+            let search = search(&a, &b);
+            let mut candidate = search.candidate(strategy, 230.0, 238.0, 0.2);
+            search.arrange(&mut candidate);
+            assert!((0.24..=0.30).contains(&candidate.echo_feedback));
+            assert!(
+                search.score(&candidate, 0.0, None, false).ending_match
+                    < search.ending_score(strategy)
+            );
+        }
+        a.drum_activity_10hz.fill(0.05);
+        a.ending_kind = MixEndingKind::RingOut;
+        let mut candidate =
+            search(&a, &b).candidate(TransitionStrategy::SmartEchoFade, 230.0, 238.0, 0.2);
+        search(&a, &b).arrange(&mut candidate);
+        assert!((0.40..=0.44).contains(&candidate.echo_feedback));
+        a.drum_activity_10hz.clear();
+        search(&a, &b).arrange(&mut candidate);
+        assert_eq!(candidate.echo_feedback, 0.36);
+    }
+
+    #[test]
+    fn spatial_entry_opens_for_clear_intros_and_closes_for_drums_or_vocals() {
+        let (a, mut b) = pair();
+        b.drum_activity_10hz = vec![0.3; 320];
+        for (strategy, expected) in [
+            (TransitionStrategy::SmoothEnergyFade, 0.50),
+            (TransitionStrategy::SmartReverbFade, 0.60),
+            (TransitionStrategy::SmartEchoFade, 0.45),
+            (TransitionStrategy::BeatmatchFilterSweep, 0.32),
+            (TransitionStrategy::BeatmatchBassSwap, 0.0),
+        ] {
+            let search = search(&a, &b);
+            let mut candidate = search.candidate(strategy, 230.0, 238.0, 0.2);
+            search.arrange(&mut candidate);
+            assert_eq!(candidate.b_spatial_entry, expected);
+            assert_safe(&candidate, DURATION);
+        }
+        for (drums, lyrics) in [(0.9, vec![]), (0.3, vec![(0.2, 3.0)])] {
+            b.drum_activity_10hz.fill(drums);
+            let mut search = search(&a, &b);
+            search.b_lyric_spans = &lyrics;
+            let mut candidate =
+                search.candidate(TransitionStrategy::SmartReverbFade, 230.0, 238.0, 0.2);
+            search.arrange(&mut candidate);
+            assert_eq!(candidate.b_spatial_entry, 0.0);
+        }
+        b.drum_activity_10hz.clear();
+        let mut candidate =
+            search(&a, &b).candidate(TransitionStrategy::SmartReverbFade, 230.0, 238.0, 0.2);
+        search(&a, &b).arrange(&mut candidate);
+        assert_eq!(candidate.b_spatial_entry, 0.0);
+    }
+
+    #[test]
+    fn low_trim_accounts_for_both_replay_gains_and_residual_level_match_once() {
+        let (mut a, mut b) = pair();
+        a.low_band_rms_db = -24.0;
+        b.low_band_rms_db = -16.0;
+        let mut search = search(&a, &b);
+        search.replay_gain_a_db = -2.0;
+        search.replay_gain_b_db = 1.0;
+        let mut candidate =
+            search.candidate(TransitionStrategy::SmoothEnergyFade, 230.0, 238.0, 0.2);
+        candidate.b_level_match_db = -4.0;
+        search.arrange(&mut candidate);
+        // B: -16 + 1 - 4 = -19 dB; A: -24 - 2 = -26 dB.
+        assert_eq!(candidate.b_low_trim_db, -4.125);
+        candidate.b_level_match_db = -6.0;
+        search.arrange(&mut candidate);
+        assert_eq!(candidate.b_low_trim_db, -2.625);
+    }
+
+    #[test]
+    fn arrangement_refresh_reprojects_a_shortened_window_and_is_idempotent() {
+        let (mut a, mut b) = pair();
+        b.bpm = 120.0;
+        for analysis in [&mut a, &mut b] {
+            analysis.bass_activity_10hz = vec![0.9; 320];
+            analysis.drum_activity_10hz = vec![0.9; 320];
+        }
+        b.beats_sec = vec![6.0, 7.0];
+        let lyrics = [(6.0, 8.0)];
+        let mut candidate =
+            search(&a, &b).candidate(TransitionStrategy::BeatmatchBassSwap, 228.0, 238.0, 2.0);
+        candidate.b_level_match_db = -2.0;
+        refresh_plan_arrangement(&mut candidate, Some(&a), Some(&b), &lyrics, context());
+        assert!((candidate.bass_swap_center - 0.5).abs() < 1e-6);
+        assert!((candidate.a_vocal_duck_spans[0].0 - 3.92 / 10.0).abs() < 1e-6);
+
+        candidate.mix_duration_sec = 7.0;
+        candidate.a_mix_start_sec = 231.0;
+        refresh_plan_arrangement(&mut candidate, Some(&a), Some(&b), &lyrics, context());
+        let (start, end) = candidate.a_vocal_duck_spans[0];
+        assert!((start - 3.92 / 7.0).abs() < 1e-6);
+        assert!((end - 6.16 / 7.0).abs() < 1e-6);
+        // The old 7s beat is now at 5/7, outside the safe swap window.
+        // Re-select the 6s beat and map it through the final seven seconds.
+        assert!((candidate.bass_swap_center - 4.0 / 7.0).abs() < 1e-6);
+        assert_eq!(candidate.b_level_match_db, -2.0);
+        let refreshed = candidate.clone();
+        refresh_plan_arrangement(&mut candidate, Some(&a), Some(&b), &lyrics, context());
+        assert_eq!(candidate, refreshed);
+        assert_safe(&candidate, DURATION);
+    }
+
+    #[test]
+    fn arrangement_refresh_reprojects_lyrics_with_incomplete_analysis() {
+        let (a, b) = pair();
+        for (a_analysis, b_analysis) in [(None, None), (Some(&a), None), (None, Some(&b))] {
+            let mut candidate =
+                search(&a, &b).candidate(TransitionStrategy::SmoothEnergyFade, 231.0, 238.0, 2.0);
+            candidate.a_vocal_duck_spans = vec![(0.392, 0.616)];
+            candidate.a_vocal_duck_db = -6.5;
+            refresh_plan_arrangement(
+                &mut candidate,
+                a_analysis,
+                b_analysis,
+                &[(6.0, 8.0)],
+                context(),
+            );
+            assert_eq!(candidate.a_vocal_duck_spans.len(), 1);
+            assert!((candidate.a_vocal_duck_spans[0].0 - 3.92 / 7.0).abs() < 1e-6);
+            assert!((candidate.a_vocal_duck_spans[0].1 - 6.16 / 7.0).abs() < 1e-6);
+            assert_eq!(candidate.a_vocal_duck_db, -6.5);
+        }
+    }
+
+    #[test]
+    fn replay_gain_update_recalibrates_low_trim_after_residual_level_match() {
+        let (mut a, mut b) = pair();
+        a.low_band_rms_db = -24.0;
+        b.low_band_rms_db = -24.0;
+        let mut candidate =
+            search(&a, &b).candidate(TransitionStrategy::SmoothEnergyFade, 230.0, 238.0, 0.2);
+        let rg_a = 10.0_f32.powf(-14.0 / 20.0);
+        update_plan_replay_gain(&mut candidate, rg_a, 1.0);
+        refresh_plan_arrangement(
+            &mut candidate,
+            Some(&a),
+            Some(&b),
+            &[],
+            PlanContext {
+                a_replay_gain_db: -14.0,
+                ..context()
+            },
+        );
+        assert_eq!(candidate.level_match_source_db, Some(0.0));
+        assert_eq!(candidate.low_band_source_diff_db, Some(0.0));
+        assert_eq!(candidate.b_level_match_db, -6.0);
+        assert!((candidate.b_low_trim_db + 4.875).abs() < 1e-6);
+        update_plan_replay_gain(&mut candidate, 1.0, 1.0);
+        assert_eq!(candidate.b_level_match_db, 0.0);
+        assert_eq!(candidate.b_low_trim_db, 0.0);
+
+        candidate.level_match_source_db = None;
+        candidate.b_low_trim_db = -3.0;
+        update_plan_replay_gain(&mut candidate, rg_a, 1.0);
+        assert_eq!(candidate.b_low_trim_db, -6.0);
+        candidate.low_band_source_diff_db = None;
+        update_plan_replay_gain(&mut candidate, rg_a, 1.0);
+        assert_eq!(candidate.b_low_trim_db, 0.0);
+    }
+
+    #[test]
+    fn low_trim_only_attenuates_valid_loud_low_bands_and_caps_at_six_db() {
+        for (a_low, b_low, expected) in [
+            (-24.0, -23.0, 0.0),
+            (-24.0, -22.5, 0.0),
+            (-24.0, -30.0, 0.0),
+            (-40.0, -10.0, -6.0),
+            (-70.0, -10.0, 0.0),
+            (-55.0, -10.0, 0.0),
+            (-24.0, -55.0, 0.0),
+            (f32::NAN, -10.0, 0.0),
+            (-24.0, f32::INFINITY, 0.0),
+        ] {
+            let (mut a, mut b) = pair();
+            a.low_band_rms_db = a_low;
+            b.low_band_rms_db = b_low;
+            let search = search(&a, &b);
+            let mut candidate =
+                search.candidate(TransitionStrategy::SmoothEnergyFade, 230.0, 238.0, 0.2);
+            search.arrange(&mut candidate);
+            assert_eq!(candidate.b_low_trim_db, expected, "{a_low}/{b_low}");
+            assert_safe(&candidate, DURATION);
+        }
+    }
+
+    #[test]
+    fn corrupt_optional_features_preserve_legacy_behavior_and_safe_defaults() {
+        let (mut a, mut b) = pair();
+        let legacy = plan(&a, &b);
+        for analysis in [&mut a, &mut b] {
+            analysis.bar_chromas = vec![(f64::NAN, [f32::NAN; 12])];
+            analysis.drum_activity_10hz = vec![f32::NAN; 320];
+            analysis.bass_activity_10hz = vec![f32::NAN; 320];
+            analysis.vocal_activity_10hz = vec![f32::NAN; 320];
+            analysis.low_band_rms_db = f32::NAN;
+            analysis.phrase_boundaries_sec = vec![f64::NAN, f64::INFINITY, -1.0];
+        }
+        assert_eq!(plan(&a, &b), legacy);
+        assert_eq!(legacy.echo_feedback, 0.36);
+        assert_eq!(legacy.handoff_profile, HandoffTimelineProfile::Balanced);
+        assert_eq!(legacy.a_vocal_duck_db, 0.0);
+        assert_eq!(legacy.b_spatial_entry, 0.0);
+        assert_eq!(legacy.b_low_trim_db, 0.0);
+    }
+
+    #[test]
+    fn validator_rejects_invalid_tier_one_parameters_and_duck_intervals() {
+        let (a, b) = pair();
+        let valid = plan(&a, &b);
+        for (field, value) in [
+            (0, -8.51),
+            (0, 0.01),
+            (1, -0.01),
+            (1, 0.71),
+            (2, -6.01),
+            (2, 0.01),
+            (3, 0.23),
+            (3, 0.45),
+        ] {
+            let mut invalid = valid.clone();
+            match field {
+                0 => invalid.a_vocal_duck_db = value,
+                1 => invalid.b_spatial_entry = value,
+                2 => invalid.b_low_trim_db = value,
+                _ => invalid.echo_feedback = value,
+            }
+            assert!(!plan_is_safe(&invalid, DURATION));
+        }
+        for spans in [
+            vec![(f32::NAN, 0.5)],
+            vec![(0.1, f32::INFINITY)],
+            vec![(-0.1, 0.2)],
+            vec![(0.8, 1.1)],
+            vec![(0.5, 0.5)],
+            vec![(0.4, 0.2)],
+            vec![(0.2, 0.6), (0.5, 0.8)],
+            vec![(0.7, 0.8), (0.2, 0.3)],
+        ] {
+            let mut invalid = valid.clone();
+            invalid.a_vocal_duck_spans = spans;
+            assert!(!plan_is_safe(&invalid, DURATION));
+        }
+    }
+
+    #[test]
+    fn bass_swap_does_not_mistake_a_late_punch_for_bass_on_the_beat() {
+        let mut a = segment(SegmentKind::Outro, 120.0, 8, false);
+        let mut b = segment(SegmentKind::Intro, 120.0, 8, false);
+        a.bass_activity_10hz = vec![0.8; 320];
+        b.bass_activity_10hz = vec![0.0; 320];
+        b.bass_activity_10hz[61..65].fill(1.0);
+        b.bass_activity_10hz[65..].fill(0.5);
+        let search = search(&a, &b);
+        let mut candidate =
+            search.candidate(TransitionStrategy::BeatmatchBassSwap, 230.0, 238.0, 2.0);
+        search.arrange(&mut candidate);
+        let source = 2.0 + candidate.bass_swap_center * 8.0;
+        assert!((source - 6.5).abs() < 1e-6, "{source}");
+    }
+
+    #[test]
+    fn brief_strong_drum_opening_blocks_spatial_bed_despite_quiet_intro_mean() {
+        let (a, mut b) = pair();
+        b.drum_activity_10hz = vec![0.05; 320];
+        b.drum_activity_10hz[2..8].fill(1.0);
+        let search = search(&a, &b);
+        let mut candidate =
+            search.candidate(TransitionStrategy::SmartReverbFade, 230.0, 238.0, 0.2);
+        search.arrange(&mut candidate);
+        assert_eq!(candidate.b_spatial_entry, 0.0);
+    }
+
+    #[test]
+    fn enriched_public_plan_keeps_vocal_safety_low_trim_and_determinism() {
+        let (mut a, mut b) = pair();
+        a.bar_chromas = vec![(208.0, pitch(0))];
+        b.bar_chromas = vec![(0.0, pitch(0))];
+        a.drum_activity_10hz = vec![0.9; 320];
+        b.drum_activity_10hz = vec![0.2; 320];
+        a.bass_activity_10hz = vec![0.8; 320];
+        b.bass_activity_10hz = vec![0.8; 320];
+        a.low_band_rms_db = -24.0;
+        b.low_band_rms_db = -16.0;
+        a.phrase_boundaries_sec = vec![230.0, 238.0];
+        b.phrase_boundaries_sec = vec![0.5, 8.5];
+        let lyrics = [(5.0, 12.0)];
+        let result = plan_automix_with_vocals(
+            Some(&a),
+            Some(&b),
+            DURATION,
+            DURATION,
+            config(),
+            context(),
+            &[],
+            &lyrics,
+        );
+        assert_ne!(result.strategy, TransitionStrategy::Gapless);
+        assert!(!result.a_vocal_duck_spans.is_empty(), "{result:?}");
+        assert_eq!(result.a_vocal_duck_db, -4.5);
+        assert_eq!(result.b_low_trim_db, -4.875);
+        assert!(compute_vocal_overlap_sec(&a, &b, &result, &[], &lyrics) < 1.0);
+        assert_eq!(result.handoff_profile, HandoffTimelineProfile::BassLast);
+        assert_safe(&result, DURATION);
+        assert_eq!(
+            result,
+            plan_automix_with_vocals(
+                Some(&a),
+                Some(&b),
+                DURATION,
+                DURATION,
+                config(),
+                context(),
+                &[],
+                &lyrics,
+            )
+        );
+    }
+
+    #[test]
+    fn overlap_bpm_uses_stable_local_beats_and_falls_back_for_sparse_or_unstable_grids() {
+        let mut a = segment(SegmentKind::Outro, 117.0, 8, false);
+        a.beats_sec = vec![220.0, 220.5, 221.0, 221.5, 222.0, 222.5];
+        assert_eq!(local_overlap_bpm(&a, 220.5, 222.0), Some(120.0));
+        assert_eq!(local_overlap_bpm(&a, 230.0, 238.0), Some(117.0));
+        a.beats_sec = vec![220.0, 220.3, 221.1, 221.4, 222.2];
+        assert_eq!(local_overlap_bpm(&a, 220.0, 222.2), Some(117.0));
+        a.beats_sec = vec![220.0, 221.0, 220.5, 221.5];
+        assert_eq!(local_overlap_bpm(&a, 220.0, 222.0), Some(117.0));
+        a.bpm = f32::NAN;
+        assert_eq!(local_overlap_bpm(&a, 230.0, 238.0), None);
+    }
+
+    #[test]
+    fn local_overlap_pulse_overrides_drifting_global_bpm_before_matching_and_gliding() {
+        let mut a = segment(SegmentKind::Outro, 120.0, 8, false);
+        let mut b = segment(SegmentKind::Intro, 123.0, 8, false);
+        a.bpm = 113.0;
+        b.bpm = 130.0;
+        assert!(best_tempo_match_ratio(a.bpm, b.bpm).is_none());
+        let result = plan(&a, &b);
+        assert!(result.strategy.is_beatmatched(), "{result:?}");
+        assert_eq!(result.a_bpm, Some(120.0));
+        assert_eq!(result.b_bpm, Some(123.0));
+        assert!((result.b_start_tempo_ratio - 120.0 / 123.0).abs() < 1e-12);
+        assert!((result.a_end_tempo_ratio - 123.0 / 120.0).abs() < 1e-12);
+        for i in 0..=100 {
+            let p = f64::from(i) / 100.0;
+            assert!(
+                (120.0 * result.deck_a_tempo_at(p) - 123.0 * result.deck_b_tempo_at(p)).abs()
+                    < 1e-10
+            );
+        }
+        assert_safe(&result, DURATION);
+    }
+
+    fn bridge_pair(shift: i8) -> (SegmentAnalysis, SegmentAnalysis) {
+        let mut a = segment(SegmentKind::Outro, 120.0, 8, false);
+        let mut b = segment(SegmentKind::Intro, 120.0, 8, false);
+        a.chroma = pitch(0);
+        b.chroma = shifted_chroma(&a.chroma, -shift);
+        b.camelot_key = a.camelot_key.map(|k| k.transposed(-shift));
+        a.bar_chromas = vec![(208.0, a.chroma)];
+        b.bar_chromas = vec![(0.0, b.chroma)];
+        b.vocal_boundary_sec = 8.0;
+        b.vocal_spans = vec![(8.0, 32.0)];
+        (a, b)
+    }
+
+    #[test]
+    fn harmonic_pitch_bridge_uses_either_semitone_and_returns_before_the_first_vocal() {
+        for shift in [-1, 1] {
+            let (a, b) = bridge_pair(shift);
+            let result = plan(&a, &b);
+            assert_eq!(
+                result.b_pitch_shift_semitones,
+                f32::from(shift),
+                "{result:?}"
+            );
+            let timeline = OverlapTimeline::new(&result);
+            let vocal_p = first_b_vocal_progress(&b, &[], &result, &timeline).unwrap_or(1.0);
+            assert!((0.52..=1.0).contains(&vocal_p));
+            assert!(result.b_pitch_return_ratio <= vocal_p - 0.04 + 1e-6);
+            assert!(result.b_pitch_return_ratio <= 0.90);
+            assert!(result.b_pitch_return_ratio - result.b_pitch_hold_ratio >= 0.18);
+            assert_eq!(result.deck_b_pitch_semitones_at(vocal_p), 0.0);
+            assert_eq!(result.deck_b_pitch_semitones_at(1.0), 0.0);
+            assert!(local_harmonic_compatibility(&a, &b, &result).unwrap() > 0.99);
+            assert_safe(&result, DURATION);
+            let mut with_vocal =
+                search(&a, &b).candidate(TransitionStrategy::BeatmatchBassSwap, 230.0, 238.0, 2.0);
+            search(&a, &b).arrange(&mut with_vocal);
+            assert_eq!(with_vocal.b_pitch_shift_semitones, f32::from(shift));
+            assert!((with_vocal.b_pitch_return_ratio - 0.71).abs() < 1e-6);
+            assert_eq!(with_vocal.deck_b_pitch_semitones_at(0.75), 0.0);
+        }
+    }
+
+    #[test]
+    fn pitch_bridge_requires_local_chroma_evidence_when_keys_are_missing() {
+        let (mut a, mut b) = bridge_pair(-1);
+        a.camelot_key = None;
+        b.camelot_key = None;
+        assert_eq!(plan(&a, &b).b_pitch_shift_semitones, -1.0);
+        a.bar_chromas.clear();
+        b.bar_chromas.clear();
+        assert_eq!(plan(&a, &b).b_pitch_shift_semitones, 0.0);
+    }
+
+    #[test]
+    fn pitch_bridge_protects_immediate_vocals_adlibs_and_smooth_style() {
+        let (a, mut b) = bridge_pair(-1);
+        let smooth = plan_automix(
+            Some(&a),
+            Some(&b),
+            DURATION,
+            DURATION,
+            AutoMixConfig {
+                style: AutoMixStyle::Smooth,
+                ..config()
+            },
+            context(),
+        );
+        assert_eq!(smooth.b_pitch_shift_semitones, 0.0);
+        b.vocal_boundary_sec = 0.0;
+        b.vocal_spans = vec![(0.0, 32.0)];
+        assert_eq!(plan(&a, &b).b_pitch_shift_semitones, 0.0);
+        b.vocal_spans = vec![(2.0, 2.2), (8.0, 32.0)];
+        let search = search(&a, &b);
+        let mut candidate =
+            search.candidate(TransitionStrategy::BeatmatchBassSwap, 230.0, 238.0, 2.0);
+        search.arrange(&mut candidate);
+        assert_eq!(candidate.b_pitch_shift_semitones, 0.0);
+    }
+
+    #[test]
+    fn natural_key_match_retains_a_score_advantage_over_pitch_bridging() {
+        let (a, mut b) = bridge_pair(-1);
+        let bridged = plan(&a, &b);
+        let bridged_score = search(&a, &b).score(&bridged, 0.0, None, false).total();
+        b.camelot_key = a.camelot_key;
+        b.chroma = a.chroma;
+        b.bar_chromas = vec![(0.0, b.chroma)];
+        let native = plan(&a, &b);
+        assert_eq!(native.b_pitch_shift_semitones, 0.0);
+        let mut same_window = bridged;
+        reset_pitch_bridge(&mut same_window);
+        let native_score = search(&a, &b).score(&same_window, 0.0, None, false).total();
+        assert!(native_score >= bridged_score + 0.2199);
+    }
+
+    #[test]
+    fn arrangement_refresh_revokes_pitch_when_new_cue_exposes_early_vocals() {
+        let (a, b) = bridge_pair(-1);
+        let mut candidate = plan(&a, &b);
+        assert_eq!(candidate.b_pitch_shift_semitones, -1.0);
+        candidate.mix_duration_sec = 4.0;
+        candidate.a_mix_start_sec = candidate.a_mix_end_sec - 4.0;
+        candidate.b_start_sec = 7.0;
+        refresh_plan_arrangement(&mut candidate, Some(&a), Some(&b), &[], context());
+        assert_eq!(candidate.b_pitch_shift_semitones, 0.0);
+        assert_safe(&candidate, DURATION);
+    }
+
+    #[test]
+    fn pitch_bridge_keeps_boundary_vocal_protection_without_valid_spans_or_track_duration() {
+        let (a, mut b) = bridge_pair(-1);
+        b.vocal_spans = vec![(f64::NAN, 12.0)];
+        b.vocal_boundary_sec = 0.0;
+        b.track_duration_sec = 0.0;
+        assert_eq!(plan(&a, &b).b_pitch_shift_semitones, 0.0);
+        b.camelot_key = Some(CamelotKey {
+            number: 0,
+            is_major: false,
+        });
+        assert_safe(&plan(&a, &b), DURATION);
+    }
+
+    fn short_loop_pair() -> (SegmentAnalysis, SegmentAnalysis) {
+        let mut a = segment(SegmentKind::Outro, 120.0, 8, false);
+        let mut b = segment(SegmentKind::Intro, 124.0, 8, false);
+        a.vocal_boundary_sec = 236.0;
+        a.vocal_spans = vec![(208.0, 236.0)];
+        a.loop_units = vec![crate::audio::automix_types::LoopUnit {
+            start_sec: 236.0,
+            end_sec: 238.0,
+            beats: 4,
+            confidence: 0.9,
+        }];
+        b.effective_boundary_sec = 0.0;
+        b.vocal_boundary_sec = 0.0;
+        b.vocal_spans = vec![(0.0, 32.0)];
+        (a, b)
+    }
+
+    #[test]
+    fn clean_short_outro_loop_avoids_vocals_and_integrates_real_glide_duration() {
+        let (a, b) = short_loop_pair();
+        let result = plan(&a, &b);
+        let extension = result
+            .a_loop_extension
+            .expect("short clean runway should loop");
+        assert!((1..=2).contains(&extension.repeat_count));
+        assert_eq!(extension.crossfade_ms, 16.0);
+        assert!(result.a_mix_start_sec >= 236.0);
+        assert_eq!(result.a_mix_end_sec, 238.0);
+        assert!(result.mix_duration_sec > result.a_mix_end_sec - result.a_mix_start_sec);
+        assert!((result.mix_duration_sec - (2.0 + extension.extra_duration_sec())).abs() > 0.01);
+        assert_eq!(compute_vocal_overlap_sec(&a, &b, &result, &[], &[]), 0.0);
+        let timeline = OverlapTimeline::new(&result);
+        for i in 0..=100 {
+            let source = timeline.source_at(&result, false, f64::from(i) / 100.0);
+            assert!((236.0 - 1e-6..=238.0 + 1e-6).contains(&source), "{source}");
+        }
+        assert_safe(&result, DURATION);
+    }
+
+    #[test]
+    fn single_repeat_integrates_prefix_and_refresh_cancels_unneeded_extension_safely() {
+        let (a, b) = short_loop_pair();
+        let search = search(&a, &b);
+        let mut candidate =
+            search.candidate(TransitionStrategy::BeatmatchBassSwap, 234.0, 238.0, 0.0);
+        candidate.a_loop_extension = Some(LoopExtensionPlan {
+            loop_start_sec: 236.0,
+            loop_end_sec: 238.0,
+            repeat_count: 1,
+            crossfade_ms: 16.0,
+        });
+        candidate.mix_duration_sec += 2.0;
+        search.configure_beatmatch_tempo(&mut candidate).unwrap();
+        assert_safe(&candidate, DURATION);
+        let timeline = OverlapTimeline::new(&candidate);
+        assert!((timeline.a[32] - 240.0).abs() < 1e-5);
+        assert!((timeline.source_at(&candidate, false, 1.0) - 238.0).abs() < 1e-5);
+        candidate.a_mix_start_sec = 235.0;
+        candidate.mix_duration_sec = 3.0;
+        refresh_plan_arrangement(&mut candidate, Some(&a), Some(&b), &[], context());
+        assert!(candidate.a_loop_extension.is_none());
+        assert!(candidate.strategy.is_beatmatched());
+        assert_eq!(candidate.a_mix_end_sec, 238.0);
+        assert_safe(&candidate, DURATION);
+    }
+
+    #[test]
+    fn long_native_outro_and_smooth_style_never_loop() {
+        let (mut a, b) = short_loop_pair();
+        let smooth = plan_automix(
+            Some(&a),
+            Some(&b),
+            DURATION,
+            DURATION,
+            AutoMixConfig {
+                style: AutoMixStyle::Smooth,
+                ..config()
+            },
+            context(),
+        );
+        assert!(smooth.a_loop_extension.is_none());
+        a.vocal_boundary_sec = 220.0;
+        a.vocal_spans = vec![(208.0, 220.0)];
+        for ending in [MixEndingKind::Unknown, MixEndingKind::Hard] {
+            a.ending_kind = ending;
+            assert!(plan(&a, &b).a_loop_extension.is_none());
+        }
+    }
+
+    #[test]
+    fn loop_rejects_vocals_low_confidence_and_late_start_constraints() {
+        let (a, b) = short_loop_pair();
+        for mutation in 0..4 {
+            let mut a = a.clone();
+            match mutation {
+                0 => a.loop_units[0].confidence = 0.54,
+                1 => a.vocal_spans.push((237.0, 237.1)),
+                2 => a.loop_units[0].end_sec = 239.0,
+                _ => a.loop_units[0].start_sec = 235.9,
+            }
+            assert!(plan(&a, &b).a_loop_extension.is_none(), "case {mutation}");
+        }
+        let with_lyrics = plan_automix_with_vocals(
+            Some(&a),
+            Some(&b),
+            DURATION,
+            DURATION,
+            config(),
+            context(),
+            &[(237.0, 237.1)],
+            &[],
+        );
+        assert!(with_lyrics.a_loop_extension.is_none());
+        let late = plan_automix_from_earliest_start(
+            Some(&a),
+            Some(&b),
+            DURATION,
+            DURATION,
+            config(),
+            context(),
+            &[],
+            &[],
+            236.1,
+        );
+        assert!(late.a_loop_extension.is_none());
+        assert!(late.strategy == TransitionStrategy::Gapless || late.a_mix_start_sec >= 236.1);
+    }
+
+    #[test]
+    fn arrangement_refresh_clears_loops_after_shortening_or_passing_loop_entry() {
+        let (a, b) = short_loop_pair();
+        for after_loop_start in [false, true] {
+            let mut candidate = plan(&a, &b);
+            assert!(candidate.a_loop_extension.is_some());
+            candidate.a_mix_start_sec = if after_loop_start { 236.5 } else { 236.0 };
+            candidate.mix_duration_sec = 2.0;
+            refresh_plan_arrangement(&mut candidate, Some(&a), Some(&b), &[], context());
+            assert!(candidate.a_loop_extension.is_none());
+            assert!(plan_is_safe(&candidate, DURATION));
+        }
+    }
+
+    #[test]
+    fn dj_beat_roll_requires_hard_drums_clean_tail_and_beatmatching() {
+        let mut a = segment(SegmentKind::Outro, 120.0, 8, false);
+        let b = segment(SegmentKind::Intro, 120.0, 8, false);
+        a.ending_kind = MixEndingKind::Hard;
+        a.drum_activity_10hz = vec![0.9; 320];
+        for style in [AutoMixStyle::Dj, AutoMixStyle::Auto, AutoMixStyle::Smooth] {
+            let result = plan_automix(
+                Some(&a),
+                Some(&b),
+                DURATION,
+                DURATION,
+                AutoMixConfig { style, ..config() },
+                context(),
+            );
+            if style == AutoMixStyle::Dj {
+                let roll = result.a_beat_roll.expect("DJ hard drum ending should roll");
+                assert!((0.72..=0.84).contains(&roll.start_p));
+                assert_eq!(roll.end_p, 0.93);
+                assert_eq!(roll.beat_sec, 0.5);
+                assert_eq!(roll.subdivisions, 2);
+                assert_safe(&result, DURATION);
+            } else {
+                assert!(result.a_beat_roll.is_none());
+            }
+        }
+        for mutation in 0..4 {
+            let mut a = a.clone();
+            match mutation {
+                0 => a.ending_kind = MixEndingKind::RingOut,
+                1 => a.drum_activity_10hz.fill(0.55),
+                2 => a.vocal_spans.push((236.0, 239.0)),
+                _ => a.bpm_confidence = 0.0,
+            }
+            let result = plan_automix(
+                Some(&a),
+                Some(&b),
+                DURATION,
+                DURATION,
+                AutoMixConfig {
+                    style: AutoMixStyle::Dj,
+                    ..config()
+                },
+                context(),
+            );
+            assert!(result.a_beat_roll.is_none(), "case {mutation}: {result:?}");
+        }
+    }
+
+    fn beat_roll_capture_pair() -> (SegmentAnalysis, SegmentAnalysis) {
+        let mut a = segment(SegmentKind::Outro, 120.0, 8, false);
+        a.window_offset_sec = 0.0;
+        a.effective_boundary_sec = 6.0;
+        a.energy_transition_sec = 4.5;
+        a.vocal_boundary_sec = 4.15;
+        a.vocal_spans = vec![(0.0, 4.15)];
+        a.tempo_steady_span = Some((0.0, 32.0));
+        // The only beat in the 6s window's eligible roll range is at 4.50s.
+        a.beats_sec = (0..=9).map(|i| f64::from(i) * 0.5).collect();
+        a.ending_kind = MixEndingKind::Hard;
+        a.drum_activity_10hz = vec![0.9; 320];
+        (a, segment(SegmentKind::Intro, 120.0, 8, false))
+    }
+
+    #[test]
+    fn beat_roll_capture_rejects_vocals_ending_before_the_old_fixed_guard() {
+        for source in [
+            "lyrics",
+            "spans",
+            "activity",
+            "activity_with_spans_and_lyrics",
+        ] {
+            let (mut a, b) = beat_roll_capture_pair();
+            let mut lyrics = Vec::new();
+            match source {
+                "lyrics" => lyrics.push((0.0, 4.30)),
+                "spans" => {
+                    a.vocal_spans = vec![(0.0, 4.30)];
+                    // Clean lyrics must not hide the analyzer's vocal tail.
+                    lyrics.push((0.0, 4.15));
+                }
+                _ => {
+                    a.vocal_activity_10hz = vec![0.0; 320];
+                    a.vocal_activity_10hz[42] = 0.9; // 4.20..4.30s
+                    if source == "activity" {
+                        a.vocal_spans.clear();
+                    } else {
+                        lyrics.push((0.0, 4.15));
+                    }
+                }
+            }
+            let mut candidate =
+                search(&a, &b).candidate(TransitionStrategy::BeatmatchBassSwap, 0.0, 6.0, 0.0);
+            // 4.30s precedes the old 4.32s guard but overlaps capture at 4.25..4.50s.
+            arrange_beat_roll(&mut candidate, &a, &lyrics);
+            assert!(candidate.a_beat_roll.is_none(), "{source}: {candidate:?}");
+        }
+    }
+
+    #[test]
+    fn beat_roll_capture_allows_vocals_ending_safely_before_the_half_beat() {
+        let (mut a, b) = beat_roll_capture_pair();
+        a.vocal_activity_10hz = vec![0.0; 320];
+        a.vocal_activity_10hz[..41].fill(0.9);
+        let mut candidate =
+            search(&a, &b).candidate(TransitionStrategy::BeatmatchBassSwap, 0.0, 6.0, 0.0);
+        arrange_beat_roll(&mut candidate, &a, &[(0.0, 4.15)]);
+        let roll = candidate.a_beat_roll.expect("4.15s vocal tail is safe");
+        assert!((roll.start_p - 0.75).abs() < 1e-6);
+        assert_eq!(roll.beat_sec, 0.5);
+        let capture_start_sec = roll.start_p * candidate.mix_duration_sec - 0.5 * roll.beat_sec;
+        assert!((capture_start_sec - 4.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn beat_roll_capture_keeps_a_safety_margin_before_the_half_beat() {
+        let (mut a, b) = beat_roll_capture_pair();
+        a.vocal_spans = vec![(0.0, 4.24)];
+        let mut candidate =
+            search(&a, &b).candidate(TransitionStrategy::BeatmatchBassSwap, 0.0, 6.0, 0.0);
+        arrange_beat_roll(&mut candidate, &a, &[]);
+        assert!(candidate.a_beat_roll.is_none());
+    }
+
+    #[test]
+    fn beat_roll_capture_refresh_revokes_a_roll_when_shortening_exposes_vocals() {
+        for curve_tail in [false, true] {
+            let (mut a, b) = beat_roll_capture_pair();
+            a.beats_sec.extend([6.0, 6.5, 7.0, 7.5]);
+            if curve_tail {
+                a.vocal_activity_10hz = vec![0.0; 320];
+                a.vocal_activity_10hz[42] = 0.9;
+            } else {
+                a.vocal_spans = vec![(0.0, 4.30)];
+            }
+            let mut candidate =
+                search(&a, &b).candidate(TransitionStrategy::BeatmatchBassSwap, 0.0, 8.0, 0.0);
+            arrange_beat_roll(&mut candidate, &a, &[]);
+            let roll = candidate
+                .a_beat_roll
+                .expect("8s window captures a clean beat");
+            assert!(roll.start_p * candidate.mix_duration_sec - 0.5 * roll.beat_sec > 4.30);
+            candidate.mix_duration_sec = 6.0;
+            candidate.a_mix_end_sec = 6.0;
+            refresh_plan_arrangement(&mut candidate, Some(&a), Some(&b), &[], context());
+            assert!(candidate.a_beat_roll.is_none(), "curve_tail={curve_tail}");
+        }
+    }
+
+    #[test]
+    fn beat_roll_refresh_recomputes_effective_pulse_and_revokes_vocal_or_short_windows() {
+        let mut a = segment(SegmentKind::Outro, 120.0, 8, false);
+        let b = segment(SegmentKind::Intro, 124.0, 8, false);
+        a.ending_kind = MixEndingKind::Hard;
+        a.drum_activity_10hz = vec![0.9; 320];
+        let mut search = search(&a, &b);
+        search.style = AutoMixStyle::Dj;
+        search.profile = style_profile(AutoMixStyle::Dj);
+        let mut candidate =
+            search.candidate(TransitionStrategy::BeatmatchBassSwap, 230.0, 238.0, 2.0);
+        search.configure_beatmatch_tempo(&mut candidate).unwrap();
+        search.arrange(&mut candidate);
+        let roll = candidate.a_beat_roll.unwrap();
+        assert!((roll.beat_sec - 60.0 / (120.0 * candidate.deck_a_tempo_at(0.82))).abs() < 1e-9);
+        let original = candidate.clone();
+        a.vocal_spans.push((236.0, 238.0));
+        refresh_plan_arrangement(&mut candidate, Some(&a), Some(&b), &[], context());
+        assert!(candidate.a_beat_roll.is_none());
+        candidate = original;
+        candidate.mix_duration_sec = 5.0;
+        candidate.a_mix_start_sec = 233.0;
+        refresh_plan_arrangement(&mut candidate, Some(&a), Some(&b), &[], context());
+        assert!(candidate.a_beat_roll.is_none());
+    }
+
+    #[test]
+    fn validator_rejects_unsafe_pitch_loops_and_beat_roll_parameters() {
+        let (a, b) = short_loop_pair();
+        let valid = plan(&a, &b);
+        assert!(valid.a_loop_extension.is_some());
+        for mutation in 0..9 {
+            let mut invalid = valid.clone();
+            let loop_plan = invalid.a_loop_extension.as_mut().unwrap();
+            match mutation {
+                0 => loop_plan.repeat_count = 0,
+                1 => loop_plan.repeat_count = 3,
+                2 => loop_plan.loop_start_sec = invalid.a_mix_start_sec - 0.1,
+                3 => loop_plan.loop_end_sec = DURATION + 0.1,
+                4 => loop_plan.crossfade_ms = 9.9,
+                5 => loop_plan.crossfade_ms = 25.1,
+                6 => loop_plan.loop_start_sec = f64::NAN,
+                7 => loop_plan.crossfade_ms = f32::NAN,
+                _ => invalid.mix_duration_sec -= 0.2,
+            }
+            assert!(!plan_is_safe(&invalid, DURATION), "loop case {mutation}");
+        }
+        for mutation in 0..5 {
+            let mut invalid = valid.clone();
+            invalid.a_beat_roll = Some(BeatRollPlan {
+                start_p: 0.8,
+                end_p: 0.93,
+                beat_sec: 0.5,
+                subdivisions: 2,
+            });
+            let roll = invalid.a_beat_roll.as_mut().unwrap();
+            match mutation {
+                0 => roll.start_p = 0.69,
+                1 => roll.end_p = 0.97,
+                2 => roll.beat_sec = 0.29,
+                3 => roll.subdivisions = 3,
+                _ => roll.beat_sec = f64::NAN,
+            }
+            assert!(!plan_is_safe(&invalid, DURATION), "roll case {mutation}");
+        }
+        for mutation in 0..5 {
+            let mut invalid = valid.clone();
+            invalid.b_pitch_shift_semitones = -1.0;
+            match mutation {
+                0 => invalid.b_pitch_shift_semitones = 1.01,
+                1 => invalid.b_pitch_shift_semitones = f32::NAN,
+                2 => invalid.b_pitch_hold_ratio = 0.8,
+                3 => invalid.b_pitch_return_ratio = 0.91,
+                _ => invalid.b_pitch_return_ratio = f64::INFINITY,
+            }
+            assert!(!plan_is_safe(&invalid, DURATION), "pitch case {mutation}");
+        }
     }
 }

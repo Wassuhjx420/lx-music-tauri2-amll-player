@@ -21,13 +21,15 @@ use symphonia::core::sample::Sample;
 use symphonia::core::units::{Time, TimeBase};
 use tokio::sync::Notify;
 
-use crate::audio::automix_types::{CamelotKey, MixEndingKind, SegmentAnalysis, SegmentKind};
+use crate::audio::automix_types::{
+    CamelotKey, LoopUnit, MixEndingKind, SegmentAnalysis, SegmentKind,
+};
 use crate::audio::source::{open_audio_source_background, OpenedSource, StreamedMediaSource};
 use crate::audio_proxy::AudioProxy;
 use crate::http_bridge::ProxyConfig;
 use crate::storage::db::SqliteDb;
 
-pub const ANALYZER_VERSION: i64 = 5;
+pub const ANALYZER_VERSION: i64 = 7;
 pub const ANALYSIS_SAMPLE_RATE: u32 = 22_050;
 pub const ANALYSIS_WINDOW_SEC: f64 = 48.0;
 const FFT_SIZE: usize = 1024;
@@ -257,6 +259,7 @@ impl LoudnessBiquad {
 struct LoudnessChannel {
     shelf: LoudnessBiquad,
     high_pass: LoudnessBiquad,
+    low_pass: LoudnessBiquad,
 }
 
 impl LoudnessChannel {
@@ -280,12 +283,24 @@ impl LoudnessChannel {
         let k = (std::f64::consts::PI * 38.13547087602444_f64.min(rate * 0.45) / rate).tan();
         let q = 0.5003270373238773;
         let a0 = 1.0 + k / q + k * k;
+        let low_k = (std::f64::consts::PI * 200.0_f64.min(rate * 0.45) / rate).tan();
+        let low_k2 = low_k * low_k;
+        let low_a0 = 1.0 + std::f64::consts::SQRT_2 * low_k + low_k2;
         Self {
             shelf,
             // RLB uses the unity [1, -2, 1] numerator, as in BS.1770.
             high_pass: LoudnessBiquad::new(
                 [1.0, -2.0, 1.0],
                 [2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0],
+            ),
+            // Independent second-order Butterworth low-pass at the playback
+            // rate. Never filter a mono fold-down: anti-phase bass must survive.
+            low_pass: LoudnessBiquad::new(
+                [low_k2 / low_a0, 2.0 * low_k2 / low_a0, low_k2 / low_a0],
+                [
+                    2.0 * (low_k2 - 1.0) / low_a0,
+                    (1.0 - std::f64::consts::SQRT_2 * low_k + low_k2) / low_a0,
+                ],
             ),
         }
     }
@@ -297,6 +312,7 @@ struct LoudnessMetrics {
     median_rms_db: f32,
     peak_linear: f32,
     energy_curve_db_10hz: Vec<f32>,
+    low_band_rms_db: f32,
 }
 
 /// Streaming full-rate meter: filter each playback channel independently, then
@@ -309,10 +325,13 @@ struct LoudnessMeter {
     completed_hops: usize,
     raw_energy: f64,
     weighted_energy: f64,
+    low_band_energy: f64,
     hop_powers: [f64; 4],
     absolute_blocks: Vec<f64>,
     active_energy: f64,
     active_samples: usize,
+    active_low_band_energy: f64,
+    active_low_band_samples: usize,
     active_levels: Vec<f32>,
     peak_linear: f32,
     energy_curve_db_10hz: Vec<f32>,
@@ -329,10 +348,13 @@ impl LoudnessMeter {
             completed_hops: 0,
             raw_energy: 0.0,
             weighted_energy: 0.0,
+            low_band_energy: 0.0,
             hop_powers: [0.0; 4],
             absolute_blocks: Vec::new(),
             active_energy: 0.0,
             active_samples: 0,
+            active_low_band_energy: 0.0,
+            active_low_band_samples: 0,
             active_levels: Vec::new(),
             peak_linear: 0.0,
             energy_curve_db_10hz: Vec::new(),
@@ -350,6 +372,8 @@ impl LoudnessMeter {
             self.raw_energy += sample * sample;
             let weighted = channel.high_pass.process(channel.shelf.process(sample));
             self.weighted_energy += weighted * weighted;
+            let low_band = channel.low_pass.process(sample);
+            self.low_band_energy += low_band * low_band;
         }
         self.hop_samples += 1;
         if self.hop_samples == self.hop {
@@ -372,6 +396,11 @@ impl LoudnessMeter {
             self.active_samples += self.hop_samples;
             self.active_levels.push(raw_db as f32);
         }
+        let low_band_power = self.low_band_energy / self.hop_samples as f64;
+        if low_band_power > 10.0_f64.powf(-55.0 / 10.0) {
+            self.active_low_band_energy += self.low_band_energy;
+            self.active_low_band_samples += self.hop_samples;
+        }
         // Four complete 100ms hops form each 400ms block, with 75% overlap.
         // The incomplete tail contributes to RMS/peak, never to LUFS gates.
         if complete {
@@ -387,6 +416,7 @@ impl LoudnessMeter {
         self.hop_samples = 0;
         self.raw_energy = 0.0;
         self.weighted_energy = 0.0;
+        self.low_band_energy = 0.0;
     }
 
     fn lufs(power: f64) -> f64 {
@@ -432,6 +462,15 @@ impl LoudnessMeter {
             median_rms_db: median(self.active_levels, -60.0),
             peak_linear: self.peak_linear,
             energy_curve_db_10hz: self.energy_curve_db_10hz,
+            low_band_rms_db: if self.active_low_band_samples > 0 {
+                (10.0
+                    * (self.active_low_band_energy / self.active_low_band_samples as f64)
+                        .max(1e-12)
+                        .log10())
+                .clamp(-70.0, 0.0) as f32
+            } else {
+                -70.0
+            },
         })
     }
 }
@@ -469,7 +508,27 @@ struct SpectralFeatures {
     onset: Vec<f32>,
     low_onset: Vec<f32>,
     chroma: [f32; 12],
+    frame_chromas: Vec<[f32; 12]>,
+    band_powers: Vec<[f32; 4]>,
+    drum: Vec<f32>,
+    bass: Vec<f32>,
+    vocal_activity: Vec<f32>,
     novelty_ratio: f64,
+}
+
+fn normalize_chroma(energy: &[f64; 12]) -> [f32; 12] {
+    let norm = energy.iter().map(|value| value * value).sum::<f64>().sqrt();
+    let mut chroma = [0.0; 12];
+    if norm > 1e-12 {
+        for (output, value) in chroma.iter_mut().zip(energy) {
+            *output = (value / norm) as f32;
+        }
+    }
+    chroma
+}
+
+fn activity_gate(power: f64) -> f32 {
+    ((10.0 * power.max(1e-12).log10() + 60.0) / 40.0).clamp(0.0, 1.0) as f32
 }
 
 fn spectral_features(pcm: &[f32], cancel: &AtomicBool) -> Option<SpectralFeatures> {
@@ -489,8 +548,25 @@ fn spectral_features(pcm: &[f32], cancel: &AtomicBool) -> Option<SpectralFeature
     let mut vocal = Vec::with_capacity(frame_count);
     let mut onset = Vec::with_capacity(frame_count);
     let mut low_onset = Vec::with_capacity(frame_count);
+    let mut frame_chromas = Vec::with_capacity(frame_count);
+    let mut band_powers = Vec::with_capacity(frame_count);
+    let mut drum = Vec::with_capacity(frame_count);
+    let mut bass = Vec::with_capacity(frame_count);
+    let mut vocal_activity = Vec::with_capacity(frame_count);
     let mut total_flux = 0.0_f64;
     let mut total_spectral_mass = 0.0_f64;
+    let mut previous_rms = 0.0_f32;
+    // Pitch mapping is invariant across the window; reuse it for global and
+    // per-frame chroma rather than doing logarithms again for every FFT.
+    let frequencies: [f64; FFT_SIZE / 2 + 1] =
+        std::array::from_fn(|bin| bin as f64 * f64::from(ANALYSIS_SAMPLE_RATE) / FFT_SIZE as f64);
+    let pitch_classes: [Option<usize>; FFT_SIZE / 2 + 1] = std::array::from_fn(|bin| {
+        let frequency = frequencies[bin];
+        (65.0..=2000.0).contains(&frequency).then(|| {
+            let midi = 69.0 + 12.0 * (frequency / 440.0).log2();
+            (midi.round() as i32).rem_euclid(12) as usize
+        })
+    });
 
     // Center frames at their reported timestamps, padding only the FFT at the
     // edges. RMS uses valid samples, so an abrupt EOF is not mistaken for a fade.
@@ -501,12 +577,14 @@ fn spectral_features(pcm: &[f32], cancel: &AtomicBool) -> Option<SpectralFeature
         let center = frame * HOP_SIZE;
         let mut sum_squares = 0.0_f64;
         let mut sample_count = 0;
+        let mut sample_peak = 0.0_f32;
         for index in 0..FFT_SIZE {
             let source_index = center as isize + index as isize - (FFT_SIZE / 2) as isize;
             let sample = if source_index >= 0 && (source_index as usize) < pcm.len() {
                 let value = pcm[source_index as usize];
                 sum_squares += f64::from(value) * f64::from(value);
                 sample_count += 1;
+                sample_peak = sample_peak.max(value.abs());
                 value
             } else {
                 0.0
@@ -521,22 +599,53 @@ fn spectral_features(pcm: &[f32], cancel: &AtomicBool) -> Option<SpectralFeature
         let mut vocal_energy = 0.0_f64;
         let mut vocal_log_energy = 0.0_f64;
         let mut vocal_bins = 0;
+        let mut harmonic_mid_energy = 0.0_f64;
+        let mut harmonic_mid_log_energy = 0.0_f64;
+        let mut harmonic_mid_bins = 0;
         let mut low_flux = 0.0_f32;
         let mut mid_flux = 0.0_f32;
         let mut spectral_mass = 0.0_f32;
+        let mut full_flux = 0.0_f32;
+        let mut upper_flux = 0.0_f32;
+        let mut full_mass = 0.0_f32;
+        let mut frame_chroma = [0.0_f64; 12];
+        let mut bands = [0.0_f64; 4];
         for bin in 0..=FFT_SIZE / 2 {
-            let frequency = bin as f64 * f64::from(ANALYSIS_SAMPLE_RATE) / FFT_SIZE as f64;
+            let frequency = frequencies[bin];
             let magnitude = buffer[bin].norm() * (2.0 / FFT_SIZE as f32);
             let power = f64::from(magnitude) * f64::from(magnitude);
             energy += power;
-            if (300.0..=3400.0).contains(&frequency) {
-                vocal_energy += power;
-                vocal_log_energy += power.max(1e-16).ln();
-                vocal_bins += 1;
+            if (300.0..=3500.0).contains(&frequency) {
+                let log_power = power.max(1e-16).ln();
+                harmonic_mid_energy += power;
+                harmonic_mid_log_energy += log_power;
+                harmonic_mid_bins += 1;
+                if frequency <= 3400.0 {
+                    vocal_energy += power;
+                    vocal_log_energy += log_power;
+                    vocal_bins += 1;
+                }
             }
             let log_magnitude = (10.0 * magnitude).ln_1p();
             let flux = (log_magnitude - previous_log[bin]).max(0.0);
             previous_log[bin] = log_magnitude;
+            if frequency >= 35.0 {
+                full_flux += flux;
+                full_mass += log_magnitude;
+                let band = if frequency < 180.0 {
+                    0
+                } else if frequency < 800.0 {
+                    1
+                } else if frequency < 3500.0 {
+                    2
+                } else {
+                    3
+                };
+                bands[band] += power;
+                if frequency >= 180.0 {
+                    upper_flux += flux;
+                }
+            }
             if (40.0..160.0).contains(&frequency) {
                 low_flux += flux;
                 spectral_mass += 1.4 * log_magnitude;
@@ -544,10 +653,9 @@ fn spectral_features(pcm: &[f32], cancel: &AtomicBool) -> Option<SpectralFeature
                 mid_flux += flux;
                 spectral_mass += log_magnitude;
             }
-            if (65.0..=2000.0).contains(&frequency) {
-                let midi = 69.0 + 12.0 * (frequency / 440.0).log2();
-                let pitch_class = (midi.round() as i32).rem_euclid(12) as usize;
+            if let Some(pitch_class) = pitch_classes[bin] {
                 chroma_energy[pitch_class] += power;
+                frame_chroma[pitch_class] += power;
             }
         }
         let flatness = if vocal_energy > 1e-14 && vocal_bins > 0 {
@@ -561,6 +669,37 @@ fn spectral_features(pcm: &[f32], cancel: &AtomicBool) -> Option<SpectralFeature
         } else {
             0.0
         });
+        let mid_tonality = if harmonic_mid_energy > 1e-14 && harmonic_mid_bins > 0 {
+            1.0 - ((harmonic_mid_log_energy / harmonic_mid_bins as f64).exp()
+                / (harmonic_mid_energy / harmonic_mid_bins as f64))
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        vocal_activity.push(
+            (harmonic_mid_energy / energy.max(1e-14)).clamp(0.0, 1.0) as f32
+                * mid_tonality as f32
+                * activity_gate(harmonic_mid_energy),
+        );
+        bass.push(
+            (bands[0] / energy.max(1e-14)).clamp(0.0, 1.0).sqrt() as f32 * activity_gate(bands[0]),
+        );
+        let flux_fraction =
+            ((0.7 * full_flux + 0.3 * upper_flux) / full_mass.max(1e-9) - 0.015).max(0.0);
+        let sharpness = ((rms - previous_rms) / rms.max(1e-7)).clamp(0.0, 1.0);
+        let crest = ((sample_peak / rms.max(1e-7) - 1.5) / 2.0).clamp(0.0, 1.0);
+        // Relative flux alone magnifies quiet leakage. Require audible energy,
+        // and weight sharp attacks above the slow motion of a sustained pad.
+        drum.push(if frame >= 2 && frame + 2 < frame_count {
+            (3.0 * flux_fraction).clamp(0.0, 1.0)
+                * (0.5 + 0.35 * sharpness + 0.15 * crest)
+                * activity_gate(f64::from(rms).powi(2))
+        } else {
+            0.0
+        });
+        previous_rms = rms;
+        frame_chromas.push(frame_chroma.map(|value| value as f32));
+        band_powers.push(bands.map(|value| value as f32));
         let flux = 1.4 * low_flux + mid_flux;
         onset.push(flux);
         low_onset.push(low_flux);
@@ -570,23 +709,17 @@ fn spectral_features(pcm: &[f32], cancel: &AtomicBool) -> Option<SpectralFeature
             total_spectral_mass += f64::from(spectral_mass);
         }
     }
-    let norm = chroma_energy
-        .iter()
-        .map(|energy| energy * energy)
-        .sum::<f64>()
-        .sqrt();
-    let mut chroma = [0.0; 12];
-    if norm > 1e-12 {
-        for index in 0..12 {
-            chroma[index] = (chroma_energy[index] / norm) as f32;
-        }
-    }
     Some(SpectralFeatures {
         rms_db: moving_average(&rms_db, 3),
         vocal: moving_average(&vocal, 11),
         onset,
         low_onset,
-        chroma,
+        chroma: normalize_chroma(&chroma_energy),
+        frame_chromas,
+        band_powers,
+        drum,
+        bass: moving_average(&bass, 2),
+        vocal_activity: moving_average(&vocal_activity, 4),
         novelty_ratio: total_flux / total_spectral_mass.max(1e-12),
     })
 }
@@ -843,6 +976,260 @@ fn energy_curve(pcm: &[f32], cancel: &AtomicBool) -> Option<Vec<f32>> {
     Some(curve)
 }
 
+fn activity_curve_10hz(values: &[f32], count: usize, retain_peaks: bool) -> Vec<f32> {
+    let mut output = vec![0.0_f32; count];
+    let mut counts = vec![0_usize; count];
+    if count == 0 {
+        return output;
+    }
+    for (frame, &value) in values.iter().enumerate() {
+        let index = (frame * HOP_SIZE * 10 / ANALYSIS_SAMPLE_RATE as usize).min(count - 1);
+        if retain_peaks {
+            output[index] = output[index].max(value);
+        } else {
+            output[index] += value;
+        }
+        counts[index] += 1;
+    }
+    for (value, frames) in output.iter_mut().zip(counts) {
+        if frames == 0 {
+            // Original-rate meters can contain one extra partial hop after
+            // integer resampling. Extend the final spectral value to that hop.
+            *value = values.last().copied().unwrap_or(0.0);
+        } else if !retain_peaks {
+            *value /= frames as f32;
+        }
+        *value = value.clamp(0.0, 1.0);
+    }
+    output
+}
+
+struct HarmonicBlock {
+    start_sec: f64,
+    chroma: [f32; 12],
+    band_db: [f32; 4],
+    is_four_bar_start: bool,
+}
+
+fn summarize_spectrum(
+    features: &SpectralFeatures,
+    start: usize,
+    end: usize,
+) -> ([f32; 12], [f32; 4]) {
+    // Padding at the window edges spreads stationary tones across bands. Omit
+    // those FFTs from structural summaries, just as tempo excludes edge onsets.
+    let end = end.min(features.frame_chromas.len().saturating_sub(2));
+    let start = start.max(2).min(end);
+    let mut chroma = [0.0_f64; 12];
+    let mut bands = [0.0_f64; 4];
+    for frame in start..end {
+        for (sum, &power) in chroma.iter_mut().zip(&features.frame_chromas[frame]) {
+            *sum += f64::from(power);
+        }
+        for (sum, &power) in bands.iter_mut().zip(&features.band_powers[frame]) {
+            *sum += f64::from(power);
+        }
+    }
+    let count = (end - start).max(1) as f64;
+    (
+        normalize_chroma(&chroma),
+        bands.map(|power| (10.0 * (power / count).max(1e-12).log10()).clamp(-90.0, 0.0) as f32),
+    )
+}
+
+fn bar_features(
+    features: &SpectralFeatures,
+    beats_sec: &[f64],
+    bpm_confidence: f32,
+    downbeat_phase: usize,
+    window_offset_sec: f64,
+    window_duration_sec: f64,
+    cancel: &AtomicBool,
+) -> Option<Vec<HarmonicBlock>> {
+    // Preserve the leading/trailing partial bars as well as complete bars.
+    let mut starts = vec![(0.0, false)];
+    if beats_sec.len() >= 4 && bpm_confidence >= 0.35 {
+        for (index, &beat) in beats_sec.iter().enumerate() {
+            if index % 4 != downbeat_phase {
+                continue;
+            }
+            let time = beat - window_offset_sec;
+            let four_bar_start = index % 16 == downbeat_phase;
+            if time.abs() < 1e-9 {
+                starts[0].1 = four_bar_start;
+            } else if time.is_finite()
+                && time > starts.last().unwrap().0 + 1e-9
+                && time < window_duration_sec - 1e-9
+            {
+                starts.push((time, four_bar_start));
+            }
+        }
+    } else {
+        let mut time = 2.0;
+        while time < window_duration_sec - 1e-9 {
+            starts.push((time, false));
+            time += 2.0;
+        }
+    }
+    let fps = f64::from(ANALYSIS_SAMPLE_RATE) / HOP_SIZE as f64;
+    let mut blocks = Vec::with_capacity(starts.len());
+    for (index, &(start, is_four_bar_start)) in starts.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let end = starts
+            .get(index + 1)
+            .map_or(window_duration_sec, |next| next.0);
+        let (chroma, band_db) = summarize_spectrum(
+            features,
+            (start * fps).ceil() as usize,
+            (end * fps).ceil() as usize,
+        );
+        blocks.push(HarmonicBlock {
+            start_sec: window_offset_sec + start,
+            chroma,
+            band_db,
+            is_four_bar_start,
+        });
+    }
+    Some(blocks)
+}
+
+fn spectral_difference(
+    left_chroma: &[f32; 12],
+    right_chroma: &[f32; 12],
+    left_bands: &[f32; 4],
+    right_bands: &[f32; 4],
+) -> f32 {
+    let harmonic = if left_chroma
+        .iter()
+        .chain(right_chroma)
+        .all(|&value| value == 0.0)
+    {
+        0.0
+    } else {
+        1.0 - left_chroma
+            .iter()
+            .zip(right_chroma)
+            .map(|(left, right)| left * right)
+            .sum::<f32>()
+            .clamp(0.0, 1.0)
+    };
+    let differences: [f32; 4] = std::array::from_fn(|index| {
+        ((left_bands[index].max(-60.0) - right_bands[index].max(-60.0)).abs() / 18.0).min(1.0)
+    });
+    let band_novelty = 0.5
+        * (differences.iter().sum::<f32>() / 4.0
+            + differences.iter().copied().fold(0.0_f32, f32::max));
+    0.6 * harmonic + 0.4 * band_novelty
+}
+
+fn mean_bar_context(blocks: &[HarmonicBlock]) -> ([f32; 12], [f32; 4]) {
+    let mut chroma = [0.0_f64; 12];
+    let mut bands = [0.0_f32; 4];
+    for block in blocks {
+        for (sum, &value) in chroma.iter_mut().zip(&block.chroma) {
+            *sum += f64::from(value);
+        }
+        for (sum, &value) in bands.iter_mut().zip(&block.band_db) {
+            *sum += value;
+        }
+    }
+    let count = blocks.len().max(1) as f32;
+    (normalize_chroma(&chroma), bands.map(|sum| sum / count))
+}
+
+fn detect_phrase_boundaries(
+    features: &SpectralFeatures,
+    blocks: &[HarmonicBlock],
+    reliable_beats: bool,
+    window_offset_sec: f64,
+    window_duration_sec: f64,
+    cancel: &AtomicBool,
+) -> Option<Vec<f64>> {
+    let mut novelty = vec![0.0_f32; blocks.len()];
+    for index in 1..blocks.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        // Two-bar contexts suppress ordinary alternating chords. Adjacent-bar
+        // contrast keeps a section change centered on its actual boundary.
+        let (left_chroma, left_bands) = mean_bar_context(&blocks[index.saturating_sub(2)..index]);
+        let (right_chroma, right_bands) =
+            mean_bar_context(&blocks[index..(index + 2).min(blocks.len())]);
+        let context = spectral_difference(&left_chroma, &right_chroma, &left_bands, &right_bands);
+        let adjacent = spectral_difference(
+            &blocks[index - 1].chroma,
+            &blocks[index].chroma,
+            &blocks[index - 1].band_db,
+            &blocks[index].band_db,
+        );
+        novelty[index] = 0.65 * context + 0.35 * adjacent;
+        if blocks[index].is_four_bar_start {
+            novelty[index] *= 1.1;
+        }
+    }
+    let threshold = 0.14_f32.max(1.5 * median(novelty.clone(), 0.0));
+    let mut candidates = Vec::new();
+    for index in 1..blocks.len() {
+        let score = novelty[index];
+        if score >= threshold
+            && score >= novelty[index - 1]
+            && score > novelty.get(index + 1).copied().unwrap_or(0.0)
+        {
+            candidates.push((blocks[index].start_sec, score));
+        }
+    }
+    let frame_sec = HOP_SIZE as f64 / f64::from(ANALYSIS_SAMPLE_RATE);
+    if !reliable_beats {
+        // The 2s blocks nominate a change; refine it using cached spectra on
+        // either side of each local peak, without introducing a second FFT.
+        let radius = (0.5 / frame_sec).round() as usize;
+        let search = (2.0 / frame_sec).ceil() as usize;
+        for (time, _) in &mut candidates {
+            let center = ((*time - window_offset_sec) / frame_sec).round() as usize;
+            let first = center.saturating_sub(search).max(radius);
+            let last = (center + search).min(features.frame_chromas.len().saturating_sub(radius));
+            let mut best_score = -1.0_f32;
+            for frame in first..=last {
+                if frame % 32 == 0 && cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let (left_chroma, left_bands) = summarize_spectrum(features, frame - radius, frame);
+                let (right_chroma, right_bands) =
+                    summarize_spectrum(features, frame, frame + radius);
+                let score =
+                    spectral_difference(&left_chroma, &right_chroma, &left_bands, &right_bands);
+                if score > best_score {
+                    best_score = score;
+                    *time = window_offset_sec + frame as f64 * frame_sec;
+                }
+            }
+        }
+    }
+    candidates.sort_unstable_by(|left, right| right.1.total_cmp(&left.1));
+    let min_spacing = if reliable_beats && blocks.len() > 1 {
+        (1.5 * window_duration_sec / blocks.len() as f64).max(1.0)
+    } else {
+        2.0
+    };
+    let window_end = window_offset_sec + window_duration_sec;
+    let mut boundaries: Vec<f64> = Vec::new();
+    for (time, _) in candidates {
+        if time.is_finite()
+            && time > window_offset_sec
+            && time < window_end
+            && boundaries
+                .iter()
+                .all(|previous| (time - previous).abs() >= min_spacing)
+        {
+            boundaries.push(time);
+        }
+    }
+    boundaries.sort_unstable_by(f64::total_cmp);
+    Some(boundaries)
+}
+
 fn classify_ending(
     kind: SegmentKind,
     features: &SpectralFeatures,
@@ -973,10 +1360,178 @@ fn extract_vocal_spans(
         .collect()
 }
 
+fn loop_unit_candidate(
+    analysis: &SegmentAnalysis,
+    features: &SpectralFeatures,
+    beat_index: usize,
+    beats: usize,
+) -> Option<LoopUnit> {
+    if !matches!(beats, 4 | 8) {
+        return None;
+    }
+    let beat_end = beat_index.checked_add(beats)?;
+    let beat_window = analysis.beats_sec.get(beat_index..=beat_end)?;
+    if beat_window
+        .windows(2)
+        .any(|pair| !pair[0].is_finite() || !pair[1].is_finite() || pair[0] >= pair[1])
+    {
+        return None;
+    }
+    let start_sec = beat_window[0];
+    let end_sec = beat_window[beats];
+    let duration = end_sec - start_sec;
+    if !(1.2..=5.5).contains(&duration)
+        || start_sec < analysis.window_offset_sec
+        || end_sec > analysis.effective_boundary_sec
+        || analysis
+            .vocal_spans
+            .iter()
+            .any(|&(start, end)| start_sec < end && end_sec > start)
+    {
+        return None;
+    }
+
+    // Include every 100ms bin intersecting the candidate, including partial
+    // edge bins. Missing activity/level data must never imply a clean window.
+    let first_bin = ((start_sec - analysis.window_offset_sec) * 10.0).floor() as usize;
+    let end_bin = ((end_sec - analysis.window_offset_sec) * 10.0).ceil() as usize;
+    let vocal = analysis.vocal_activity_10hz.get(first_bin..end_bin)?;
+    let energy = analysis.energy_curve_db_10hz.get(first_bin..end_bin)?;
+    if vocal.is_empty() || vocal.iter().chain(energy).any(|value| !value.is_finite()) {
+        return None;
+    }
+    let vocal_mean = vocal.iter().map(|&value| f64::from(value)).sum::<f64>() / vocal.len() as f64;
+    let vocal_peak = vocal.iter().copied().fold(0.0_f32, f32::max);
+    let energy_mean =
+        energy.iter().map(|&value| f64::from(value)).sum::<f64>() / energy.len() as f64;
+    if vocal_mean >= f64::from(0.35_f32) || vocal_peak >= 0.55 || energy_mean <= -36.0 {
+        return None;
+    }
+    let energy_variance = energy
+        .iter()
+        .map(|&value| (f64::from(value) - energy_mean).powi(2))
+        .sum::<f64>()
+        / energy.len() as f64;
+
+    let fps = f64::from(ANALYSIS_SAMPLE_RATE) / HOP_SIZE as f64;
+    let frame_at = |time: f64| ((time - analysis.window_offset_sec) * fps).ceil() as usize;
+    let first_frame = frame_at(start_sec);
+    let end_frame = frame_at(end_sec).min(features.rms_db.len());
+    if first_frame >= end_frame {
+        return None;
+    }
+    let seam_delta = (features.rms_db[first_frame] - features.rms_db[end_frame - 1]).abs();
+    let chroma_between =
+        |start: f64, end: f64| summarize_spectrum(features, frame_at(start), frame_at(end)).0;
+    // These summaries are already L2-normalized, so their dot product is the
+    // chroma cosine similarity. Short edge contexts measure the wrap seam.
+    let similarity = |left: &[f32; 12], right: &[f32; 12]| {
+        left.iter()
+            .zip(right)
+            .map(|(left, right)| left * right)
+            .sum::<f32>()
+            .clamp(0.0, 1.0)
+    };
+    let edge_sec = (duration * 0.25).min(0.4);
+    let edge_similarity = similarity(
+        &chroma_between(start_sec, start_sec + edge_sec),
+        &chroma_between(end_sec - edge_sec, end_sec),
+    );
+    let bar_similarity = if beats == 8 {
+        let middle = beat_window[4];
+        similarity(
+            &chroma_between(start_sec, middle),
+            &chroma_between(middle, end_sec),
+        )
+    } else if let Some(&next_end) = analysis.beats_sec.get(beat_end + 4).filter(|&&time| {
+        time.is_finite() && time > end_sec && time <= analysis.effective_boundary_sec
+    }) {
+        similarity(
+            &chroma_between(start_sec, end_sec),
+            &chroma_between(end_sec, next_end),
+        )
+    } else if let Some(&previous_start) = beat_index
+        .checked_sub(4)
+        .and_then(|index| analysis.beats_sec.get(index))
+        .filter(|&&time| time.is_finite() && time >= analysis.window_offset_sec && time < start_sec)
+    {
+        similarity(
+            &chroma_between(previous_start, start_sec),
+            &chroma_between(start_sec, end_sec),
+        )
+    } else {
+        edge_similarity
+    };
+    // A 4.5dB mismatch halves the seam score. Energy standard deviation of
+    // 4dB halves stability; harmonic closure carries most of the confidence.
+    let seam_score = (1.0 - seam_delta / 9.0).clamp(0.0, 1.0);
+    let stability = (1.0 / (1.0 + energy_variance / 16.0)) as f32;
+    let confidence =
+        (0.25 * seam_score + 0.35 * edge_similarity + 0.25 * bar_similarity + 0.15 * stability)
+            .clamp(0.0, 1.0);
+    (confidence.is_finite() && confidence >= 0.45).then_some(LoopUnit {
+        start_sec,
+        end_sec,
+        beats: beats as u8,
+        confidence,
+    })
+}
+
+fn detect_loop_units(
+    analysis: &SegmentAnalysis,
+    features: &SpectralFeatures,
+    cancel: &AtomicBool,
+) -> Option<Vec<LoopUnit>> {
+    check_cancel(cancel).ok()?;
+    if analysis.kind != SegmentKind::Outro
+        || analysis.beats_sec.len() < 8
+        || !analysis.bpm_confidence.is_finite()
+        || analysis.bpm_confidence < 0.45
+        || !analysis.window_offset_sec.is_finite()
+        || !analysis.effective_boundary_sec.is_finite()
+        || analysis.effective_boundary_sec <= analysis.window_offset_sec
+    {
+        return Some(Vec::new());
+    }
+    let mut candidates = Vec::new();
+    for beat_index in 0..analysis.beats_sec.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        for beats in [4, 8] {
+            if let Some(unit) = loop_unit_candidate(analysis, features, beat_index, beats) {
+                candidates.push((unit, beat_index % 4 == analysis.downbeat_phase));
+            }
+        }
+    }
+    candidates.sort_unstable_by(|left, right| {
+        right
+            .0
+            .confidence
+            .total_cmp(&left.0.confidence)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| right.0.beats.cmp(&left.0.beats))
+            .then_with(|| left.0.start_sec.total_cmp(&right.0.start_sec))
+    });
+    let mut selected: Vec<LoopUnit> = Vec::with_capacity(4);
+    for (unit, _) in candidates {
+        if selected.iter().all(|previous| {
+            unit.start_sec >= previous.end_sec || unit.end_sec <= previous.start_sec
+        }) {
+            selected.push(unit);
+            if selected.len() == 4 {
+                break;
+            }
+        }
+    }
+    selected.sort_unstable_by(|left, right| left.start_sec.total_cmp(&right.start_sec));
+    Some(selected)
+}
+
 /// Analyze at most 48 seconds of normalized mono PCM. For oversized inputs, use
 /// the first window for Intro and last window for Outro, updating its offset.
 /// All reported timestamps are absolute track seconds; the energy curve and
-/// chroma are window-relative. Invalid float samples are treated as silence.
+/// activity curves are window-relative. Invalid float samples are treated as silence.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn analyze_pcm_segment(
     mono_pcm: &[f32],
@@ -1152,10 +1707,35 @@ fn analyze_pcm_with_loudness(
     let beats_sec: Vec<f64> = beat_frames.into_iter().map(absolute_time).collect();
     let tempo_steady_span = find_tempo_steady_span(&beats_sec, bpm);
     let energy_curve_10hz = energy_curve(&pcm, cancel)?;
+    let activity_count = loudness.energy_curve_db_10hz.len();
+    let drum_activity_10hz = activity_curve_10hz(&features.drum, activity_count, true);
+    let bass_activity_10hz = activity_curve_10hz(&features.bass, activity_count, false);
+    let vocal_activity_10hz = activity_curve_10hz(&features.vocal_activity, activity_count, false);
+    let blocks = bar_features(
+        &features,
+        &beats_sec,
+        bpm_confidence,
+        downbeat_phase,
+        window_offset_sec,
+        window_duration_sec,
+        cancel,
+    )?;
+    let phrase_boundaries_sec = detect_phrase_boundaries(
+        &features,
+        &blocks,
+        beats_sec.len() >= 4 && bpm_confidence >= 0.35,
+        window_offset_sec,
+        window_duration_sec,
+        cancel,
+    )?;
+    let bar_chromas = blocks
+        .into_iter()
+        .map(|block| (block.start_sec, block.chroma))
+        .collect();
     if cancel.load(Ordering::Acquire) {
         return None;
     }
-    Some(SegmentAnalysis {
+    let mut analysis = SegmentAnalysis {
         kind,
         sample_rate: ANALYSIS_SAMPLE_RATE,
         window_offset_sec,
@@ -1180,7 +1760,16 @@ fn analyze_pcm_with_loudness(
         camelot_key: estimate_key(&features.chroma),
         energy_curve_10hz,
         energy_curve_db_10hz: loudness.energy_curve_db_10hz,
-    })
+        bar_chromas,
+        drum_activity_10hz,
+        bass_activity_10hz,
+        vocal_activity_10hz,
+        low_band_rms_db: loudness.low_band_rms_db,
+        phrase_boundaries_sec,
+        loop_units: Vec::new(),
+    };
+    analysis.loop_units = detect_loop_units(&analysis, &features, cancel)?;
+    Some(analysis)
 }
 
 /// Open through the local-file / background AudioProxy path without activating playback.
@@ -1661,6 +2250,16 @@ mod tests {
         pcm
     }
 
+    fn repeating_instrumental_outro() -> Vec<f32> {
+        let mut pcm = click_track(120.0);
+        let fundamental = tone(20.0, ANALYSIS_SAMPLE_RATE, 110.0, 0.18);
+        let harmonic = tone(20.0, ANALYSIS_SAMPLE_RATE, 220.0, 0.08);
+        for ((sample, fundamental), harmonic) in pcm.iter_mut().zip(fundamental).zip(harmonic) {
+            *sample = 0.45 * *sample + fundamental + harmonic;
+        }
+        pcm
+    }
+
     fn assert_finite(analysis: &SegmentAnalysis) {
         for value in [
             analysis.window_offset_sec,
@@ -1680,6 +2279,7 @@ mod tests {
             analysis.boundary_energy_rel_db,
             analysis.bpm,
             analysis.bpm_confidence,
+            analysis.low_band_rms_db,
         ] {
             assert!(value.is_finite(), "non-finite feature: {analysis:?}");
         }
@@ -1694,6 +2294,58 @@ mod tests {
             .energy_curve_db_10hz
             .iter()
             .all(|value| value.is_finite() && (-90.0..=0.0).contains(value)));
+        for curve in [
+            &analysis.drum_activity_10hz,
+            &analysis.bass_activity_10hz,
+            &analysis.vocal_activity_10hz,
+        ] {
+            assert_eq!(curve.len(), analysis.energy_curve_db_10hz.len());
+            assert!(curve
+                .iter()
+                .all(|value| value.is_finite() && (0.0..=1.0).contains(value)));
+        }
+        assert!((-70.0..=0.0).contains(&analysis.low_band_rms_db));
+        for &(time, chroma) in &analysis.bar_chromas {
+            assert!(time.is_finite() && time >= analysis.window_offset_sec);
+            assert!(time < analysis.window_offset_sec + analysis.window_duration_sec);
+            assert!(chroma
+                .iter()
+                .all(|value| value.is_finite() && (0.0..=1.0).contains(value)));
+            let norm = chroma.iter().map(|value| value * value).sum::<f32>().sqrt();
+            assert!(norm == 0.0 || (norm - 1.0).abs() < 1e-5, "bar norm={norm}");
+        }
+        assert!(analysis
+            .bar_chromas
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0));
+        assert!(analysis.phrase_boundaries_sec.iter().all(|time| {
+            time.is_finite()
+                && *time > analysis.window_offset_sec
+                && *time < analysis.window_offset_sec + analysis.window_duration_sec
+        }));
+        assert!(analysis
+            .phrase_boundaries_sec
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]));
+        assert!(analysis.loop_units.len() <= 4);
+        for unit in &analysis.loop_units {
+            assert!(unit.start_sec.is_finite() && unit.end_sec.is_finite());
+            assert!(unit.start_sec >= analysis.window_offset_sec);
+            assert!(
+                unit.start_sec < unit.end_sec && unit.end_sec <= analysis.effective_boundary_sec
+            );
+            assert!(matches!(unit.beats, 4 | 8));
+            assert!((1.2..=5.5).contains(&(unit.end_sec - unit.start_sec)));
+            assert!(unit.confidence.is_finite() && (0.45..=1.0).contains(&unit.confidence));
+            assert!(analysis
+                .vocal_spans
+                .iter()
+                .all(|&(start, end)| { unit.end_sec <= start || unit.start_sec >= end }));
+        }
+        assert!(analysis
+            .loop_units
+            .windows(2)
+            .all(|pair| pair[0].end_sec <= pair[1].start_sec));
         assert!((-70.0..=0.0).contains(&analysis.integrated_lufs));
         assert!((-70.0..=0.0).contains(&analysis.active_rms_db));
         assert!((0.0..=1.0).contains(&analysis.peak_linear));
@@ -1709,6 +2361,7 @@ mod tests {
         }
         if analysis.kind == SegmentKind::Intro {
             assert_eq!(analysis.ending_kind, MixEndingKind::Unknown);
+            assert!(analysis.loop_units.is_empty());
         }
         assert!((0.0..=1.0).contains(&analysis.bpm_confidence));
         assert!(analysis.downbeat_phase < 4);
@@ -2074,8 +2727,8 @@ mod tests {
     }
 
     #[test]
-    fn analysis_cache_persists_across_reopen_and_invalidates_old_version() {
-        assert_eq!(ANALYZER_VERSION, 5);
+    fn analysis_cache_persists_across_reopen_and_invalidates_v6() {
+        assert_eq!(ANALYZER_VERSION, 7);
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2089,21 +2742,47 @@ mod tests {
             0.0,
         );
         assert!(!value.energy_curve_db_10hz.is_empty());
-        let mut legacy_value = serde_json::to_value(&value).unwrap();
-        assert!(legacy_value
+        let mut v6_value = serde_json::to_value(&value).unwrap();
+        assert!(v6_value
             .as_object_mut()
             .unwrap()
-            .remove("energyCurveDb10hz")
+            .remove("loopUnits")
             .is_some());
+        let v6_json = serde_json::to_string(&v6_value).unwrap();
+        let v6 = serde_json::from_str::<SegmentAnalysis>(&v6_json).unwrap();
+        assert!(v6.loop_units.is_empty());
+        assert_eq!(v6, value);
+        let mut legacy_value = serde_json::to_value(&value).unwrap();
+        for field in [
+            "barChromas",
+            "drumActivity10hz",
+            "bassActivity10hz",
+            "vocalActivity10hz",
+            "lowBandRmsDb",
+            "phraseBoundariesSec",
+            "loopUnits",
+        ] {
+            assert!(legacy_value
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .is_some());
+        }
         let legacy_json = serde_json::to_string(&legacy_value).unwrap();
-        assert!(serde_json::from_str::<SegmentAnalysis>(&legacy_json)
-            .unwrap()
-            .energy_curve_db_10hz
-            .is_empty());
+        let legacy = serde_json::from_str::<SegmentAnalysis>(&legacy_json).unwrap();
+        assert_eq!(legacy.energy_curve_db_10hz, value.energy_curve_db_10hz);
+        assert!(legacy.bar_chromas.is_empty());
+        assert!(legacy.drum_activity_10hz.is_empty());
+        assert!(legacy.bass_activity_10hz.is_empty());
+        assert!(legacy.vocal_activity_10hz.is_empty());
+        assert_eq!(legacy.low_band_rms_db, -70.0);
+        assert!(legacy.phrase_boundaries_sec.is_empty());
+        assert!(legacy.loop_units.is_empty());
         {
             let db = Arc::new(SqliteDb::open(&path).unwrap());
-            db.save_audio_analysis("old", "intro", 4, &legacy_json)
+            db.save_audio_analysis("old", "intro", 5, &legacy_json)
                 .unwrap();
+            db.save_audio_analysis("v6", "intro", 6, &v6_json).unwrap();
             db.save_audio_analysis("corrupt", "intro", ANALYZER_VERSION, "not-json")
                 .unwrap();
             let cache = AnalysisCache::with_db(1, db);
@@ -2118,6 +2797,7 @@ mod tests {
             assert_eq!(cache.get("track", SegmentKind::Intro), Some(value.clone()));
             assert!(cache.get("track", SegmentKind::Outro).is_none());
             assert!(cache.get("old", SegmentKind::Intro).is_none());
+            assert!(cache.get("v6", SegmentKind::Intro).is_none());
             assert!(cache.get("corrupt", SegmentKind::Intro).is_none());
             assert_eq!(cache.entries.lock().len(), 1);
             db.clear_audio_analysis_cache().unwrap();
@@ -2268,6 +2948,418 @@ mod tests {
                     .sum::<f64>() as f32
             })
             .collect()
+    }
+
+    fn mean_activity(values: &[f32]) -> f32 {
+        values.iter().sum::<f32>() / values.len().max(1) as f32
+    }
+
+    #[test]
+    fn loop_units_find_clean_120_bpm_instrumental_outro() {
+        let pcm = repeating_instrumental_outro();
+        let analysis = analyze(&pcm, SegmentKind::Outro, 80.0);
+        assert!((analysis.bpm - 120.0).abs() < 2.0, "bpm={}", analysis.bpm);
+        assert!(analysis.beats_sec.len() >= 8 && analysis.bpm_confidence >= 0.45);
+        assert!(
+            analysis.vocal_spans.is_empty(),
+            "{:?}",
+            analysis.vocal_spans
+        );
+        assert!(!analysis.loop_units.is_empty());
+        for unit in &analysis.loop_units {
+            assert!(unit.confidence > 0.75, "{unit:?}");
+            assert!(((unit.end_sec - unit.start_sec) - f64::from(unit.beats) * 0.5).abs() < 0.12);
+            assert!(analysis.beats_sec.contains(&unit.start_sec));
+            assert!(analysis.beats_sec.contains(&unit.end_sec));
+        }
+        let features = spectral_features(&pcm, &AtomicBool::new(false)).unwrap();
+        // Exercise both musical lengths before the non-overlap selector picks
+        // its best four; a selected two-bar unit can cover a one-bar candidate.
+        for beats in [4, 8] {
+            let unit = (0..analysis.beats_sec.len())
+                .find_map(|index| loop_unit_candidate(&analysis, &features, index, beats))
+                .expect("clean repeated bass and drums should support one and two bars");
+            assert_eq!(usize::from(unit.beats), beats);
+            assert!(unit.confidence > 0.75, "{unit:?}");
+            assert!(((unit.end_sec - unit.start_sec) - beats as f64 * 0.5).abs() < 0.12);
+        }
+        assert_finite(&analysis);
+    }
+
+    #[test]
+    fn loop_units_exclude_vocal_outros() {
+        let mut pcm = click_track(120.0);
+        for (index, sample) in pcm.iter_mut().enumerate() {
+            let t = index as f64 / f64::from(ANALYSIS_SAMPLE_RATE);
+            *sample = 0.75 * *sample
+                + (0.14 * (std::f64::consts::TAU * 110.0 * t).sin()
+                    + 0.22 * (std::f64::consts::TAU * 700.0 * t).sin()
+                    + 0.09 * (std::f64::consts::TAU * 1400.0 * t).sin()) as f32;
+        }
+        let analysis = analyze(&pcm, SegmentKind::Outro, 80.0);
+        assert!(
+            analysis.beats_sec.len() >= 8 && analysis.bpm_confidence >= 0.45,
+            "beats={} conf={}",
+            analysis.beats_sec.len(),
+            analysis.bpm_confidence
+        );
+        assert!(!analysis.vocal_spans.is_empty());
+        assert!(analysis.loop_units.is_empty(), "{:?}", analysis.loop_units);
+        assert_finite(&analysis);
+    }
+
+    #[test]
+    fn loop_units_reject_any_vocal_overlap_and_strict_activity_energy_thresholds() {
+        let pcm = repeating_instrumental_outro();
+        let cancel = AtomicBool::new(false);
+        let features = spectral_features(&pcm, &cancel).unwrap();
+        let mut analysis = analyze(&pcm, SegmentKind::Outro, 80.0);
+        let (index, unit) = (0..analysis.beats_sec.len())
+            .find_map(|index| {
+                loop_unit_candidate(&analysis, &features, index, 4).map(|unit| (index, unit))
+            })
+            .unwrap();
+        // Even a brief lyric interval strictly inside the window disqualifies it.
+        let middle = (unit.start_sec + unit.end_sec) * 0.5;
+        analysis.vocal_spans = vec![(middle, middle + 0.005)];
+        assert!(loop_unit_candidate(&analysis, &features, index, 4).is_none());
+        analysis.vocal_spans.clear();
+        analysis.vocal_activity_10hz.fill(0.35);
+        assert!(loop_unit_candidate(&analysis, &features, index, 4).is_none());
+        analysis.vocal_activity_10hz.fill(0.0);
+        let first_bin = ((unit.start_sec - analysis.window_offset_sec) * 10.0).floor() as usize;
+        analysis.vocal_activity_10hz[first_bin] = 0.55;
+        assert!(loop_unit_candidate(&analysis, &features, index, 4).is_none());
+        analysis.vocal_activity_10hz.fill(0.0);
+        analysis.energy_curve_db_10hz.fill(-36.0);
+        assert!(detect_loop_units(&analysis, &features, &cancel)
+            .unwrap()
+            .is_empty());
+        analysis.energy_curve_db_10hz.fill(-90.0);
+        assert!(detect_loop_units(&analysis, &features, &cancel)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn loop_units_ignore_intro_silence_and_faded_outros() {
+        let pcm = repeating_instrumental_outro();
+        let intro = analyze(&pcm, SegmentKind::Intro, 0.0);
+        assert!(intro.beats_sec.len() >= 8 && intro.bpm_confidence >= 0.45);
+        assert!(intro.loop_units.is_empty());
+        let silence = analyze(&vec![0.0; pcm.len()], SegmentKind::Outro, 80.0);
+        assert!(silence.loop_units.is_empty());
+        let mut faded = pcm;
+        let length = faded.len() as f32;
+        for (index, sample) in faded.iter_mut().enumerate() {
+            *sample *= 0.001 * (1.0 - index as f32 / length);
+        }
+        let faded = analyze(&faded, SegmentKind::Outro, 80.0);
+        assert!(faded
+            .energy_curve_db_10hz
+            .iter()
+            .all(|&level| level < -36.0));
+        assert!(faded.loop_units.is_empty());
+        for analysis in [&intro, &silence, &faded] {
+            assert_finite(analysis);
+        }
+    }
+
+    #[test]
+    fn loop_units_require_reliable_beats_and_honor_cancellation() {
+        let pcm = repeating_instrumental_outro();
+        let cancel = AtomicBool::new(false);
+        let features = spectral_features(&pcm, &cancel).unwrap();
+        let mut analysis = analyze(&pcm, SegmentKind::Outro, 80.0);
+        assert!(!analysis.loop_units.is_empty());
+        assert!(detect_loop_units(&analysis, &features, &AtomicBool::new(true)).is_none());
+        for confidence in [0.449, f32::NAN] {
+            analysis.bpm_confidence = confidence;
+            assert!(detect_loop_units(&analysis, &features, &cancel)
+                .unwrap()
+                .is_empty());
+        }
+        analysis.bpm_confidence = 1.0;
+        analysis.beats_sec.truncate(7);
+        assert!(detect_loop_units(&analysis, &features, &cancel)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn bar_chromas_distinguish_chord_changes() {
+        let mut pcm = triad(&[523.251131, 659.255114, 783.990872]);
+        pcm.extend(triad(&[554.365262, 739.988845, 932.327523]));
+        let analysis = analyze(&pcm, SegmentKind::Outro, 100.0);
+        let first = analysis
+            .bar_chromas
+            .iter()
+            .find(|(time, _)| (101.0..106.0).contains(time))
+            .unwrap()
+            .1;
+        let second = analysis
+            .bar_chromas
+            .iter()
+            .find(|(time, _)| (110.0..114.0).contains(time))
+            .unwrap()
+            .1;
+        let similarity = first
+            .iter()
+            .zip(second)
+            .map(|(left, right)| left * right)
+            .sum::<f32>();
+        assert!(similarity < 0.6, "chroma similarity={similarity}");
+        let chord_strength = |chroma: &[f32; 12], pitches: [usize; 3]| {
+            pitches.into_iter().map(|pitch| chroma[pitch]).sum::<f32>()
+        };
+        assert!(chord_strength(&first, [0, 4, 7]) > chord_strength(&second, [0, 4, 7]) + 0.5);
+        assert!(chord_strength(&second, [1, 6, 10]) > chord_strength(&first, [1, 6, 10]) + 0.5);
+        assert_finite(&analysis);
+    }
+
+    #[test]
+    fn bar_chromas_use_downbeat_phase_and_two_second_fallback() {
+        let cancel = AtomicBool::new(false);
+        let features =
+            spectral_features(&vec![0.0; 10 * ANALYSIS_SAMPLE_RATE as usize], &cancel).unwrap();
+        let beats: Vec<f64> = (0..20).map(|index| 40.25 + index as f64 * 0.5).collect();
+        let blocks = bar_features(&features, &beats, 0.35, 2, 40.0, 10.0, &cancel).unwrap();
+        let starts: Vec<f64> = blocks.iter().map(|block| block.start_sec).collect();
+        assert_eq!(starts, vec![40.0, 41.25, 43.25, 45.25, 47.25, 49.25]);
+        assert!(blocks.iter().all(|block| block.chroma == [0.0; 12]));
+        assert!(blocks[1].is_four_bar_start && blocks[5].is_four_bar_start);
+        for (grid, confidence) in [(&beats[..], 0.349), (&beats[..3], 1.0)] {
+            let fallback =
+                bar_features(&features, grid, confidence, 2, 40.0, 10.0, &cancel).unwrap();
+            assert_eq!(
+                fallback
+                    .iter()
+                    .map(|block| block.start_sec)
+                    .collect::<Vec<_>>(),
+                vec![40.0, 42.0, 44.0, 46.0, 48.0]
+            );
+        }
+        assert!(bar_features(
+            &features,
+            &beats,
+            1.0,
+            2,
+            40.0,
+            10.0,
+            &AtomicBool::new(true)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn drum_activity_separates_percussion_from_sustained_chords() {
+        let drums = analyze(&click_track(120.0), SegmentKind::Intro, 0.0);
+        let pad = analyze(
+            &triad(&[261.625565, 329.627557, 391.995436]),
+            SegmentKind::Intro,
+            0.0,
+        );
+        let drum_mean = mean_activity(&drums.drum_activity_10hz);
+        let pad_mean = mean_activity(&pad.drum_activity_10hz);
+        assert!(
+            drum_mean > pad_mean + 0.05,
+            "drums={drum_mean}, pad={pad_mean}"
+        );
+        assert!(pad_mean < 0.04, "pad={pad_mean}");
+        assert!(
+            drums
+                .drum_activity_10hz
+                .iter()
+                .filter(|&&value| value > 0.25)
+                .count()
+                >= 25
+        );
+        assert_finite(&drums);
+        assert_finite(&pad);
+    }
+
+    #[test]
+    fn bass_activity_and_low_band_rms_separate_bands_and_gate_silence() {
+        let cancel = AtomicBool::new(false);
+        let measure = |pcm: &[f32]| {
+            analyze_pcm_segment(pcm, 48_000, SegmentKind::Intro, 30.0, 34.0, &cancel).unwrap()
+        };
+        let low_pcm = tone(4.0, 48_000, 90.0, 0.5);
+        let low = measure(&low_pcm);
+        let high = measure(&tone(4.0, 48_000, 4000.0, 0.5));
+        let quiet = measure(&tone(4.0, 48_000, 90.0, 0.00001));
+        let silence = measure(&vec![0.0; 4 * 48_000]);
+        assert!(mean_activity(&low.bass_activity_10hz) > 0.8);
+        assert!(mean_activity(&high.bass_activity_10hz) < 0.05);
+        assert!(
+            (low.low_band_rms_db + 9.2).abs() < 0.3,
+            "low RMS={}",
+            low.low_band_rms_db
+        );
+        assert!(low.low_band_rms_db > high.low_band_rms_db + 25.0);
+        assert_eq!(quiet.low_band_rms_db, -70.0);
+        assert_eq!(silence.low_band_rms_db, -70.0);
+        assert!(quiet
+            .bass_activity_10hz
+            .iter()
+            .chain(&silence.bass_activity_10hz)
+            .all(|&value| value == 0.0));
+        let mut padded = vec![0.0; 2 * 48_000];
+        padded.extend(&low_pcm);
+        padded.extend(vec![0.0; 2 * 48_000]);
+        let gated = measure(&padded);
+        assert!((gated.low_band_rms_db - low.low_band_rms_db).abs() < 0.3);
+        for analysis in [&low, &high, &quiet, &silence, &gated] {
+            assert_finite(analysis);
+        }
+    }
+
+    #[test]
+    fn low_band_rms_preserves_antiphase_stereo_and_channel_power() {
+        let decode = |right_gain| {
+            decode_audio_window(
+                Box::new(Cursor::new(wav_stereo_tone(
+                    4, 48_000, 80.0, 16_384.0, right_gain,
+                ))),
+                Some("wav"),
+                SegmentKind::Intro,
+                None,
+                &Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap()
+        };
+        let same = decode(1.0);
+        let opposite = decode(-1.0);
+        let left_only = decode(0.0);
+        assert!((same.low_band_rms_db + 6.13).abs() < 0.1);
+        assert!((same.low_band_rms_db - opposite.low_band_rms_db).abs() < 1e-6);
+        assert!((same.low_band_rms_db - left_only.low_band_rms_db - 3.0103).abs() < 0.001);
+        assert!(opposite.energy_curve_10hz.iter().all(|&value| value == 0.0));
+        for analysis in [&same, &opposite, &left_only] {
+            assert_finite(analysis);
+        }
+    }
+
+    #[test]
+    fn vocal_activity_tracks_mid_band_tonality_and_signal_strength() {
+        let mut pcm = vec![0.0; 2 * ANALYSIS_SAMPLE_RATE as usize];
+        pcm.extend(tone(2.0, ANALYSIS_SAMPLE_RATE, 700.0, 0.012));
+        pcm.extend(tone(2.0, ANALYSIS_SAMPLE_RATE, 700.0, 0.4));
+        pcm.extend(tone(2.0, ANALYSIS_SAMPLE_RATE, 6000.0, 0.4));
+        let analysis = analyze(&pcm, SegmentKind::Intro, 0.0);
+        let curve = &analysis.vocal_activity_10hz;
+        let silent = mean_activity(&curve[2..18]);
+        let quiet = mean_activity(&curve[24..36]);
+        let strong = mean_activity(&curve[44..56]);
+        let high = mean_activity(&curve[64..76]);
+        assert_eq!(silent, 0.0);
+        assert!((0.2..0.7).contains(&quiet), "quiet vocal={quiet}");
+        assert!(
+            strong > 0.9 && strong > quiet + 0.3,
+            "strong={strong}, quiet={quiet}"
+        );
+        assert!(high < 0.03, "high-band vocal={high}");
+        assert_finite(&analysis);
+    }
+
+    #[test]
+    fn phrase_boundaries_find_harmonic_sections_and_unmetered_energy_changes() {
+        let mut chords = triad(&[523.251131, 659.255114, 783.990872]);
+        chords.extend(triad(&[554.365262, 739.988845, 932.327523]));
+        let harmonic = analyze(&chords, SegmentKind::Outro, 100.0);
+        assert!(
+            harmonic
+                .phrase_boundaries_sec
+                .iter()
+                .any(|&time| (time - 108.0).abs() < 0.25),
+            "harmonic boundaries={:?}",
+            harmonic.phrase_boundaries_sec
+        );
+        let mut pcm = tone(16.0, ANALYSIS_SAMPLE_RATE, 700.0, 0.5);
+        for sample in &mut pcm[..(9.3 * f64::from(ANALYSIS_SAMPLE_RATE)) as usize] {
+            *sample *= 0.12;
+        }
+        let energy = analyze(&pcm, SegmentKind::Outro, 100.0);
+        assert!(energy.bpm_confidence < 0.35);
+        assert!(
+            energy
+                .phrase_boundaries_sec
+                .iter()
+                .any(|&time| (time - 109.3).abs() < 0.25),
+            "energy boundaries={:?}",
+            energy.phrase_boundaries_sec
+        );
+        assert_finite(&harmonic);
+        assert_finite(&energy);
+    }
+
+    #[test]
+    fn phrase_boundaries_snap_to_downbeats_and_four_bar_grid() {
+        let cancel = AtomicBool::new(false);
+        let mut pcm = triad(&[523.251131, 659.255114, 783.990872]);
+        pcm.extend(triad(&[554.365262, 739.988845, 932.327523]));
+        let features = spectral_features(&pcm, &cancel).unwrap();
+        let beats: Vec<f64> = (0..32).map(|index| 100.25 + index as f64 * 0.5).collect();
+        let blocks = bar_features(&features, &beats, 0.9, 0, 100.0, 16.0, &cancel).unwrap();
+        let boundaries =
+            detect_phrase_boundaries(&features, &blocks, true, 100.0, 16.0, &cancel).unwrap();
+        assert!(
+            boundaries.iter().any(|&time| (time - 108.25).abs() < 1e-9),
+            "boundaries={boundaries:?}"
+        );
+        assert!(boundaries.iter().all(|time| beats
+            .iter()
+            .step_by(4)
+            .any(|beat| (time - beat).abs() < 1e-9)));
+        assert!(detect_phrase_boundaries(
+            &features,
+            &blocks,
+            true,
+            100.0,
+            16.0,
+            &AtomicBool::new(true)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn stationary_tones_do_not_create_phrase_boundaries_at_window_edges() {
+        let pcm = tone(16.0, ANALYSIS_SAMPLE_RATE, 700.0, 0.5);
+        let analysis = analyze(&pcm, SegmentKind::Outro, 100.0);
+        assert!(
+            analysis.phrase_boundaries_sec.is_empty(),
+            "{:?}",
+            analysis.phrase_boundaries_sec
+        );
+        let cancel = AtomicBool::new(false);
+        let features = spectral_features(&pcm, &cancel).unwrap();
+        let beats: Vec<f64> = (0..32).map(|index| 100.25 + index as f64 * 0.5).collect();
+        let blocks = bar_features(&features, &beats, 0.9, 0, 100.0, 16.0, &cancel).unwrap();
+        let boundaries =
+            detect_phrase_boundaries(&features, &blocks, true, 100.0, 16.0, &cancel).unwrap();
+        assert!(boundaries.is_empty(), "{boundaries:?}");
+    }
+
+    #[test]
+    fn activity_curves_align_with_original_rate_partial_hops() {
+        for rate in [8000, 11_025, ANALYSIS_SAMPLE_RATE, 48_000, 96_000] {
+            let pcm = tone(1.05, rate, 90.0, 0.5);
+            let analysis = analyze_pcm_segment(
+                &pcm,
+                rate,
+                SegmentKind::Outro,
+                15.0,
+                16.05,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(
+                analysis.energy_curve_db_10hz.len(),
+                pcm.len().div_ceil(rate as usize / 10)
+            );
+            assert_eq!(analysis.drum_activity_10hz.len(), 11);
+            assert_finite(&analysis);
+        }
     }
 
     #[test]
